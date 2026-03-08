@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Laravel Dev
+Comment=Laravel Dev local panel
+Exec=laravel-dev app
+Terminal=false
+Categories=Development;
+StartupNotify=true

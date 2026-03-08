@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+detect_project_php_version() {
+  local name="$1"
+  local config="/etc/nginx/sites-available/$name"
+  local parsed=""
+
+  if [[ -f "$config" ]]; then
+    parsed="$(grep -Eo 'php[0-9]+\.[0-9]+-fpm\.sock' "$config" | head -n1 | sed -E 's/php([0-9]+\.[0-9]+)-fpm\.sock/\1/' || true)"
+  fi
+
+  if [[ -n "$parsed" ]]; then
+    echo "$parsed"
+    return 0
+  fi
+
+  if command -v php >/dev/null 2>&1; then
+    php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;'
+    return 0
+  fi
+
+  echo "8.4"
+}
+
+ensure_domain_mapping() {
+  local name="$1"
+  local domain="${name}.test"
+
+  if ! grep -qE "^127\\.0\\.0\\.1[[:space:]]+${domain}$" /etc/hosts; then
+    echo "127.0.0.1 ${domain}" | sudo tee -a /etc/hosts >/dev/null
+  fi
+
+  # Refresh resolver cache when available.
+  if command -v resolvectl >/dev/null 2>&1; then
+    sudo resolvectl flush-caches >/dev/null 2>&1 || true
+  elif command -v systemd-resolve >/dev/null 2>&1; then
+    sudo systemd-resolve --flush-caches >/dev/null 2>&1 || true
+  fi
+
+  # Hard check to prevent "DNS_PROBE_POSSIBLE" after a "successful" create.
+  if ! getent hosts "$domain" | awk '{print $1}' | grep -qx "127.0.0.1"; then
+    echo "Error: domain mapping failed for $domain. Verify /etc/hosts and NSS config."
+    exit 1
+  fi
+}
+
+create_nginx() {
+  local name="$1"
+  local php_version="$2"
+  local socket
+  local config
+  local project_root
+
+  socket="$(get_php_socket "$php_version")"
+  config="/etc/nginx/sites-available/$name"
+  project_root="$SITES_DIR/$name/public"
+
+  if [[ ! -S "$socket" ]]; then
+    local fallback_socket
+    fallback_socket="$(ls -1 /run/php/php8.*-fpm.sock 2>/dev/null | head -n1 || true)"
+    if [[ -n "$fallback_socket" ]]; then
+      echo "Warning: requested socket '$socket' not found, using '$fallback_socket'"
+      socket="$fallback_socket"
+    fi
+  fi
+
+  if [[ ! -f "$BASE_DIR/config/nginx-template.conf" ]]; then
+    echo "Error: nginx template not found"
+    exit 1
+  fi
+
+  sudo cp "$BASE_DIR/config/nginx-template.conf" "$config"
+
+  # Replace longer placeholders first to avoid partial replacement bugs
+  # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
+  sudo sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
+  sudo sed -i "s#PHP_SOCKET#$socket#g" "$config"
+  sudo sed -i "s/PROJECT/$name/g" "$config"
+  # Backward compatibility with old template placeholder.
+  sudo sed -i "s#HOME_PATH#$HOME#g" "$config"
+
+  if sudo grep -qE 'PROJECT_ROOT|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
+    echo "Error: unresolved placeholders detected in nginx config: $config"
+    exit 1
+  fi
+
+  if [[ ! -f "$project_root/index.php" ]]; then
+    echo "Error: project public index not found at $project_root/index.php"
+    exit 1
+  fi
+
+  sudo ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
+
+  ensure_domain_mapping "$name"
+
+  sudo nginx -t
+  sudo systemctl restart nginx
+}
