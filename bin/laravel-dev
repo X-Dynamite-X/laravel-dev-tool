@@ -152,14 +152,16 @@ case "$COMMAND" in
 
   start)
     require_system_access
-    sudo systemctl start nginx
-    sudo systemctl start mysql || sudo systemctl start mariadb
+    sudo systemctl start nginx || sudo service nginx start
+    sudo systemctl start mysql || sudo systemctl start mariadb || sudo service mysql start || sudo service mariadb start
+    sudo systemctl start php-fpm || sudo systemctl start php8.4-fpm || sudo systemctl start php8.3-fpm || sudo systemctl start php8.2-fpm || true
     ;;
 
   stop)
     require_system_access
-    sudo systemctl stop nginx
-    sudo systemctl stop mysql || sudo systemctl stop mariadb
+    sudo systemctl stop nginx || sudo service nginx stop
+    sudo systemctl stop mysql || sudo systemctl stop mariadb || sudo service mysql stop || sudo service mariadb stop
+    sudo systemctl stop php-fpm || sudo systemctl stop php8.4-fpm || sudo systemctl stop php8.3-fpm || sudo systemctl stop php8.2-fpm || true
     ;;
 
   dashboard)

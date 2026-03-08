@@ -57,6 +57,13 @@ Desktop app runtime:
 - `gir1.2-gtk-3.0`
 - `gir1.2-webkit2-4.1` (or `gir1.2-webkit2-4.0`)
 
+Installer behavior:
+- `install.sh` now auto-installs dependencies when package manager is available:
+  - `apt` (Ubuntu/Debian/Kali)
+  - `pacman` (Arch/Manjaro)
+  - `dnf`/`yum` (Fedora/RHEL family)
+  - `zypper` (openSUSE)
+
 ## 7) Quick Maintenance Commands
 Reinstall latest local code:
 ```bash

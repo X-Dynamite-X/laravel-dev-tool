@@ -2,10 +2,37 @@
 
 set -euo pipefail
 
+get_nginx_config_path() {
+  local name="$1"
+  if [[ -d /etc/nginx/sites-available ]]; then
+    echo "/etc/nginx/sites-available/$name"
+    return 0
+  fi
+  echo "/etc/nginx/conf.d/${name}.conf"
+}
+
+remove_nginx_site() {
+  local name="$1"
+  local config_path
+  config_path="$(get_nginx_config_path "$name")"
+
+  sudo rm -f "$config_path" 2>/dev/null || true
+  sudo rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+  sudo rm -f "/etc/nginx/conf.d/${name}.conf" 2>/dev/null || true
+}
+
 detect_project_php_version() {
   local name="$1"
-  local config="/etc/nginx/sites-available/$name"
+  local config
   local parsed=""
+  config="$(get_nginx_config_path "$name")"
+
+  if [[ ! -f "$config" && -f "/etc/nginx/sites-available/$name" ]]; then
+    config="/etc/nginx/sites-available/$name"
+  fi
+  if [[ ! -f "$config" && -f "/etc/nginx/sites-available/$name.conf" ]]; then
+    config="/etc/nginx/sites-available/$name.conf"
+  fi
 
   if [[ -f "$config" ]]; then
     parsed="$(grep -Eo 'php[0-9]+\.[0-9]+-fpm\.sock' "$config" | head -n1 | sed -E 's/php([0-9]+\.[0-9]+)-fpm\.sock/\1/' || true)"
@@ -54,12 +81,15 @@ create_nginx() {
   local project_root
 
   socket="$(get_php_socket "$php_version")"
-  config="/etc/nginx/sites-available/$name"
+  config="$(get_nginx_config_path "$name")"
   project_root="$SITES_DIR/$name/public"
 
   if [[ ! -S "$socket" ]]; then
     local fallback_socket
-    fallback_socket="$(ls -1 /run/php/php8.*-fpm.sock 2>/dev/null | head -n1 || true)"
+    fallback_socket="$(
+      ls -1 /run/php/php*-fpm.sock /run/php-fpm/php*-fpm.sock /run/php-fpm/www.sock /run/php-fpm/php-fpm.sock 2>/dev/null \
+      | head -n1 || true
+    )"
     if [[ -n "$fallback_socket" ]]; then
       echo "Warning: requested socket '$socket' not found, using '$fallback_socket'"
       socket="$fallback_socket"
@@ -91,10 +121,12 @@ create_nginx() {
     exit 1
   fi
 
-  sudo ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
+  if [[ -d /etc/nginx/sites-enabled ]]; then
+    sudo ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
+  fi
 
   ensure_domain_mapping "$name"
 
   sudo nginx -t
-  sudo systemctl restart nginx
+  sudo systemctl restart nginx || sudo service nginx restart
 }

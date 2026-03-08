@@ -58,10 +58,32 @@ fix_project_permissions() {
   rm -f "$dir/storage/logs/"*.log 2>/dev/null || true
 }
 
+resolve_php_binary() {
+  local requested_version="$1"
+  local binary_name="php${requested_version}"
+  local default_php_version=""
+
+  if command -v "$binary_name" >/dev/null 2>&1; then
+    echo "$binary_name"
+    return 0
+  fi
+
+  if command -v php >/dev/null 2>&1; then
+    default_php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)"
+    if [[ "$default_php_version" == "$requested_version" ]]; then
+      echo "php"
+      return 0
+    fi
+  fi
+
+  echo ""
+}
+
 create_project() {
   local name="$1"
   local php_version="$2"
   local dir="$SITES_DIR/$name"
+  local php_bin=""
 
   if [[ -d "$dir" ]]; then
     echo "Error: Project directory already exists: $dir"
@@ -70,8 +92,10 @@ create_project() {
 
   mkdir -p "$SITES_DIR"
 
-  if ! command -v "php$php_version" >/dev/null 2>&1; then
-    echo "Error: php$php_version not found in PATH"
+  php_bin="$(resolve_php_binary "$php_version")"
+  if [[ -z "$php_bin" ]]; then
+    echo "Error: PHP $php_version binary not found."
+    echo "Install php$php_version (or set default php to version $php_version)."
     exit 1
   fi
 
@@ -80,7 +104,7 @@ create_project() {
     exit 1
   fi
 
-  "php$php_version" "$(command -v composer)" create-project laravel/laravel "$dir"
+  "$php_bin" "$(command -v composer)" create-project laravel/laravel "$dir"
   fix_project_permissions "$dir"
 }
 
@@ -90,12 +114,12 @@ delete_project() {
 
   rm -rf "$dir"
 
-  if [[ -L "/etc/nginx/sites-enabled/$name" ]]; then
-    sudo rm -f "/etc/nginx/sites-enabled/$name"
-  fi
-
-  if [[ -f "/etc/nginx/sites-available/$name" ]]; then
-    sudo rm -f "/etc/nginx/sites-available/$name"
+  if declare -F remove_nginx_site >/dev/null 2>&1; then
+    remove_nginx_site "$name"
+  else
+    sudo rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+    sudo rm -f "/etc/nginx/sites-available/$name" "/etc/nginx/sites-available/$name.conf" 2>/dev/null || true
+    sudo rm -f "/etc/nginx/conf.d/$name.conf" 2>/dev/null || true
   fi
 
   if [[ -f /etc/hosts ]]; then
@@ -104,7 +128,7 @@ delete_project() {
 
   mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
 
-  sudo systemctl restart nginx || true
+  sudo systemctl restart nginx || sudo service nginx restart || true
 
   echo "Deleted project: $name"
 }
