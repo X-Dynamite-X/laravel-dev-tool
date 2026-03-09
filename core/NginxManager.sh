@@ -2,31 +2,94 @@
 
 set -euo pipefail
 
+get_nginx_include_glob() {
+  local nginx_conf="/etc/nginx/nginx.conf"
+
+  if [[ -d /etc/nginx/sites-enabled ]]; then
+    echo "/etc/nginx/sites-enabled/*"
+    return 0
+  fi
+  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/http\.d/\*\.conf' "$nginx_conf"; then
+    echo "/etc/nginx/http.d/*.conf"
+    return 0
+  fi
+  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/conf\.d/\*\.conf' "$nginx_conf"; then
+    echo "/etc/nginx/conf.d/*.conf"
+    return 0
+  fi
+  if [[ -d /etc/nginx/http.d ]]; then
+    echo "/etc/nginx/http.d/*.conf"
+    return 0
+  fi
+  echo "/etc/nginx/conf.d/*.conf"
+}
+
 get_nginx_config_path() {
   local name="$1"
-  local nginx_conf="/etc/nginx/nginx.conf"
+  local include_glob=""
 
   if [[ -d /etc/nginx/sites-available ]]; then
     echo "/etc/nginx/sites-available/$name"
     return 0
   fi
-  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/http\.d/\*\.conf' "$nginx_conf"; then
-    echo "/etc/nginx/http.d/${name}.conf"
+
+  include_glob="$(get_nginx_include_glob)"
+  echo "${include_glob/\*/$name.conf}"
+}
+
+ensure_nginx_include_exists() {
+  local nginx_conf="/etc/nginx/nginx.conf"
+  local include_glob=""
+  local include_line=""
+
+  if [[ ! -f "$nginx_conf" ]]; then
     return 0
   fi
-  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/conf\.d/\*\.conf' "$nginx_conf"; then
-    echo "/etc/nginx/conf.d/${name}.conf"
+
+  include_glob="$(get_nginx_include_glob)"
+  include_line="    include ${include_glob};"
+
+  if grep -Fq "$include_glob" "$nginx_conf"; then
     return 0
   fi
-  if [[ -d /etc/nginx/http.d ]]; then
-    echo "/etc/nginx/http.d/${name}.conf"
-    return 0
-  fi
-  if [[ -d /etc/nginx/conf.d ]]; then
-    echo "/etc/nginx/conf.d/${name}.conf"
-    return 0
-  fi
-  echo "/etc/nginx/conf.d/${name}.conf"
+
+  sudo_cmd mkdir -p "$(dirname "$include_glob")"
+  sudo_cmd cp "$nginx_conf" "${nginx_conf}.bak-laravel-dev"
+  sudo_cmd awk -v include_line="$include_line" '
+    BEGIN { inserted = 0; in_http = 0; depth = 0 }
+    {
+      line = $0
+      if (line ~ /^[[:space:]]*http[[:space:]]*\{[[:space:]]*$/) {
+        in_http = 1
+        depth = 1
+        print line
+        next
+      }
+
+      if (in_http) {
+        opens = gsub(/\{/, "{", line)
+        closes = gsub(/\}/, "}", line)
+        if (!inserted && depth == 1 && closes > 0 && opens == 0) {
+          print include_line
+          inserted = 1
+        }
+        print line
+        depth += opens - closes
+        if (depth <= 0) {
+          in_http = 0
+        }
+        next
+      }
+
+      print line
+    }
+    END {
+      if (!inserted) {
+        exit 1
+      }
+    }
+  ' "$nginx_conf" | sudo_cmd tee "$nginx_conf.tmp" >/dev/null
+  sudo_cmd mv "$nginx_conf.tmp" "$nginx_conf"
 }
 
 remove_nginx_site() {
@@ -106,7 +169,7 @@ create_nginx() {
   config="$(get_nginx_config_path "$name")"
   project_root="$SITES_DIR/$name/public"
 
-  # Some distros (e.g. Arch variants) may ship nginx without conf.d pre-created.
+  ensure_nginx_include_exists
   sudo_cmd mkdir -p "$(dirname "$config")"
 
   if [[ ! -S "$socket" ]]; then
