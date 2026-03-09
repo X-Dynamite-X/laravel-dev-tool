@@ -70,6 +70,8 @@ Usage:
   laravel-dev delete <project>
   laravel-dev repair <project>
   laravel-dev list
+  laravel-dev php-versions
+  laravel-dev php-fpm-services
   laravel-dev start
   laravel-dev stop
   laravel-dev dashboard
@@ -95,13 +97,14 @@ validate_domain_project_name() {
 
 validate_php_version() {
   local version="$1"
-  case "$version" in
-    8.2|8.3|8.4|8.5) ;;
-    *)
-      echo "Error: unsupported PHP version '$version'. Allowed: 8.2, 8.3, 8.4, 8.5"
-      exit 1
-      ;;
-  esac
+  if list_available_php_versions | grep -qx "$version"; then
+    return 0
+  fi
+
+  echo "Error: unsupported PHP version '$version'."
+  echo "Available versions:"
+  list_available_php_versions | sed 's/^/  - /'
+  exit 1
 }
 
 require_system_access() {
@@ -206,18 +209,30 @@ case "$COMMAND" in
     ls -1 "$SITES_DIR" 2>/dev/null || true
     ;;
 
+  php-versions)
+    list_available_php_versions
+    ;;
+
+  php-fpm-services)
+    list_php_fpm_services
+    ;;
+
   start)
     require_system_access
     sudo_cmd systemctl start nginx || sudo_cmd service nginx start
     sudo_cmd systemctl start mysql || sudo_cmd systemctl start mariadb || sudo_cmd service mysql start || sudo_cmd service mariadb start
-    sudo_cmd systemctl start php-fpm || sudo_cmd systemctl start php8.4-fpm || sudo_cmd systemctl start php8.3-fpm || sudo_cmd systemctl start php8.2-fpm || true
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] && sudo_cmd systemctl start "$unit" >/dev/null 2>&1 && break
+    done < <(list_php_fpm_services)
     ;;
 
   stop)
     require_system_access
     sudo_cmd systemctl stop nginx || sudo_cmd service nginx stop
     sudo_cmd systemctl stop mysql || sudo_cmd systemctl stop mariadb || sudo_cmd service mysql stop || sudo_cmd service mariadb stop
-    sudo_cmd systemctl stop php-fpm || sudo_cmd systemctl stop php8.4-fpm || sudo_cmd systemctl stop php8.3-fpm || sudo_cmd systemctl stop php8.2-fpm || true
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 && break
+    done < <(list_php_fpm_services)
     ;;
 
   dashboard)

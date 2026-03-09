@@ -68,6 +68,17 @@ function run_cmd(string $command): array
     return ['code' => $code, 'output' => implode("\n", $output)];
 }
 
+function command_lines(string $command): array
+{
+    $result = run_cmd($command);
+    if ($result['code'] !== 0 || trim($result['output']) === '') {
+        return [];
+    }
+
+    $lines = preg_split('/\R+/', trim($result['output'])) ?: [];
+    return array_values(array_filter(array_map('trim', $lines), static fn(string $line): bool => $line !== ''));
+}
+
 function has_passwordless_sudo(): bool
 {
     $code = 1;
@@ -117,6 +128,12 @@ $settings = read_settings($configFile);
 $sitesDir = $settings['SITES_DIR'];
 $cli = escapeshellarg($baseDir . '/bin/laravel-dev');
 $baseEnv = 'LARAVEL_DEV_BASE_DIR=' . escapeshellarg($baseDir) . ' ';
+$availablePhpVersions = command_lines($baseEnv . $cli . ' php-versions');
+if ($availablePhpVersions === []) {
+    $availablePhpVersions = ['8.4'];
+}
+$defaultPhpVersion = $availablePhpVersions[count($availablePhpVersions) - 1];
+$phpFpmServices = command_lines($baseEnv . $cli . ' php-fpm-services');
 
 $message = '';
 $error = '';
@@ -132,11 +149,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($error === '' && $action === 'create') {
         $name = trim($_POST['project_name'] ?? '');
-        $phpVersion = trim($_POST['php_version'] ?? '8.3');
+        $phpVersion = trim($_POST['php_version'] ?? $defaultPhpVersion);
 
         if (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
             $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
-        } elseif (!in_array($phpVersion, ['8.2', '8.3', '8.4', '8.5'], true)) {
+        } elseif (!in_array($phpVersion, $availablePhpVersions, true)) {
             $error = 'Invalid PHP version.';
         } else {
             $cmd = $baseEnv . $cli . ' create ' . escapeshellarg($name) . ' ' . escapeshellarg($phpVersion);
@@ -227,11 +244,11 @@ $mysqlUnit = service_status('mysql') !== 'unknown' ? 'mysql' : 'mariadb';
 $services = [
     'nginx' => service_status('nginx'),
     $mysqlUnit => service_status($mysqlUnit),
-    'php8.2-fpm' => service_status('php8.2-fpm'),
-    'php8.3-fpm' => service_status('php8.3-fpm'),
-    'php8.4-fpm' => service_status('php8.4-fpm'),
-    'php8.5-fpm' => service_status('php8.5-fpm'),
 ];
+
+foreach ($phpFpmServices as $service) {
+    $services[$service] = service_status($service);
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -383,10 +400,11 @@ $services = [
                 <input type="hidden" name="action" value="create">
                 <input type="text" name="project_name" placeholder="Project name (e.g. blog-app)" required>
                 <select name="php_version">
-                    <option value="8.2">PHP 8.2</option>
-                    <option value="8.3" >PHP 8.3</option>
-                    <option value="8.4"selected >PHP 8.4</option>
-                    <option value="8.5">PHP 8.5</option>
+                    <?php foreach ($availablePhpVersions as $version): ?>
+                        <option value="<?= htmlspecialchars($version, ENT_QUOTES, 'UTF-8') ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>
+                            PHP <?= htmlspecialchars($version, ENT_QUOTES, 'UTF-8') ?>
+                        </option>
+                    <?php endforeach; ?>
                 </select>
                 <button type="submit">Create</button>
             </form>

@@ -67,7 +67,7 @@ detect_project_php_version() {
     return 0
   fi
 
-  echo "8.4"
+  default_php_version
 }
 
 ensure_domain_mapping() {
@@ -76,6 +76,9 @@ ensure_domain_mapping() {
 
   if ! grep -qE "^127\\.0\\.0\\.1[[:space:]]+${domain}$" /etc/hosts; then
     echo "127.0.0.1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
+  fi
+  if ! grep -qE "^::1[[:space:]]+${domain}$" /etc/hosts; then
+    echo "::1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
   fi
 
   # Refresh resolver cache when available.
@@ -86,7 +89,7 @@ ensure_domain_mapping() {
   fi
 
   # Hard check to prevent "DNS_PROBE_POSSIBLE" after a "successful" create.
-  if ! getent hosts "$domain" | awk '{print $1}' | grep -qx "127.0.0.1"; then
+  if ! getent hosts "$domain" | awk '{print $1}' | grep -Eq "^(127\\.0\\.0\\.1|::1)$"; then
     echo "Error: domain mapping failed for $domain. Verify /etc/hosts and NSS config."
     exit 1
   fi
