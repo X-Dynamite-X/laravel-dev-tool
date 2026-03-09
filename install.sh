@@ -113,8 +113,122 @@ install_dependencies() {
   esac
 }
 
+verify_dependencies() {
+  local missing=()
+  local required_cmds=(bash sudo nginx php composer mysql python3)
+  local c=""
+
+  for c in "${required_cmds[@]}"; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+      missing+=("$c")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "Warning: some required tools are still missing: ${missing[*]}"
+    echo "Install them manually, then run installer again."
+  fi
+}
+
+service_exists() {
+  local service_name="$1"
+  systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -qx "${service_name}.service"
+}
+
+enable_start_service() {
+  local service_name="$1"
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl enable --now "$service_name" >/dev/null 2>&1 || sudo systemctl start "$service_name" >/dev/null 2>&1 || true
+  elif command -v service >/dev/null 2>&1; then
+    sudo service "$service_name" start >/dev/null 2>&1 || true
+  fi
+}
+
+detect_db_service() {
+  local candidates=(mariadb mysql mysqld)
+  local c=""
+
+  for c in "${candidates[@]}"; do
+    if command -v systemctl >/dev/null 2>&1; then
+      if service_exists "$c"; then
+        echo "$c"
+        return 0
+      fi
+    elif [[ -x "/etc/init.d/$c" ]]; then
+      echo "$c"
+      return 0
+    fi
+  done
+
+  echo "mariadb"
+}
+
+detect_php_fpm_service() {
+  local candidates=(
+    php-fpm
+    php8.5-fpm
+    php8.4-fpm
+    php8.3-fpm
+    php8.2-fpm
+    php-fpm8
+  )
+  local c=""
+  local discovered=""
+
+  for c in "${candidates[@]}"; do
+    if command -v systemctl >/dev/null 2>&1; then
+      if service_exists "$c"; then
+        echo "$c"
+        return 0
+      fi
+    elif [[ -x "/etc/init.d/$c" ]]; then
+      echo "$c"
+      return 0
+    fi
+  done
+
+  if command -v systemctl >/dev/null 2>&1; then
+    discovered="$(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^php.*fpm\.service$' | head -n1 | sed 's/\.service$//')"
+    if [[ -n "$discovered" ]]; then
+      echo "$discovered"
+      return 0
+    fi
+  fi
+
+  echo "php-fpm"
+}
+
+initialize_mariadb_if_needed() {
+  if command -v mariadb-install-db >/dev/null 2>&1; then
+    if [[ ! -d /var/lib/mysql/mysql ]]; then
+      sudo mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql >/dev/null 2>&1 || true
+    fi
+  elif command -v mysql_install_db >/dev/null 2>&1; then
+    if [[ ! -d /var/lib/mysql/mysql ]]; then
+      sudo mysql_install_db --user=mysql --basedir=/usr --datadir=/var/lib/mysql >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+enable_runtime_services() {
+  local db_service=""
+  local php_fpm_service=""
+
+  db_service="$(detect_db_service)"
+  php_fpm_service="$(detect_php_fpm_service)"
+
+  initialize_mariadb_if_needed
+
+  echo "Enabling and starting services: nginx, $db_service, $php_fpm_service"
+  enable_start_service nginx
+  enable_start_service "$db_service"
+  enable_start_service "$php_fpm_service"
+}
+
 echo "Installing Laravel Dev"
 install_dependencies
+verify_dependencies
+enable_runtime_services
 
 sudo mkdir -p "$INSTALL_DIR"
 sudo cp -r bin config core public ui "$INSTALL_DIR/"

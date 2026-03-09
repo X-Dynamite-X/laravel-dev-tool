@@ -4,8 +4,26 @@ set -euo pipefail
 
 get_nginx_config_path() {
   local name="$1"
+  local nginx_conf="/etc/nginx/nginx.conf"
+
   if [[ -d /etc/nginx/sites-available ]]; then
     echo "/etc/nginx/sites-available/$name"
+    return 0
+  fi
+  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/http\.d/\*\.conf' "$nginx_conf"; then
+    echo "/etc/nginx/http.d/${name}.conf"
+    return 0
+  fi
+  if [[ -f "$nginx_conf" ]] && grep -qE '/etc/nginx/conf\.d/\*\.conf' "$nginx_conf"; then
+    echo "/etc/nginx/conf.d/${name}.conf"
+    return 0
+  fi
+  if [[ -d /etc/nginx/http.d ]]; then
+    echo "/etc/nginx/http.d/${name}.conf"
+    return 0
+  fi
+  if [[ -d /etc/nginx/conf.d ]]; then
+    echo "/etc/nginx/conf.d/${name}.conf"
     return 0
   fi
   echo "/etc/nginx/conf.d/${name}.conf"
@@ -18,6 +36,7 @@ remove_nginx_site() {
 
   sudo_cmd rm -f "$config_path" 2>/dev/null || true
   sudo_cmd rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+  sudo_cmd rm -f "/etc/nginx/http.d/${name}.conf" 2>/dev/null || true
   sudo_cmd rm -f "/etc/nginx/conf.d/${name}.conf" 2>/dev/null || true
 }
 
@@ -83,6 +102,9 @@ create_nginx() {
   socket="$(get_php_socket "$php_version")"
   config="$(get_nginx_config_path "$name")"
   project_root="$SITES_DIR/$name/public"
+
+  # Some distros (e.g. Arch variants) may ship nginx without conf.d pre-created.
+  sudo_cmd mkdir -p "$(dirname "$config")"
 
   if [[ ! -S "$socket" ]]; then
     local fallback_socket
