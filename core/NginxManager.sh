@@ -24,6 +24,11 @@ get_nginx_include_glob() {
   echo "/etc/nginx/conf.d/*.conf"
 }
 
+nginx_loads_path() {
+  local path="$1"
+  sudo_cmd nginx -T 2>/dev/null | grep -Fq "$path"
+}
+
 get_nginx_config_path() {
   local name="$1"
   local include_glob=""
@@ -49,7 +54,7 @@ ensure_nginx_include_exists() {
   include_glob="$(get_nginx_include_glob)"
   include_line="    include ${include_glob};"
 
-  if grep -Fq "$include_glob" "$nginx_conf"; then
+  if grep -Eq "^[[:space:]]*include[[:space:]]+${include_glob//\*/\\*};" "$nginx_conf"; then
     return 0
   fi
 
@@ -137,10 +142,10 @@ ensure_domain_mapping() {
   local name="$1"
   local domain="${name}.test"
 
-  if ! grep -qE "^127\\.0\\.0\\.1[[:space:]]+${domain}$" /etc/hosts; then
+  if ! grep -qE "^[[:space:]]*127\\.0\\.0\\.1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
     echo "127.0.0.1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
   fi
-  if ! grep -qE "^::1[[:space:]]+${domain}$" /etc/hosts; then
+  if ! grep -qE "^[[:space:]]*::1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
     echo "::1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
   fi
 
@@ -152,6 +157,11 @@ ensure_domain_mapping() {
   fi
 
   # Hard check to prevent "DNS_PROBE_POSSIBLE" after a "successful" create.
+  if ! grep -qE "^[^#]*[[:space:]]${domain}([[:space:]]|$)" /etc/hosts; then
+    echo "Error: domain mapping missing from /etc/hosts for $domain."
+    exit 1
+  fi
+
   if ! getent hosts "$domain" | awk '{print $1}' | grep -Eq "^(127\\.0\\.0\\.1|::1)$"; then
     echo "Error: domain mapping failed for $domain. Verify /etc/hosts and NSS config."
     exit 1
@@ -213,8 +223,80 @@ create_nginx() {
     sudo_cmd ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
   fi
 
+  if ! nginx_loads_path "$config"; then
+    ensure_nginx_include_exists
+  fi
+
   ensure_domain_mapping "$name"
 
   sudo_cmd nginx -t
+  if ! nginx_loads_path "$config"; then
+    echo "Error: nginx is not loading project config: $config"
+    echo "Check include directives inside /etc/nginx/nginx.conf"
+    exit 1
+  fi
   sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart
+}
+
+diagnose_project() {
+  local name="$1"
+  local domain="${name}.test"
+  local config
+  local project_root
+  local project_public
+
+  config="$(get_nginx_config_path "$name")"
+  project_root="$SITES_DIR/$name"
+  project_public="$project_root/public"
+
+  echo "Project: $name"
+  echo "Sites dir: $SITES_DIR"
+  echo "Project root: $project_root"
+  echo "Public dir: $project_public"
+  echo "Domain: $domain"
+  echo "Nginx config path: $config"
+  echo
+
+  if [[ -d "$project_root" ]]; then
+    echo "[ok] project directory exists"
+  else
+    echo "[error] project directory missing"
+  fi
+
+  if [[ -f "$project_public/index.php" ]]; then
+    echo "[ok] public/index.php exists"
+  else
+    echo "[error] public/index.php missing"
+  fi
+
+  if [[ -f "$project_root/routes/web.php" ]]; then
+    echo "[ok] routes/web.php exists"
+  else
+    echo "[warn] routes/web.php missing"
+  fi
+
+  if [[ -f "$config" ]]; then
+    echo "[ok] nginx config exists"
+  else
+    echo "[error] nginx config missing"
+  fi
+
+  if nginx_loads_path "$config"; then
+    echo "[ok] nginx loads project config"
+  else
+    echo "[error] nginx does not load project config"
+  fi
+
+  if grep -qE "^[^#]*[[:space:]]${domain}([[:space:]]|$)" /etc/hosts; then
+    echo "[ok] hosts entry exists"
+  else
+    echo "[error] hosts entry missing"
+  fi
+
+  echo
+  echo "getent hosts:"
+  getent hosts "$domain" || true
+  echo
+  echo "curl headers:"
+  curl -I --max-time 5 "http://$domain" 2>/dev/null || true
 }

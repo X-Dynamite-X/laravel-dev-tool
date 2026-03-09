@@ -31,6 +31,93 @@ configure_project_env() {
   update_env_key "$env_file" "CACHE_STORE" "file"
 }
 
+detect_nginx_user() {
+  local nginx_conf="/etc/nginx/nginx.conf"
+  local user=""
+
+  if [[ -f "$nginx_conf" ]]; then
+    user="$(sed -nE 's/^[[:space:]]*user[[:space:]]+([^ ;]+).*/\1/p' "$nginx_conf" | head -n1)"
+  fi
+
+  if [[ -n "$user" ]]; then
+    echo "$user"
+    return 0
+  fi
+
+  for user in http www-data nginx; do
+    if id -u "$user" >/dev/null 2>&1; then
+      echo "$user"
+      return 0
+    fi
+  done
+
+  echo ""
+}
+
+detect_php_fpm_user() {
+  local pool_files=(
+    /etc/php/php-fpm.d/*.conf
+    /etc/php-fpm.d/*.conf
+    /etc/php/*/fpm/pool.d/*.conf
+  )
+  local file=""
+  local user=""
+
+  for file in "${pool_files[@]}"; do
+    [[ -f "$file" ]] || continue
+    user="$(sed -nE 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*([^ ;]+).*/\1/p' "$file" | head -n1)"
+    if [[ -n "$user" ]]; then
+      echo "$user"
+      return 0
+    fi
+  done
+
+  for user in www-data http nginx; do
+    if id -u "$user" >/dev/null 2>&1; then
+      echo "$user"
+      return 0
+    fi
+  done
+
+  echo ""
+}
+
+grant_runtime_access() {
+  local dir="$1"
+  local runtime_users=()
+  local runtime_user=""
+  local path=""
+
+  runtime_user="$(detect_nginx_user)"
+  [[ -n "$runtime_user" ]] && runtime_users+=("$runtime_user")
+  runtime_user="$(detect_php_fpm_user)"
+  [[ -n "$runtime_user" ]] && runtime_users+=("$runtime_user")
+
+  if [[ ${#runtime_users[@]} -eq 0 ]]; then
+    chmod a+rx "$HOME" "$SITES_DIR" "$dir" "$dir/public" 2>/dev/null || true
+    find "$dir" -type d -exec chmod a+rx {} \; 2>/dev/null || true
+    find "$dir/public" -type f -exec chmod a+r {} \; 2>/dev/null || true
+    return 0
+  fi
+
+  if command -v setfacl >/dev/null 2>&1; then
+    for runtime_user in "${runtime_users[@]}"; do
+      [[ -n "$runtime_user" ]] || continue
+      for path in "$HOME" "$SITES_DIR" "$dir" "$dir/public"; do
+        [[ -e "$path" ]] || continue
+        setfacl -m "u:${runtime_user}:rx" "$path" 2>/dev/null || true
+      done
+      setfacl -R -m "u:${runtime_user}:rX" "$dir/public" 2>/dev/null || true
+      setfacl -R -m "u:${runtime_user}:rwX" "$dir/storage" "$dir/bootstrap/cache" 2>/dev/null || true
+      setfacl -dR -m "u:${runtime_user}:rwX" "$dir/storage" "$dir/bootstrap/cache" 2>/dev/null || true
+    done
+  else
+    chmod a+rx "$HOME" "$SITES_DIR" "$dir" "$dir/public" 2>/dev/null || true
+    find "$dir" -type d -exec chmod a+rx {} \; 2>/dev/null || true
+    find "$dir/public" -type f -exec chmod a+r {} \; 2>/dev/null || true
+  fi
+}
+
 fix_project_permissions() {
   local dir="$1"
   mkdir -p \
@@ -56,6 +143,8 @@ fix_project_permissions() {
   rm -f "$dir/storage/framework/views/"*.php 2>/dev/null || true
   rm -f "$dir/storage/framework/cache/data/"* 2>/dev/null || true
   rm -f "$dir/storage/logs/"*.log 2>/dev/null || true
+
+  grant_runtime_access "$dir"
 }
 
 resolve_php_binary() {

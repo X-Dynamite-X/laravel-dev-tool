@@ -69,6 +69,7 @@ Usage:
   laravel-dev create <project> <php-version>
   laravel-dev delete <project>
   laravel-dev repair <project>
+  laravel-dev diagnose <project>
   laravel-dev list
   laravel-dev php-versions
   laravel-dev php-fpm-services
@@ -203,6 +204,15 @@ case "$COMMAND" in
     REPAIR_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
     validate_php_version "$REPAIR_PHP_VERSION"
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
+    ;;
+
+  diagnose)
+    if [[ -z "$PROJECT" ]]; then
+      usage
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    diagnose_project "$PROJECT"
     ;;
 
   list)

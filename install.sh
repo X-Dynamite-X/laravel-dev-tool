@@ -44,7 +44,7 @@ install_dependencies() {
     apt)
       sudo apt-get update
       local apt_pkgs=(
-        bash sudo curl ca-certificates git unzip
+        bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
@@ -63,7 +63,7 @@ install_dependencies() {
       ;;
     pacman)
       local pacman_pkgs=(
-        bash sudo curl ca-certificates git unzip
+        bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
         python python-gobject gtk3 webkit2gtk
@@ -77,7 +77,7 @@ install_dependencies() {
       ;;
     dnf)
       local dnf_pkgs=(
-        bash sudo curl ca-certificates git unzip
+        bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
         python3 python3-gobject gtk3 webkit2gtk3
@@ -88,7 +88,7 @@ install_dependencies() {
       ;;
     yum)
       local yum_pkgs=(
-        bash sudo curl ca-certificates git unzip
+        bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
         python3 python3-gobject gtk3 webkit2gtk3
@@ -99,7 +99,7 @@ install_dependencies() {
       ;;
     zypper)
       local zypper_pkgs=(
-        bash sudo curl ca-certificates git unzip
+        bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
         composer
