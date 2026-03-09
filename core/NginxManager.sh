@@ -16,9 +16,9 @@ remove_nginx_site() {
   local config_path
   config_path="$(get_nginx_config_path "$name")"
 
-  sudo rm -f "$config_path" 2>/dev/null || true
-  sudo rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
-  sudo rm -f "/etc/nginx/conf.d/${name}.conf" 2>/dev/null || true
+  sudo_cmd rm -f "$config_path" 2>/dev/null || true
+  sudo_cmd rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+  sudo_cmd rm -f "/etc/nginx/conf.d/${name}.conf" 2>/dev/null || true
 }
 
 detect_project_php_version() {
@@ -56,14 +56,14 @@ ensure_domain_mapping() {
   local domain="${name}.test"
 
   if ! grep -qE "^127\\.0\\.0\\.1[[:space:]]+${domain}$" /etc/hosts; then
-    echo "127.0.0.1 ${domain}" | sudo tee -a /etc/hosts >/dev/null
+    echo "127.0.0.1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
   fi
 
   # Refresh resolver cache when available.
   if command -v resolvectl >/dev/null 2>&1; then
-    sudo resolvectl flush-caches >/dev/null 2>&1 || true
+    sudo_cmd resolvectl flush-caches >/dev/null 2>&1 || true
   elif command -v systemd-resolve >/dev/null 2>&1; then
-    sudo systemd-resolve --flush-caches >/dev/null 2>&1 || true
+    sudo_cmd systemd-resolve --flush-caches >/dev/null 2>&1 || true
   fi
 
   # Hard check to prevent "DNS_PROBE_POSSIBLE" after a "successful" create.
@@ -101,17 +101,17 @@ create_nginx() {
     exit 1
   fi
 
-  sudo cp "$BASE_DIR/config/nginx-template.conf" "$config"
+  sudo_cmd cp "$BASE_DIR/config/nginx-template.conf" "$config"
 
   # Replace longer placeholders first to avoid partial replacement bugs
   # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
-  sudo sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
-  sudo sed -i "s#PHP_SOCKET#$socket#g" "$config"
-  sudo sed -i "s/PROJECT/$name/g" "$config"
+  sudo_cmd sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
+  sudo_cmd sed -i "s#PHP_SOCKET#$socket#g" "$config"
+  sudo_cmd sed -i "s/PROJECT/$name/g" "$config"
   # Backward compatibility with old template placeholder.
-  sudo sed -i "s#HOME_PATH#$HOME#g" "$config"
+  sudo_cmd sed -i "s#HOME_PATH#$HOME#g" "$config"
 
-  if sudo grep -qE 'PROJECT_ROOT|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
+  if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
     echo "Error: unresolved placeholders detected in nginx config: $config"
     exit 1
   fi
@@ -122,11 +122,11 @@ create_nginx() {
   fi
 
   if [[ -d /etc/nginx/sites-enabled ]]; then
-    sudo ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
+    sudo_cmd ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
   fi
 
   ensure_domain_mapping "$name"
 
-  sudo nginx -t
-  sudo systemctl restart nginx || sudo service nginx restart
+  sudo_cmd nginx -t
+  sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart
 }

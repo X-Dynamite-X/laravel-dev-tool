@@ -49,6 +49,8 @@ install_dependencies() {
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
         python3 python3-gi gir1.2-gtk-3.0
+        ssh-askpass
+        zenity
       )
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_pkgs[@]}"
       if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
@@ -65,6 +67,8 @@ install_dependencies() {
         nginx mariadb
         php php-fpm composer
         python python-gobject gtk3 webkit2gtk
+        x11-ssh-askpass
+        zenity
       )
       sudo pacman -S --noconfirm --needed "${pacman_pkgs[@]}"
       if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
@@ -77,6 +81,8 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
         python3 python3-gobject gtk3 webkit2gtk3
+        openssh-askpass
+        zenity
       )
       sudo dnf install -y "${dnf_pkgs[@]}" || sudo dnf install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
       ;;
@@ -86,6 +92,8 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
         python3 python3-gobject gtk3 webkit2gtk3
+        openssh-askpass
+        zenity
       )
       sudo yum install -y "${yum_pkgs[@]}" || sudo yum install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
       ;;
@@ -96,6 +104,8 @@ install_dependencies() {
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
         composer
         python3 python3-gobject gtk3 webkit2gtk3
+        openssh-askpass
+        zenity
       )
       sudo zypper --non-interactive refresh
       sudo zypper --non-interactive install --no-recommends "${zypper_pkgs[@]}" || sudo zypper --non-interactive install nginx mariadb php8 php8-fpm composer python3
@@ -121,6 +131,9 @@ sudo ln -sf "$INSTALL_DIR/bin/laravel-dev" /usr/local/bin/laravel-dev
 sudo chmod +x /usr/local/bin/laravel-dev
 sudo chmod +x "$INSTALL_DIR/bin/laravel-dev"
 sudo chmod +x "$INSTALL_DIR/ui/linux-app.py"
+if [[ -f "$INSTALL_DIR/ui/sudo-askpass.sh" ]]; then
+  sudo chmod +x "$INSTALL_DIR/ui/sudo-askpass.sh"
+fi
 
 echo "Installation complete"
 echo "Use command: laravel-dev app"

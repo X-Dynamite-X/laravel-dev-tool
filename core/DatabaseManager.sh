@@ -15,7 +15,7 @@ escape_sql_string() {
 }
 
 can_connect_mysql_as_sudo_root() {
-  sudo -n mysql -e "SELECT 1;" >/dev/null 2>&1
+  sudo_cmd mysql -e "SELECT 1;" >/dev/null 2>&1
 }
 
 create_database() {
@@ -43,9 +43,9 @@ create_database() {
       fi
       esc_user="$(escape_sql_string "$sudo_user")"
       esc_pass="$(escape_sql_string "")"
-      sudo -n mysql -e "CREATE DATABASE IF NOT EXISTS \`$db\`;"
-      sudo -n mysql -e "CREATE USER IF NOT EXISTS '$esc_user'@'127.0.0.1' IDENTIFIED BY '$esc_pass';"
-      sudo -n mysql -e "GRANT ALL PRIVILEGES ON \`$db\`.* TO '$esc_user'@'127.0.0.1'; FLUSH PRIVILEGES;"
+      sudo_cmd mysql -e "CREATE DATABASE IF NOT EXISTS \`$db\`;"
+      sudo_cmd mysql -e "CREATE USER IF NOT EXISTS '$esc_user'@'127.0.0.1' IDENTIFIED BY '$esc_pass';"
+      sudo_cmd mysql -e "GRANT ALL PRIVILEGES ON \`$db\`.* TO '$esc_user'@'127.0.0.1'; FLUSH PRIVILEGES;"
       host="127.0.0.1"
       user="$sudo_user"
       pass=""

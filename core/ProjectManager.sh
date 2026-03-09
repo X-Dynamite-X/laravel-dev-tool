@@ -117,18 +117,18 @@ delete_project() {
   if declare -F remove_nginx_site >/dev/null 2>&1; then
     remove_nginx_site "$name"
   else
-    sudo rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
-    sudo rm -f "/etc/nginx/sites-available/$name" "/etc/nginx/sites-available/$name.conf" 2>/dev/null || true
-    sudo rm -f "/etc/nginx/conf.d/$name.conf" 2>/dev/null || true
+    sudo_cmd rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+    sudo_cmd rm -f "/etc/nginx/sites-available/$name" "/etc/nginx/sites-available/$name.conf" 2>/dev/null || true
+    sudo_cmd rm -f "/etc/nginx/conf.d/$name.conf" 2>/dev/null || true
   fi
 
   if [[ -f /etc/hosts ]]; then
-    sudo sed -i "/^127\\.0\\.0\\.1[[:space:]]\\+$name\\.test$/d" /etc/hosts || true
+    sudo_cmd sed -i "/^127\\.0\\.0\\.1[[:space:]]\\+$name\\.test$/d" /etc/hosts || true
   fi
 
   mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
 
-  sudo systemctl restart nginx || sudo service nginx restart || true
+  sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart || true
 
   echo "Deleted project: $name"
 }

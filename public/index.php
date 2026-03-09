@@ -68,6 +68,33 @@ function run_cmd(string $command): array
     return ['code' => $code, 'output' => implode("\n", $output)];
 }
 
+function has_passwordless_sudo(): bool
+{
+    $code = 1;
+    exec('sudo -n true >/dev/null 2>&1', $out, $code);
+    return $code === 0;
+}
+
+function has_askpass_helper(): bool
+{
+    $candidates = [
+        getenv('SUDO_ASKPASS') ?: '',
+        '/usr/bin/ssh-askpass',
+        '/usr/bin/ssh-askpass-fullscreen',
+        '/usr/bin/ksshaskpass',
+        '/usr/lib/ssh/ssh-askpass',
+        '/usr/libexec/openssh/gnome-ssh-askpass',
+    ];
+
+    foreach ($candidates as $bin) {
+        if ($bin !== '' && is_executable($bin)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 function service_status(string $service): string
 {
     $status = trim(shell_exec('systemctl is-active ' . escapeshellarg($service) . ' 2>/dev/null') ?? '');
@@ -97,8 +124,13 @@ $commandLog = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
+    $needsSudo = in_array($action, ['create', 'delete', 'repair', 'services_start', 'services_stop'], true);
 
-    if ($action === 'create') {
+    if ($needsSudo && !has_passwordless_sudo() && !has_askpass_helper()) {
+        $error = "This action needs sudo.\nRun in terminal: sudo -v\nOr install askpass package (ssh-askpass / openssh-askpass).";
+    }
+
+    if ($error === '' && $action === 'create') {
         $name = trim($_POST['project_name'] ?? '');
         $phpVersion = trim($_POST['php_version'] ?? '8.3');
 
@@ -118,7 +150,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    if ($action === 'delete') {
+    if ($error === '' && $action === 'delete') {
         $name = trim($_POST['project_name'] ?? '');
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
             $error = 'Invalid project name.';
@@ -134,7 +166,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    if ($action === 'repair') {
+    if ($error === '' && $action === 'repair') {
         $name = trim($_POST['project_name'] ?? '');
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
             $error = 'Invalid project name.';
@@ -150,13 +182,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    if ($action === 'services_start') {
+    if ($error === '' && $action === 'services_start') {
         $result = run_cmd($baseEnv . $cli . ' start');
         $commandLog = $result['output'];
         $result['code'] === 0 ? $message = 'Services started.' : $error = 'Failed to start services.';
     }
 
-    if ($action === 'services_stop') {
+    if ($error === '' && $action === 'services_stop') {
         $result = run_cmd($baseEnv . $cli . ' stop');
         $commandLog = $result['output'];
         $result['code'] === 0 ? $message = 'Services stopped.' : $error = 'Failed to stop services.';
@@ -421,7 +453,7 @@ $services = [
                 <input type="text" name="web_port" value="<?= htmlspecialchars($settings['WEB_PORT'], ENT_QUOTES, 'UTF-8') ?>" required>
                 <button type="submit">Save Settings</button>
             </form>
-            <p class="hint">Note: some actions need sudo without password for web mode.</p>
+            <p class="hint">Note: privileged actions use sudo. If GUI prompt is missing, install askpass or run `sudo -v` in terminal first.</p>
         </section>
     </div>
 

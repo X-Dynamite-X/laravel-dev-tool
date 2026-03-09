@@ -26,6 +26,43 @@ source "$BASE_DIR/core/PHPManager.sh"
 
 load_config
 
+SUDO_MODE="tty"
+SUDO_ASKPASS_BIN=""
+
+find_askpass_helper() {
+  local candidates=(
+    "$BASE_DIR/ui/sudo-askpass.sh"
+    "${SUDO_ASKPASS:-}"
+    "/usr/bin/ssh-askpass"
+    "/usr/bin/ssh-askpass-fullscreen"
+    "/usr/bin/ksshaskpass"
+    "/usr/lib/ssh/ssh-askpass"
+    "/usr/libexec/openssh/gnome-ssh-askpass"
+  )
+  local c=""
+  for c in "${candidates[@]}"; do
+    if [[ -n "$c" && -x "$c" ]]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+sudo_cmd() {
+  case "${SUDO_MODE:-tty}" in
+    askpass)
+      SUDO_ASKPASS="${SUDO_ASKPASS_BIN}" command sudo -A -p "Laravel Dev requires your system password." "$@"
+      ;;
+    noninteractive)
+      command sudo -n "$@"
+      ;;
+    *)
+      command sudo "$@"
+      ;;
+  esac
+}
+
 usage() {
   cat <<USAGE
 Usage:
@@ -68,16 +105,35 @@ validate_php_version() {
 }
 
 require_system_access() {
-  # UI runs without TTY, so password prompts cannot be answered.
-  if [[ -t 0 ]]; then
-    sudo -v
-  else
-    if ! sudo -n true 2>/dev/null; then
-      echo "Error: this action needs sudo access without password in non-interactive mode."
-      echo "Run from terminal, or allow required sudo commands for laravel-dev."
-      exit 1
+  local askpass_bin=""
+
+  # Always try non-interactive sudo first (works with cached auth/NOPASSWD).
+  if sudo -n true 2>/dev/null; then
+    SUDO_MODE="noninteractive"
+    return 0
+  fi
+
+  # Then try GUI askpass flow for non-TTY app actions.
+  askpass_bin="$(find_askpass_helper)"
+  if [[ -n "$askpass_bin" && -n "${DISPLAY:-}" ]]; then
+    SUDO_MODE="askpass"
+    SUDO_ASKPASS_BIN="$askpass_bin"
+    if sudo_cmd -v 2>/dev/null; then
+      return 0
     fi
   fi
+
+  # Terminal fallback as last resort.
+  if [[ -t 0 ]]; then
+    SUDO_MODE="tty"
+    sudo_cmd -v
+    return 0
+  fi
+
+  echo "Error: sudo password is required but no terminal prompt is available."
+  echo "Run once in terminal: sudo -v"
+  echo "Or install/configure askpass (e.g. ssh-askpass) for GUI sudo prompts."
+  exit 1
 }
 
 open_dashboard() {
@@ -152,16 +208,16 @@ case "$COMMAND" in
 
   start)
     require_system_access
-    sudo systemctl start nginx || sudo service nginx start
-    sudo systemctl start mysql || sudo systemctl start mariadb || sudo service mysql start || sudo service mariadb start
-    sudo systemctl start php-fpm || sudo systemctl start php8.4-fpm || sudo systemctl start php8.3-fpm || sudo systemctl start php8.2-fpm || true
+    sudo_cmd systemctl start nginx || sudo_cmd service nginx start
+    sudo_cmd systemctl start mysql || sudo_cmd systemctl start mariadb || sudo_cmd service mysql start || sudo_cmd service mariadb start
+    sudo_cmd systemctl start php-fpm || sudo_cmd systemctl start php8.4-fpm || sudo_cmd systemctl start php8.3-fpm || sudo_cmd systemctl start php8.2-fpm || true
     ;;
 
   stop)
     require_system_access
-    sudo systemctl stop nginx || sudo service nginx stop
-    sudo systemctl stop mysql || sudo systemctl stop mariadb || sudo service mysql stop || sudo service mariadb stop
-    sudo systemctl stop php-fpm || sudo systemctl stop php8.4-fpm || sudo systemctl stop php8.3-fpm || sudo systemctl stop php8.2-fpm || true
+    sudo_cmd systemctl stop nginx || sudo_cmd service nginx stop
+    sudo_cmd systemctl stop mysql || sudo_cmd systemctl stop mariadb || sudo_cmd service mysql stop || sudo_cmd service mariadb stop
+    sudo_cmd systemctl stop php-fpm || sudo_cmd systemctl stop php8.4-fpm || sudo_cmd systemctl stop php8.3-fpm || sudo_cmd systemctl stop php8.2-fpm || true
     ;;
 
   dashboard)
