@@ -1,81 +1,166 @@
-# Laravel Dev - Owner Guide
+# Laravel Dev - Private Source Repository
 
-This guide is for the project owner/maintainer.
+This repository is the private source code workspace for `Laravel Dev`.
 
-## 1) Project Structure
-- `bin/laravel-dev`: main CLI
-- `core/`: managers (project, nginx, database, php, config)
-- `public/`: dashboard backend/UI
-- `ui/linux-app.py`: desktop app window (Linux GUI)
-- `assets/laravel-dev.desktop`: app launcher
-- `install.sh` / `uninstall.sh`: local install/remove
-- `release/build-release.sh`: build distributable release
-- `dist/`: generated release files
+The project is maintained with two separate repositories:
 
-## 2) Local Development Install
-From repository root:
+- Private repo:
+  Contains the full source code, build scripts, UI, assets, and release workflow.
+- Public repo:
+  Contains only the downloadable release files prepared from `github-release/`.
+
+This separation keeps development work in the private repository while the public repository stays focused on installation assets for end users.
+
+## What Laravel Dev Is
+
+Laravel Dev is a Linux-first local development tool for Laravel projects. It provides:
+
+- A CLI for creating, linking, repairing, listing, and diagnosing Laravel projects
+- A local dashboard built with PHP
+- A Linux desktop wrapper built with GTK/WebKit
+- Local service management for Nginx, database, and PHP-FPM
+- Project-level database configuration and cron management
+- A branded UI with light/dark mode and activity logs
+
+## Main Repository Structure
+
+- `bin/laravel-dev`
+  Main CLI entrypoint.
+- `core/`
+  Bash managers for project setup, Nginx, database, PHP, and config logic.
+- `public/`
+  Dashboard backend and UI.
+- `ui/linux-app.py`
+  Linux desktop application wrapper.
+- `assets/`
+  Desktop launcher, project icon, and branding assets.
+- `install.sh`
+  Full installer used locally and inside release packages.
+- `uninstall.sh`
+  Removes the installed application from the target machine.
+- `release/build-release.sh`
+  Builds the downloadable release files.
+- `dist/`
+  Generated build output.
+- `github-release/`
+  Public-release staging directory for the separate public repository.
+
+## Local Development
+
+Install the project locally from the repository root:
+
 ```bash
 sudo ./install.sh
 ```
-Run app:
+
+Launch the app:
+
 ```bash
 laravel-dev app
 ```
 
-## 3) Build Release
-From repository root:
+Useful during development:
+
+```bash
+php -l public/index.php
+python3 -m py_compile ui/linux-app.py
+```
+
+## Release Workflow
+
+Update the version first:
+
+```bash
+nano VERSION
+```
+
+Build the release:
+
 ```bash
 ./release/build-release.sh
 ```
-Output files:
+
+This generates:
+
 - `dist/laravel-dev-<version>.tar.gz`
 - `dist/laravel-dev-<version>.tar.gz.sha256`
 - `dist/laravel-dev-<version>-installer.sh`
-- `./laravel-dev-installer.sh` (copy for easy sharing)
+- `./laravel-dev-installer.sh`
 
-Version source:
-- `VERSION` file (update before building a new release)
+## Public Repository Workflow
 
-## 4) What to Share
-For end users, share:
-- `laravel-dev-installer.sh`
+After building a release, update the public release directory:
 
-Optional integrity verification assets:
-- `dist/laravel-dev-<version>.tar.gz.sha256`
+- Keep `github-release/laravel-dev-installer.sh` as the main installer
+- Keep `github-release/laravel-dev-<version>-installer.sh` as the versioned installer
+- Keep `github-release/laravel-dev-tool.tar.gz` as the packaged archive for the public repo
+- Keep `github-release/laravel-dev-<version>.tar.gz.sha256` as the checksum file
+- Update `github-release/README.md` so it matches the current public release
 
-## 5) Packaging Notes
-- This project is script-based (Bash/PHP/Python). Full source hiding is not realistic on Linux.
-- Current release flow provides checksum verification to detect tampering.
+Recommended publishing flow:
 
-## 6) Dependencies (Target Machine)
-Required:
-- `bash`, `sudo`, `php`, `composer`, `nginx`, `mysql` or `mariadb`
+1. Build the release in this private repository.
+2. Verify the generated files in `dist/`.
+3. Copy the final public files into `github-release/`.
+4. Push only `github-release/` contents to the public repository.
 
-Desktop app runtime:
-- `python3`
-- `python3-gi`
-- `gir1.2-gtk-3.0`
-- `gir1.2-webkit2-4.1` (or `gir1.2-webkit2-4.0`)
+## Branding And UI Assets
 
-Installer behavior:
-- `install.sh` now auto-installs dependencies when package manager is available:
-  - `apt` (Ubuntu/Debian/Kali)
-  - `pacman` (Arch/Manjaro)
-  - `dnf`/`yum` (Fedora/RHEL family)
-  - `zypper` (openSUSE)
+Current branding files:
 
-## 7) Quick Maintenance Commands
-Reinstall latest local code:
+- `assets/laravel-dev.svg`
+- `assets/laravel-dev.png`
+- `public/logo.svg`
+- `assets/laravel-dev.desktop`
+
+These assets are used in:
+
+- The web dashboard
+- The Linux app window icon
+- The desktop launcher
+- Installed system icons
+
+## Installer Notes
+
+The installer is designed for Linux systems and attempts to:
+
+- Detect the package manager
+- Install required dependencies automatically when possible
+- Install the app under `/opt/laravel-dev`
+- Register the desktop entry
+- Install the app icon
+- Enable and start runtime services when possible
+
+Supported package manager families in the current installer:
+
+- `apt`
+- `pacman`
+- `dnf`
+- `yum`
+- `zypper`
+
+## Maintenance Notes
+
+- This project is script-based, so full source-code hiding is not realistic on Linux after shipping a release package.
+- The private/public split is still useful for keeping the main development history and raw source out of the public download repository.
+- The public repository should stay clean and limited to installable artifacts and user-facing documentation.
+
+## Quick Commands
+
+Reinstall locally:
+
 ```bash
 sudo ./install.sh
 ```
 
 Rebuild release:
+
 ```bash
 ./release/build-release.sh
 ```
 
-Uninstall from machine:
+Uninstall from a machine:
+
 ```bash
 sudo /opt/laravel-dev/uninstall.sh
 ```
