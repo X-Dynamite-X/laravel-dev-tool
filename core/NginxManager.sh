@@ -26,7 +26,30 @@ get_nginx_include_glob() {
 
 nginx_loads_path() {
   local path="$1"
-  sudo_cmd nginx -T 2>/dev/null | grep -Fq "$path"
+  local output
+  output="$(sudo_cmd nginx -T 2>/dev/null)"
+
+  # Check the path as given first (handles conf.d / http.d layouts).
+  echo "$output" | grep -Fq "$path" && return 0
+
+  # On sites-available/sites-enabled setups nginx -T reports the *symlink*
+  # path (sites-enabled/name), not the real-file path (sites-available/name).
+  # Cross-check both directions so the caller doesn't need to care which
+  # side of the symlink pair it holds.
+  local basename_path
+  basename_path="$(basename "$path")"
+
+  local enabled_path="/etc/nginx/sites-enabled/${basename_path}"
+  if [[ "$enabled_path" != "$path" ]]; then
+    echo "$output" | grep -Fq "$enabled_path" && return 0
+  fi
+
+  local avail_path="/etc/nginx/sites-available/${basename_path}"
+  if [[ "$avail_path" != "$path" ]]; then
+    echo "$output" | grep -Fq "$avail_path" && return 0
+  fi
+
+  return 1
 }
 
 get_nginx_config_path() {
@@ -145,9 +168,9 @@ ensure_domain_mapping() {
   if ! grep -qE "^[[:space:]]*127\\.0\\.0\\.1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
     echo "127.0.0.1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
   fi
-  if ! grep -qE "^[[:space:]]*::1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
-    echo "::1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
-  fi
+  # if ! grep -qE "^[[:space:]]*::1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
+  #   echo "::1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
+  # fi
 
   # Refresh resolver cache when available.
   if command -v resolvectl >/dev/null 2>&1; then
@@ -177,7 +200,7 @@ create_nginx() {
 
   socket="$(get_php_socket "$php_version")"
   config="$(get_nginx_config_path "$name")"
-  project_root="$SITES_DIR/$name/public"
+  project_root="${3:-$SITES_DIR/$name}/public"
 
   ensure_nginx_include_exists
   sudo_cmd mkdir -p "$(dirname "$config")"
@@ -235,7 +258,11 @@ create_nginx() {
     echo "Check include directives inside /etc/nginx/nginx.conf"
     exit 1
   fi
-  sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart
+  # Prefer reload (graceful, zero-downtime) when only adding/updating a site.
+  sudo_cmd systemctl reload nginx 2>/dev/null \
+    || sudo_cmd systemctl restart nginx 2>/dev/null \
+    || sudo_cmd service nginx reload 2>/dev/null \
+    || sudo_cmd service nginx restart
 }
 
 diagnose_project() {

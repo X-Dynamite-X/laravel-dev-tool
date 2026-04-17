@@ -6,8 +6,9 @@ can_connect_mysql() {
   local host="$1"
   local user="$2"
   local pass="${3:-}"
+  local port="${4:-${DB_PORT:-3306}}"
 
-  MYSQL_PWD="$pass" mysql -h "$host" -u "$user" -e "SELECT 1;" >/dev/null 2>&1
+  MYSQL_PWD="$pass" mysql -h "$host" -P "$port" -u "$user" -e "SELECT 1;" >/dev/null 2>&1
 }
 
 escape_sql_string() {
@@ -21,18 +22,19 @@ can_connect_mysql_as_sudo_root() {
 create_database() {
   local db="$1"
   local host="${DB_HOST:-127.0.0.1}"
+  local port="${DB_PORT:-3306}"
   local user="${DB_USER:-$USER}"
   local pass="${DB_PASSWORD:-}"
   local sudo_user
   local esc_user
   local esc_pass
 
-  if ! can_connect_mysql "$host" "$user" "$pass"; then
-    if can_connect_mysql "127.0.0.1" "$USER" ""; then
+  if ! can_connect_mysql "$host" "$user" "$pass" "$port"; then
+    if can_connect_mysql "127.0.0.1" "$USER" "" "$port"; then
       host="127.0.0.1"
       user="$USER"
       pass=""
-    elif can_connect_mysql "127.0.0.1" "root" ""; then
+    elif can_connect_mysql "127.0.0.1" "root" "" "$port"; then
       host="127.0.0.1"
       user="root"
       pass=""
@@ -50,13 +52,14 @@ create_database() {
       user="$sudo_user"
       pass=""
     else
-      echo "Error: could not connect to MySQL. Update DB settings in config/config.env"
+      echo "Error: could not connect to MySQL/MariaDB. Update DB settings in ~/.config/laravel-dev/config.env"
       exit 1
     fi
   fi
 
   DB_HOST="$host"
+  DB_PORT="$port"
   DB_USER="$user"
   DB_PASSWORD="$pass"
-  MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -u "$DB_USER" -e "CREATE DATABASE IF NOT EXISTS \`$db\`;"
+  MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -e "CREATE DATABASE IF NOT EXISTS \`$db\`;"
 }

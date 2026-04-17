@@ -67,8 +67,10 @@ usage() {
   cat <<USAGE
 Usage:
   laravel-dev create <project> <php-version>
+  laravel-dev link <project> <path> [php-version]
   laravel-dev delete <project>
   laravel-dev repair <project>
+  laravel-dev configure-db <project> [path]
   laravel-dev diagnose <project>
   laravel-dev list
   laravel-dev php-versions
@@ -181,6 +183,19 @@ case "$COMMAND" in
     echo "Project Ready"
     echo "http://$PROJECT.test"
     ;;
+  
+  link)
+    LINK_PATH="${3:-}"
+    LINK_PHP_VERSION="${4:-}"
+    if [[ -z "$PROJECT" || -z "$LINK_PATH" ]]; then
+      echo "Usage: laravel-dev link <name> <path> [php-version]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    validate_domain_project_name "$PROJECT"
+    require_system_access
+    link_project "$PROJECT" "$LINK_PATH" "$LINK_PHP_VERSION"
+    ;;
 
   delete)
     if [[ -z "$PROJECT" ]]; then
@@ -204,6 +219,21 @@ case "$COMMAND" in
     REPAIR_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
     validate_php_version "$REPAIR_PHP_VERSION"
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
+    ;;
+
+  configure-db)
+    if [[ -z "$PROJECT" ]]; then
+      usage
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    # Optional explicit path as third argument; falls back to SITES_DIR/<project>.
+    CONFIGURE_DB_PATH="${PHP_VERSION:-}"
+    if [[ -n "$CONFIGURE_DB_PATH" ]]; then
+      update_project_db "$PROJECT" "$CONFIGURE_DB_PATH"
+    else
+      update_project_db "$PROJECT"
+    fi
     ;;
 
   diagnose)

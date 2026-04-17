@@ -21,9 +21,18 @@ configure_project_env() {
     return 0
   fi
 
-  update_env_key "$env_file" "DB_CONNECTION" "mysql"
+  # Map DB_TYPE values to Laravel connection driver names.
+  local db_connection
+  case "${DB_TYPE:-mysql}" in
+    mariadb)           db_connection="mysql"   ;;  # MariaDB uses the mysql driver in Laravel
+    postgresql|postgres) db_connection="pgsql" ;;
+    sqlite)            db_connection="sqlite"  ;;
+    *)                 db_connection="${DB_TYPE:-mysql}" ;;
+  esac
+
+  update_env_key "$env_file" "DB_CONNECTION" "$db_connection"
   update_env_key "$env_file" "DB_HOST" "$DB_HOST"
-  update_env_key "$env_file" "DB_PORT" "3306"
+  update_env_key "$env_file" "DB_PORT" "${DB_PORT:-3306}"
   update_env_key "$env_file" "DB_DATABASE" "$name"
   update_env_key "$env_file" "DB_USERNAME" "$DB_USER"
   update_env_key "$env_file" "DB_PASSWORD" "${DB_PASSWORD:-}"
@@ -224,7 +233,7 @@ delete_project() {
 
 repair_project() {
   local name="$1"
-  local dir="$SITES_DIR/$name"
+  local dir="${2:-$SITES_DIR/$name}"
 
   if [[ ! -d "$dir" ]]; then
     echo "Error: project not found: $dir"
@@ -234,4 +243,54 @@ repair_project() {
   configure_project_env "$dir" "$name"
   fix_project_permissions "$dir"
   echo "Repaired runtime permissions for: $name"
+}
+
+# Apply the current global DB settings (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD,
+# DB_TYPE) to a project's .env without touching any other settings.
+update_project_db() {
+  local name="$1"
+  local dir="${2:-$SITES_DIR/$name}"
+
+  if [[ ! -d "$dir" ]]; then
+    echo "Error: project not found: $dir"
+    exit 1
+  fi
+
+  configure_project_env "$dir" "$name"
+  echo "Database configuration updated for: $name"
+}
+
+link_project() {
+  local name="$1"
+  local path="$2"
+  local php_version="${3:-}"
+
+  if [[ ! -d "$path" ]]; then
+    echo "Error: Path does not exist: $path"
+    exit 1
+  fi
+
+  if [[ ! -f "$path/artisan" ]]; then
+    echo "Warning: Artisan not found in $path. Is this a Laravel project?"
+  fi
+
+  if [[ -z "$php_version" ]]; then
+    php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || echo "8.4")"
+  fi
+
+  echo "Linking existing project '$name' from '$path'..."
+
+  # Create database if missing
+  if declare -F create_database >/dev/null 2>&1; then
+    create_database "$name"
+  fi
+
+  # Setup Nginx
+  create_nginx "$name" "$php_version" "$path"
+
+  # Configure .env and permissions
+  configure_project_env "$path" "$name"
+  fix_project_permissions "$path"
+
+  echo "Successfully linked project: $name"
 }
