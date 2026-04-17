@@ -56,6 +56,12 @@ def run_webkit_app(url: str, server_proc):
 
     win = Gtk.Window(title="Laravel Dev")
     win.set_default_size(1220, 820)
+    icon_path = os.path.join(os.environ.get("LARAVEL_DEV_BASE_DIR", "/opt/laravel-dev"), "assets", "laravel-dev.png")
+    if os.path.isfile(icon_path):
+        try:
+            win.set_icon_from_file(icon_path)
+        except Exception:
+            pass
 
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
     toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

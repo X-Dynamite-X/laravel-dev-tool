@@ -242,9 +242,22 @@ create_nginx() {
     exit 1
   fi
 
-  if [[ -d /etc/nginx/sites-enabled ]]; then
+  # ── Symlink: sites-available → sites-enabled ──────────────────────────
+  # When the sites-available/sites-enabled layout is present (Debian/Ubuntu),
+  # ensure sites-enabled exists and the symlink is always created/updated.
+  if [[ -d /etc/nginx/sites-available ]]; then
+    sudo_cmd mkdir -p /etc/nginx/sites-enabled
+    local symlink_target="/etc/nginx/sites-enabled/$name"
+    if [[ -L "$symlink_target" || -e "$symlink_target" ]]; then
+      sudo_cmd rm -f "$symlink_target"
+    fi
+    sudo_cmd ln -s "$config" "$symlink_target"
+    echo "Nginx: symlink created → $symlink_target → $config"
+  elif [[ -d /etc/nginx/sites-enabled ]]; then
+    # sites-enabled exists but sites-available doesn't (unusual layout).
     sudo_cmd ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
   fi
+  # ──────────────────────────────────────────────────────────────────────
 
   if ! nginx_loads_path "$config"; then
     ensure_nginx_include_exists

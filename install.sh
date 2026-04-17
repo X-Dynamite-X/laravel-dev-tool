@@ -241,6 +241,23 @@ if [[ -f assets/laravel-dev.desktop ]]; then
   sudo cp assets/laravel-dev.desktop "$DESKTOP_FILE"
 fi
 
+if [[ -f assets/laravel-dev.svg ]]; then
+  sudo mkdir -p /usr/share/icons/hicolor/scalable/apps
+  sudo cp assets/laravel-dev.svg /usr/share/icons/hicolor/scalable/apps/laravel-dev.svg
+fi
+
+# Install app icon into hicolor icon theme (all common sizes)
+if [[ -f assets/laravel-dev.png ]]; then
+  for size in 512x512 256x256 128x128 64x64 48x48 32x32; do
+    sudo mkdir -p "/usr/share/icons/hicolor/${size}/apps"
+    sudo cp assets/laravel-dev.png "/usr/share/icons/hicolor/${size}/apps/laravel-dev.png"
+  done
+  # Update icon cache if gtk-update-icon-cache is available
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+fi
+
 sudo ln -sf "$INSTALL_DIR/bin/laravel-dev" /usr/local/bin/laravel-dev
 sudo chmod +x /usr/local/bin/laravel-dev
 sudo chmod +x "$INSTALL_DIR/bin/laravel-dev"

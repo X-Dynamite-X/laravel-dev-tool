@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Laravel Dev
-Comment=Laravel Dev local panel
+GenericName=Laravel Development Panel
+Comment=Local Laravel development manager for Linux
 Exec=laravel-dev app
+Icon=laravel-dev
 Terminal=false
-Categories=Development;
+Categories=Development;WebDevelopment;
 StartupNotify=true
+StartupWMClass=laravel-dev
