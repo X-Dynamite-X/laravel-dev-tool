@@ -17,7 +17,7 @@ function h(mixed $value): string
 
 function allowed_views(): array
 {
-    return ['dashboard', 'projects', 'create', 'link', 'services', 'settings', 'logs'];
+    return ['dashboard', 'projects', 'create', 'link', 'git', 'services', 'settings', 'logs'];
 }
 
 function normalize_view(?string $view): string
@@ -30,6 +30,7 @@ function view_for_action(string $action): string
 {
     return match ($action) {
         'create' => 'create',
+        'git_clone', 'git_fetch', 'git_pull', 'git_push' => 'git',
         'link' => 'link',
         'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop' => 'services',
         'save_settings' => 'settings',
@@ -129,6 +130,25 @@ function run_cmd(string $command): array
     $code = 0;
     exec($command . ' 2>&1', $output, $code);
     return ['code' => $code, 'output' => implode("\n", $output)];
+}
+
+function redact_sensitive_text(string $text, array $secrets): string
+{
+    foreach ($secrets as $secret) {
+        $secret = trim($secret);
+        if ($secret === '') {
+            continue;
+        }
+
+        $text = str_replace($secret, '[REDACTED]', $text);
+    }
+
+    return $text;
+}
+
+function sanitize_git_text(string $text): string
+{
+    return preg_replace('#(https?://)([^/\s]+)@#', '$1***@', $text) ?? $text;
 }
 
 function command_lines(string $command): array
@@ -299,6 +319,85 @@ function detect_optional_services(): array
     return $found;
 }
 
+function git_is_available(): bool
+{
+    $code = 1;
+    exec('git --version >/dev/null 2>&1', $out, $code);
+    return $code === 0;
+}
+
+function is_git_repository(string $path): bool
+{
+    if (!is_dir($path) || !git_is_available()) {
+        return false;
+    }
+
+    $code = 1;
+    exec('git -C ' . escapeshellarg($path) . ' rev-parse --is-inside-work-tree >/dev/null 2>&1', $out, $code);
+    return $code === 0;
+}
+
+function git_command(string $path, string $args): array
+{
+    return run_cmd('git -C ' . escapeshellarg($path) . ' ' . $args);
+}
+
+function sanitize_git_remote_url(string $url): string
+{
+    return sanitize_git_text($url);
+}
+
+function git_project_summary(string $path): ?array
+{
+    if (!is_git_repository($path)) {
+        return null;
+    }
+
+    $branchResult = git_command($path, 'symbolic-ref --short HEAD');
+    if ($branchResult['code'] === 0 && trim($branchResult['output']) !== '') {
+        $branch = trim($branchResult['output']);
+    } else {
+        $branch = trim(git_command($path, 'rev-parse --short HEAD')['output']);
+    }
+
+    $remoteResult = git_command($path, 'remote get-url origin');
+    $remote = $remoteResult['code'] === 0 ? sanitize_git_remote_url(trim($remoteResult['output'])) : 'No origin remote';
+
+    $statusResult = git_command($path, 'status --short --branch');
+    $statusOutput = trim(sanitize_git_text($statusResult['output']));
+    $dirty = false;
+    foreach (preg_split('/\R+/', $statusOutput) ?: [] as $line) {
+        $trimmed = trim($line);
+        if ($trimmed !== '' && !str_starts_with($trimmed, '##')) {
+            $dirty = true;
+            break;
+        }
+    }
+
+    $upstreamResult = git_command($path, 'rev-parse --abbrev-ref @{upstream}');
+    $upstream = $upstreamResult['code'] === 0 ? trim($upstreamResult['output']) : '';
+    $ahead = 0;
+    $behind = 0;
+
+    if ($upstream !== '') {
+        $countsResult = git_command($path, 'rev-list --left-right --count @{upstream}...HEAD');
+        if ($countsResult['code'] === 0 && preg_match('/^\s*(\d+)\s+(\d+)\s*$/', trim($countsResult['output']), $matches)) {
+            $behind = (int)$matches[1];
+            $ahead = (int)$matches[2];
+        }
+    }
+
+    return [
+        'branch' => $branch !== '' ? $branch : 'unknown',
+        'remote' => $remote,
+        'dirty' => $dirty,
+        'status_output' => $statusOutput !== '' ? $statusOutput : '## clean',
+        'upstream' => $upstream,
+        'ahead' => $ahead,
+        'behind' => $behind,
+    ];
+}
+
 function ensure_service_unit(string $unit): string
 {
     $templates = [
@@ -450,6 +549,7 @@ $commandLog = '';
 $logNotice = '';
 $action = '';
 $actionTarget = '';
+$secretsToRedact = [];
 $currentView = normalize_view($_GET['view'] ?? 'dashboard');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -548,6 +648,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $message = "Project '$name' linked successfully from $path.";
             } else {
                 $error = "Linking failed for '$name'.";
+            }
+        }
+    }
+
+    if ($error === '' && $action === 'git_clone') {
+        $name = trim($_POST['project_name'] ?? '');
+        $repoUrl = trim($_POST['repository_url'] ?? '');
+        $phpVersion = trim($_POST['php_version'] ?? $defaultPhpVersion);
+        $gitToken = (string)($_POST['git_token'] ?? '');
+        $actionTarget = $name !== '' ? $name : $repoUrl;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
+        } elseif ($repoUrl === '') {
+            $error = 'Repository URL is required.';
+        } elseif (!preg_match('/^(https?:\/\/|ssh:\/\/|git@).+$/', $repoUrl)) {
+            $error = 'Invalid repository URL.';
+        } elseif (!in_array($phpVersion, $availablePhpVersions, true)) {
+            $error = 'Invalid PHP version.';
+        } else {
+            $cmd = $baseEnv . $cli . ' git-clone '
+                . escapeshellarg($name) . ' '
+                . escapeshellarg($repoUrl) . ' '
+                . escapeshellarg($phpVersion);
+
+            if ($gitToken !== '') {
+                $cmd .= ' ' . escapeshellarg($gitToken);
+                $secretsToRedact[] = $gitToken;
+            }
+
+            $result = run_cmd($cmd);
+            $commandLog = redact_sensitive_text(sanitize_git_text($result['output']), $secretsToRedact);
+            if ($result['code'] === 0) {
+                $message = "Repository cloned into '$name' successfully.";
+            } else {
+                $error = "Clone failed for '$name'.";
             }
         }
     }
@@ -690,6 +828,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error === '' && in_array($action, ['git_fetch', 'git_pull', 'git_push'], true)) {
+        $projectPath = trim($_POST['project_path'] ?? '');
+        $projectName = trim($_POST['project_name'] ?? '');
+        $actionTarget = $projectName !== '' ? $projectName : $projectPath;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif ($projectPath === '' || !is_dir($projectPath)) {
+            $error = 'Project path not found.';
+        } elseif (!is_git_repository($projectPath)) {
+            $error = 'Selected project is not a Git repository.';
+        } else {
+            $gitArgs = match ($action) {
+                'git_fetch' => 'fetch --all --prune',
+                'git_pull' => 'pull --ff-only',
+                'git_push' => 'push',
+                default => '',
+            };
+            $result = git_command($projectPath, $gitArgs);
+            $commandLog = sanitize_git_text($result['output']);
+
+            if ($result['code'] === 0) {
+                $message = match ($action) {
+                    'git_fetch' => "Fetched latest refs for '$actionTarget'.",
+                    'git_pull' => "Pulled latest changes for '$actionTarget'.",
+                    'git_push' => "Pushed local commits for '$actionTarget'.",
+                    default => 'Git action completed.',
+                };
+            } else {
+                $error = match ($action) {
+                    'git_fetch' => "Fetch failed for '$actionTarget'.",
+                    'git_pull' => "Pull failed for '$actionTarget'.",
+                    'git_push' => "Push failed for '$actionTarget'.",
+                    default => 'Git action failed.',
+                };
+            }
+        }
+    }
+
     if ($error === '' && $action === 'remove_cron') {
         $cronLine = trim($_POST['cron_line'] ?? '');
         $actionTarget = $cronLine;
@@ -784,17 +961,27 @@ foreach ($phpFpmServices as $service) {
 $optionalServices = detect_optional_services();
 $activityLogs = read_activity_logs($activityLogFile, 60);
 $latestActivity = $activityLogs[0] ?? null;
+$gitProjects = [];
+foreach ($projects as $projectName => $projectPath) {
+    $gitSummary = git_project_summary($projectPath);
+    if ($gitSummary !== null) {
+        $gitProjects[$projectName] = $gitSummary + ['path' => $projectPath];
+    }
+}
 
 $projectCount = count($projects);
 $coreActiveCount = count(array_filter($services, static fn(string $status): bool => $status === 'active'));
 $coreInactiveCount = count($services) - $coreActiveCount;
 $optionalActiveCount = count(array_filter($optionalServices, static fn(array $service): bool => ($service['status'] ?? '') === 'active'));
 $optionalInstalledCount = count($optionalServices);
+$gitRepoCount = count($gitProjects);
+$gitDirtyCount = count(array_filter($gitProjects, static fn(array $project): bool => (bool)($project['dirty'] ?? false)));
 $activeViewTitle = [
     'dashboard' => 'Dashboard',
     'projects' => 'Projects',
     'create' => 'Create Project',
     'link' => 'Link Existing Project',
+    'git' => 'Git',
     'services' => 'Services',
     'settings' => 'Settings',
     'logs' => 'Logs',
@@ -804,6 +991,7 @@ $activeViewSubtitle = [
     'projects' => 'Inspect, repair, configure databases, and manage cron jobs.',
     'create' => 'Provision a new Laravel project with the selected PHP version.',
     'link' => 'Register an existing Laravel codebase inside Laravel Dev.',
+    'git' => 'Clone repositories and run the most common Git actions from one place.',
     'services' => 'Monitor and control core and optional local services.',
     'settings' => 'Control default paths and database preferences.',
     'logs' => 'Review recent actions, failures, and command output.',
@@ -1629,6 +1817,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     'projects' => ['icon' => '▦', 'title' => 'Projects', 'subtitle' => 'Manage local apps'],
                     'create' => ['icon' => '＋', 'title' => 'Create Project', 'subtitle' => 'Scaffold a new app'],
                     'link' => ['icon' => '⇢', 'title' => 'Link Project', 'subtitle' => 'Bring existing code'],
+                    'git' => ['icon' => '⑂', 'title' => 'Git', 'subtitle' => 'Clone, pull, push'],
                     'services' => ['icon' => '◌', 'title' => 'Services', 'subtitle' => 'Runtime health'],
                     'settings' => ['icon' => '⚙', 'title' => 'Settings', 'subtitle' => 'Paths and defaults'],
                     'logs' => ['icon' => '≡', 'title' => 'Logs', 'subtitle' => 'Errors and output'],
@@ -1727,6 +1916,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                         <div class="quick-actions">
                             <a class="button-link button-primary" href="<?= h(view_url('create')) ?>">Create Project</a>
                             <a class="button-link button-secondary" href="<?= h(view_url('projects')) ?>">Open Projects</a>
+                            <a class="button-link button-secondary" href="<?= h(view_url('git')) ?>">Open Git</a>
                             <a class="button-link button-secondary" href="<?= h(view_url('services')) ?>">Review Services</a>
                             <a class="button-link button-secondary" href="<?= h(view_url('logs')) ?>">Open Logs</a>
                         </div>
@@ -1881,6 +2071,165 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 <a class="button-link button-secondary" href="<?= h(view_url('projects')) ?>">View Projects</a>
                             </div>
                         </form>
+                    </div>
+                </section>
+            <?php endif; ?>
+
+            <?php if ($currentView === 'git'): ?>
+                <section class="split-grid">
+                    <article class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Clone a repository</h2>
+                                <p class="panel-subtitle">Download a Laravel project with Git, optionally pass a token for private repositories, and link it into Laravel Dev automatically.</p>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <?php if (!git_is_available()): ?>
+                                <div class="empty-state">
+                                    <h3>Git is not available</h3>
+                                    <p>Install <code>git</code> first, then come back to use clone, pull, push, and fetch from this tab.</p>
+                                </div>
+                            <?php else: ?>
+                                <form method="post" autocomplete="off">
+                                    <input type="hidden" name="action" value="git_clone">
+                                    <?= current_view_input('git') ?>
+                                    <div class="form-grid">
+                                        <label>
+                                            Project name
+                                            <span class="field-note">This becomes <code>name.test</code> if the repository is a Laravel app.</span>
+                                            <input type="text" name="project_name" placeholder="e.g. client-portal" required>
+                                        </label>
+                                        <label>
+                                            PHP version
+                                            <select name="php_version">
+                                                <?php foreach ($availablePhpVersions as $version): ?>
+                                                    <option value="<?= h($version) ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>PHP <?= h($version) ?></option>
+                                                <?php endforeach; ?>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <label>
+                                        Repository URL
+                                        <span class="field-note">Examples: <code>https://github.com/org/repo.git</code> or <code>git@github.com:org/repo.git</code>.</span>
+                                        <input type="text" name="repository_url" placeholder="https://github.com/org/repo.git" required>
+                                    </label>
+                                    <label>
+                                        Token (optional)
+                                        <span class="field-note">Leave this empty for public repositories or SSH clone URLs. It is redacted from the activity log.</span>
+                                        <input type="password" name="git_token" placeholder="Optional access token">
+                                    </label>
+                                    <p class="helper-text">The repository is cloned into <code><?= h($sitesDir) ?></code>. If Laravel files are detected, Laravel Dev will also configure Nginx, database defaults, and permissions.</p>
+                                    <div class="button-row">
+                                        <button class="button-primary" type="submit">Clone Repository</button>
+                                    </div>
+                                </form>
+                            <?php endif; ?>
+                        </div>
+                    </article>
+
+                    <aside class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Git overview</h2>
+                                <p class="panel-subtitle">A quick snapshot of the repositories Laravel Dev can already control.</p>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <div class="stack">
+                                <div class="status-item">
+                                    <div class="status-meta">
+                                        <strong>Detected Git repositories</strong>
+                                        <span><?= h((string)$gitRepoCount) ?> repository(ies)</span>
+                                    </div>
+                                </div>
+                                <div class="status-item">
+                                    <div class="status-meta">
+                                        <strong>Working trees with local changes</strong>
+                                        <span><?= h((string)$gitDirtyCount) ?> repository(ies)</span>
+                                    </div>
+                                </div>
+                                <div class="status-item">
+                                    <div class="status-meta">
+                                        <strong>Supported actions</strong>
+                                        <span><code>clone</code>, <code>fetch</code>, <code>pull --ff-only</code>, and <code>push</code>.</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </aside>
+                </section>
+
+                <section class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2 class="panel-title">Repository actions</h2>
+                            <p class="panel-subtitle">Use these controls to sync each project without dropping into the terminal.</p>
+                        </div>
+                    </div>
+                    <div class="panel-body">
+                        <?php if ($gitProjects === []): ?>
+                            <div class="empty-state">
+                                <h3>No Git repositories detected</h3>
+                                <p>Clone a repository from the form above or link a project that already contains a <code>.git</code> directory.</p>
+                            </div>
+                        <?php else: ?>
+                            <div class="projects-list">
+                                <?php foreach ($gitProjects as $projectName => $gitProject): ?>
+                                    <?php
+                                    $syncSummary = [];
+                                    if (($gitProject['upstream'] ?? '') !== '') {
+                                        $syncSummary[] = 'Upstream: ' . $gitProject['upstream'];
+                                        $syncSummary[] = 'Ahead ' . (string)$gitProject['ahead'];
+                                        $syncSummary[] = 'Behind ' . (string)$gitProject['behind'];
+                                    } else {
+                                        $syncSummary[] = 'No upstream tracking branch';
+                                    }
+                                    ?>
+                                    <article class="project-card">
+                                        <div class="project-head">
+                                            <div>
+                                                <div class="project-name"><?= h($projectName) ?></div>
+                                                <div class="project-meta"><?= h($gitProject['path']) ?></div>
+                                                <span class="badge"><?= h((string)$gitProject['branch']) ?></span>
+                                                <span class="badge" style="<?= ($gitProject['dirty'] ?? false) ? 'background: var(--warn-soft); border-color: rgba(183, 121, 31, 0.22); color: var(--warn);' : 'background: var(--ok-soft); border-color: rgba(12, 139, 99, 0.22); color: var(--ok);' ?>">
+                                                    <?= ($gitProject['dirty'] ?? false) ? 'Local Changes' : 'Clean' ?>
+                                                </span>
+                                            </div>
+                                            <div class="project-actions">
+                                                <?php foreach (['git_fetch' => ['label' => 'Fetch', 'class' => 'button-secondary'], 'git_pull' => ['label' => 'Pull', 'class' => 'button-primary'], 'git_push' => ['label' => 'Push', 'class' => 'button-secondary']] as $gitAction => $meta): ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="<?= h($gitAction) ?>">
+                                                        <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
+                                                        <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
+                                                        <?= current_view_input('git') ?>
+                                                        <button class="<?= h($meta['class']) ?>" type="submit"><?= h($meta['label']) ?></button>
+                                                    </form>
+                                                <?php endforeach; ?>
+                                            </div>
+                                        </div>
+                                        <div class="stack">
+                                            <div class="status-item">
+                                                <div class="status-meta">
+                                                    <strong>Remote</strong>
+                                                    <span><?= h((string)$gitProject['remote']) ?></span>
+                                                </div>
+                                            </div>
+                                            <div class="status-item">
+                                                <div class="status-meta">
+                                                    <strong>Sync status</strong>
+                                                    <span><?= h(implode(' • ', $syncSummary)) ?></span>
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <strong style="display: block; margin-bottom: 10px;">Working tree</strong>
+                                                <pre class="code-block"><?= h((string)$gitProject['status_output']) ?></pre>
+                                            </div>
+                                        </div>
+                                    </article>
+                                <?php endforeach; ?>
+                            </div>
+                        <?php endif; ?>
                     </div>
                 </section>
             <?php endif; ?>

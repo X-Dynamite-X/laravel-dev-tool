@@ -3,8 +3,12 @@
 set -euo pipefail
 
 COMMAND=${1:-}
-PROJECT=${2:-}
-PHP_VERSION=${3:-}
+ARG1=${2:-}
+ARG2=${3:-}
+ARG3=${4:-}
+ARG4=${5:-}
+PROJECT=${ARG1:-}
+PHP_VERSION=${ARG2:-}
 
 BASE_DIR=${LARAVEL_DEV_BASE_DIR:-/opt/laravel-dev}
 
@@ -23,6 +27,8 @@ source "$BASE_DIR/core/NginxManager.sh"
 source "$BASE_DIR/core/DatabaseManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/PHPManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/GitManager.sh"
 
 load_config
 
@@ -70,6 +76,11 @@ Usage:
   laravel-dev link <project> <path> [php-version]
   laravel-dev delete <project>
   laravel-dev repair <project>
+  laravel-dev git-clone <project> <repository-url> [php-version] [token]
+  laravel-dev git-fetch <project-or-path>
+  laravel-dev git-pull <project-or-path>
+  laravel-dev git-push <project-or-path>
+  laravel-dev git-status <project-or-path>
   laravel-dev configure-db <project> [path]
   laravel-dev diagnose <project>
   laravel-dev list
@@ -219,6 +230,55 @@ case "$COMMAND" in
     REPAIR_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
     validate_php_version "$REPAIR_PHP_VERSION"
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
+    ;;
+
+  git-clone)
+    GIT_REPOSITORY_URL="${ARG2:-}"
+    GIT_PHP_VERSION="${ARG3:-$(default_php_version)}"
+    GIT_TOKEN="${ARG4:-}"
+
+    if [[ -z "$PROJECT" || -z "$GIT_REPOSITORY_URL" ]]; then
+      echo "Usage: laravel-dev git-clone <project> <repository-url> [php-version] [token]"
+      exit 1
+    fi
+
+    validate_project_name "$PROJECT"
+    validate_domain_project_name "$PROJECT"
+    validate_php_version "$GIT_PHP_VERSION"
+    require_system_access
+    clone_project_repo "$PROJECT" "$GIT_REPOSITORY_URL" "$GIT_PHP_VERSION" "$GIT_TOKEN"
+    ;;
+
+  git-fetch)
+    if [[ -z "$ARG1" ]]; then
+      echo "Usage: laravel-dev git-fetch <project-or-path>"
+      exit 1
+    fi
+    run_project_git_command "$ARG1" "fetch"
+    ;;
+
+  git-pull)
+    if [[ -z "$ARG1" ]]; then
+      echo "Usage: laravel-dev git-pull <project-or-path>"
+      exit 1
+    fi
+    run_project_git_command "$ARG1" "pull"
+    ;;
+
+  git-push)
+    if [[ -z "$ARG1" ]]; then
+      echo "Usage: laravel-dev git-push <project-or-path>"
+      exit 1
+    fi
+    run_project_git_command "$ARG1" "push"
+    ;;
+
+  git-status)
+    if [[ -z "$ARG1" ]]; then
+      echo "Usage: laravel-dev git-status <project-or-path>"
+      exit 1
+    fi
+    run_project_git_command "$ARG1" "status"
     ;;
 
   configure-db)
