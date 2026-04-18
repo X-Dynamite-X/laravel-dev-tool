@@ -115,12 +115,16 @@ def run_webkit_app(url: str, server_proc):
 def main() -> int:
     base_dir = os.environ.get("LARAVEL_DEV_BASE_DIR", "/opt/laravel-dev")
     port = int(os.environ.get("WEB_PORT", "4040"))
-    url = f"http://127.0.0.1:{port}"
+    bind_host = os.environ.get("WEB_BIND_HOST", "0.0.0.0")
+    public_host = os.environ.get("WEB_APP_HOST", "127.0.0.1")
+    public_scheme = os.environ.get("WEB_PUBLIC_SCHEME", "http")
+    url = f"{public_scheme}://{public_host}:{port}"
+
     server_proc = None
 
-    if can_bind("127.0.0.1", port):
+    if can_bind(bind_host, port):
         server_proc = subprocess.Popen(
-            ["php", "-S", f"127.0.0.1:{port}", "-t", os.path.join(base_dir, "public")],
+            ["php", "-S", f"{bind_host}:{port}", "-t", os.path.join(base_dir, "public")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             preexec_fn=os.setsid,

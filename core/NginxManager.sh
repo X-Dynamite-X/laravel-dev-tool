@@ -163,7 +163,7 @@ detect_project_php_version() {
 
 ensure_domain_mapping() {
   local name="$1"
-  local domain="${name}.test"
+  local domain="${2:-${name}.test}"
 
   if ! grep -qE "^[[:space:]]*127\\.0\\.0\\.1([[:space:]]+[^#[:space:]]+)*[[:space:]]+${domain}([[:space:]]|$)" /etc/hosts; then
     echo "127.0.0.1 ${domain}" | sudo_cmd tee -a /etc/hosts >/dev/null
@@ -263,7 +263,7 @@ create_nginx() {
     ensure_nginx_include_exists
   fi
 
-  ensure_domain_mapping "$name"
+  ensure_domain_mapping "$name" "${name}.test"
 
   sudo_cmd nginx -t
   if ! nginx_loads_path "$config"; then
@@ -276,6 +276,42 @@ create_nginx() {
     || sudo_cmd systemctl restart nginx 2>/dev/null \
     || sudo_cmd service nginx reload 2>/dev/null \
     || sudo_cmd service nginx restart
+}
+
+create_node_nginx() {
+  local name="$1"
+  local project_port="$2"
+  local domain="${3:-${name}.test}"
+  local config
+
+  config="$(get_nginx_config_path "$name")"
+  ensure_nginx_include_exists
+  sudo_cmd mkdir -p "$(dirname "$config")"
+
+  if [[ ! -f "$BASE_DIR/config/nginx-node-template.conf" ]]; then
+    echo "Error: node nginx template not found"
+    exit 1
+  fi
+
+  sudo_cmd cp "$BASE_DIR/config/nginx-node-template.conf" "$config"
+  sudo_cmd sed -i "s/PROJECT_PORT/$project_port/g" "$config"
+  sudo_cmd sed -i "s/PROJECT/$name/g" "$config"
+
+  if [[ -d /etc/nginx/sites-available ]]; then
+    sudo_cmd mkdir -p /etc/nginx/sites-enabled
+    sudo_cmd rm -f "/etc/nginx/sites-enabled/$name"
+    sudo_cmd ln -s "$config" "/etc/nginx/sites-enabled/$name"
+  elif [[ -d /etc/nginx/sites-enabled ]]; then
+    sudo_cmd ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
+  fi
+
+  ensure_domain_mapping "$name" "$domain"
+  sudo_cmd nginx -t
+  sudo_cmd systemctl reload nginx 2>/dev/null \
+    || sudo_cmd systemctl restart nginx 2>/dev/null \
+    || sudo_cmd service nginx reload 2>/dev/null \
+    || sudo_cmd service nginx restart
+  echo "Node Nginx ready: http://${domain}"
 }
 
 diagnose_project() {

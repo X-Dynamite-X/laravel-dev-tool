@@ -16,10 +16,13 @@ This separation keeps development work in the private repository while the publi
 Laravel Dev is a Linux-first local development tool for Laravel projects. It provides:
 
 - A CLI for creating, linking, repairing, listing, and diagnosing Laravel projects
+- Managed Node workspaces for `Next.js`, `Nuxt`, and `NestJS`
 - A local dashboard built with PHP
 - A Linux desktop wrapper built with GTK/WebKit
 - Local service management for Nginx, database, and PHP-FPM
-- Project-level database configuration and cron management
+- Project-level database configuration, cron management, and workspace linking
+- Search and filtering across managed projects
+- Local/LAN/public-oriented dashboard access settings
 - A branded UI with light/dark mode and activity logs
 
 ## Main Repository Structure
@@ -27,7 +30,7 @@ Laravel Dev is a Linux-first local development tool for Laravel projects. It pro
 - `bin/laravel-dev`
   Main CLI entrypoint.
 - `core/`
-  Bash managers for project setup, Nginx, database, PHP, and config logic.
+  Bash managers for project setup, registry, Node runtimes, Nginx, database, PHP, and config logic.
 - `public/`
   Dashboard backend and UI.
 - `ui/linux-app.py`
@@ -87,6 +90,8 @@ This generates:
 - `dist/laravel-dev-<version>-installer.sh`
 - `./laravel-dev-installer.sh`
 
+It also syncs the latest public release assets into `github-release/`.
+
 ## Public Repository Workflow
 
 After building a release, update the public release directory:
@@ -138,6 +143,29 @@ Supported package manager families in the current installer:
 - `dnf`
 - `yum`
 - `zypper`
+
+The installer now also attempts to install:
+
+- Node.js and npm for managed `Next.js`, `Nuxt`, and `NestJS` projects
+- `cloudflared` when available for public tunnel workflows
+- `phpMyAdmin` when available for local database inspection
+
+## Dashboard Networking
+
+Laravel Dev now binds the dashboard to `0.0.0.0` by default so it can be reached from any network interface on the machine.
+
+The dashboard URL is controlled by config values:
+
+- `WEB_BIND_HOST`
+- `WEB_PUBLIC_HOST`
+- `WEB_PUBLIC_SCHEME`
+- `WEB_PORT`
+
+This allows users to:
+
+- Open the panel locally
+- Reach it from LAN IPs
+- Point a custom host or domain to the machine if they want a friendlier URL
 
 ## Maintenance Notes
 

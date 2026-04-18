@@ -20,6 +20,10 @@ fi
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/Config.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/AuthManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/RegistryManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/ProjectManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/NginxManager.sh"
@@ -28,59 +32,34 @@ source "$BASE_DIR/core/DatabaseManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/PHPManager.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/NodeManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/GitManager.sh"
 
 load_config
-
-SUDO_MODE="tty"
-SUDO_ASKPASS_BIN=""
-
-find_askpass_helper() {
-  local candidates=(
-    "$BASE_DIR/ui/sudo-askpass.sh"
-    "${SUDO_ASKPASS:-}"
-    "/usr/bin/ssh-askpass"
-    "/usr/bin/ssh-askpass-fullscreen"
-    "/usr/bin/ksshaskpass"
-    "/usr/lib/ssh/ssh-askpass"
-    "/usr/libexec/openssh/gnome-ssh-askpass"
-  )
-  local c=""
-  for c in "${candidates[@]}"; do
-    if [[ -n "$c" && -x "$c" ]]; then
-      echo "$c"
-      return 0
-    fi
-  done
-  echo ""
-}
-
-sudo_cmd() {
-  case "${SUDO_MODE:-tty}" in
-    askpass)
-      SUDO_ASKPASS="${SUDO_ASKPASS_BIN}" command sudo -A -p "Laravel Dev requires your system password." "$@"
-      ;;
-    noninteractive)
-      command sudo -n "$@"
-      ;;
-    *)
-      command sudo "$@"
-      ;;
-  esac
-}
 
 usage() {
   cat <<USAGE
 Usage:
   laravel-dev create <project> <php-version>
+  laravel-dev create-node <project> <framework> [role] [workspace-id]
   laravel-dev link <project> <path> [php-version]
+  laravel-dev link-node <project> <path> <framework> [role] [workspace-id]
   laravel-dev delete <project>
   laravel-dev repair <project>
+  laravel-dev start-project <project>
+  laravel-dev stop-project <project>
+  laravel-dev restart-project <project>
+  laravel-dev expose <project> <local|lan|public_tunnel|public_dns>
+  laravel-dev workspace-link <frontend> <backend> [workspace-id]
   laravel-dev git-clone <project> <repository-url> [php-version] [token]
   laravel-dev git-fetch <project-or-path>
   laravel-dev git-pull <project-or-path>
   laravel-dev git-push <project-or-path>
   laravel-dev git-status <project-or-path>
+  laravel-dev git <project-or-path> -- <git-args...>
+  laravel-dev auth-refresh
+  laravel-dev auth-sudo-status
   laravel-dev configure-db <project> [path]
   laravel-dev diagnose <project>
   laravel-dev list
@@ -121,51 +100,26 @@ validate_php_version() {
   exit 1
 }
 
-require_system_access() {
-  local askpass_bin=""
-
-  # Always try non-interactive sudo first (works with cached auth/NOPASSWD).
-  if sudo -n true 2>/dev/null; then
-    SUDO_MODE="noninteractive"
-    return 0
-  fi
-
-  # Then try GUI askpass flow for non-TTY app actions.
-  askpass_bin="$(find_askpass_helper)"
-  if [[ -n "$askpass_bin" && -n "${DISPLAY:-}" ]]; then
-    SUDO_MODE="askpass"
-    SUDO_ASKPASS_BIN="$askpass_bin"
-    if sudo_cmd -v 2>/dev/null; then
-      return 0
-    fi
-  fi
-
-  # Terminal fallback as last resort.
-  if [[ -t 0 ]]; then
-    SUDO_MODE="tty"
-    sudo_cmd -v
-    return 0
-  fi
-
-  echo "Error: sudo password is required but no terminal prompt is available."
-  echo "Run once in terminal: sudo -v"
-  echo "Or install/configure askpass (e.g. ssh-askpass) for GUI sudo prompts."
-  exit 1
-}
-
 open_dashboard() {
   local port="${WEB_PORT:-4040}"
-  local url="http://127.0.0.1:$port"
+  local bind_host="${WEB_BIND_HOST:-0.0.0.0}"
+  local public_host="${WEB_PUBLIC_HOST:-127.0.0.1}"
+  local public_scheme="${WEB_PUBLIC_SCHEME:-http}"
+  local url="${public_scheme}://${public_host}:$port"
 
   if command -v xdg-open >/dev/null 2>&1; then
     (sleep 1 && xdg-open "$url" >/dev/null 2>&1) &
   fi
 
-  php -S "127.0.0.1:$port" -t "$BASE_DIR/public"
+  php -S "${bind_host}:$port" -t "$BASE_DIR/public"
 }
 
 open_desktop_app() {
   export WEB_PORT="${WEB_PORT:-4040}"
+  export WEB_BIND_HOST="${WEB_BIND_HOST:-0.0.0.0}"
+  export WEB_PUBLIC_HOST="${WEB_PUBLIC_HOST:-127.0.0.1}"
+  export WEB_PUBLIC_SCHEME="${WEB_PUBLIC_SCHEME:-http}"
+  export WEB_APP_HOST="${WEB_APP_HOST:-127.0.0.1}"
   python3 "$BASE_DIR/ui/linux-app.py"
 }
 
@@ -194,6 +148,20 @@ case "$COMMAND" in
     echo "Project Ready"
     echo "http://$PROJECT.test"
     ;;
+
+  create-node)
+    NODE_FRAMEWORK="${ARG2:-}"
+    NODE_ROLE="${ARG3:-}"
+    NODE_WORKSPACE="${4:-}"
+    if [[ -z "$PROJECT" || -z "$NODE_FRAMEWORK" ]]; then
+      echo "Usage: laravel-dev create-node <project> <framework> [role] [workspace-id]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    validate_domain_project_name "$PROJECT"
+    require_system_access
+    create_node_project "$PROJECT" "$NODE_FRAMEWORK" "$NODE_ROLE" "$NODE_WORKSPACE"
+    ;;
   
   link)
     LINK_PATH="${3:-}"
@@ -206,6 +174,21 @@ case "$COMMAND" in
     validate_domain_project_name "$PROJECT"
     require_system_access
     link_project "$PROJECT" "$LINK_PATH" "$LINK_PHP_VERSION"
+    ;;
+
+  link-node)
+    NODE_LINK_PATH="${ARG2:-}"
+    NODE_FRAMEWORK="${ARG3:-}"
+    NODE_ROLE="${ARG4:-}"
+    NODE_WORKSPACE="${5:-}"
+    if [[ -z "$PROJECT" || -z "$NODE_LINK_PATH" || -z "$NODE_FRAMEWORK" ]]; then
+      echo "Usage: laravel-dev link-node <project> <path> <framework> [role] [workspace-id]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    validate_domain_project_name "$PROJECT"
+    require_system_access
+    link_node_project "$PROJECT" "$NODE_LINK_PATH" "$NODE_FRAMEWORK" "$NODE_ROLE" "$NODE_WORKSPACE"
     ;;
 
   delete)
@@ -232,6 +215,46 @@ case "$COMMAND" in
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
     ;;
 
+  start-project)
+    if [[ -z "$PROJECT" ]]; then
+      echo "Usage: laravel-dev start-project <project>"
+      exit 1
+    fi
+    start_node_project "$PROJECT"
+    ;;
+
+  stop-project)
+    if [[ -z "$PROJECT" ]]; then
+      echo "Usage: laravel-dev stop-project <project>"
+      exit 1
+    fi
+    stop_node_project "$PROJECT"
+    ;;
+
+  restart-project)
+    if [[ -z "$PROJECT" ]]; then
+      echo "Usage: laravel-dev restart-project <project>"
+      exit 1
+    fi
+    restart_node_project "$PROJECT"
+    ;;
+
+  expose)
+    if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
+      echo "Usage: laravel-dev expose <project> <local|lan|public_tunnel|public_dns>"
+      exit 1
+    fi
+    expose_project "$PROJECT" "$PHP_VERSION"
+    ;;
+
+  workspace-link)
+    if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
+      echo "Usage: laravel-dev workspace-link <frontend> <backend> [workspace-id]"
+      exit 1
+    fi
+    workspace_link_projects "$PROJECT" "$PHP_VERSION" "${ARG3:-}"
+    ;;
+
   git-clone)
     GIT_REPOSITORY_URL="${ARG2:-}"
     GIT_PHP_VERSION="${ARG3:-$(default_php_version)}"
@@ -254,7 +277,7 @@ case "$COMMAND" in
       echo "Usage: laravel-dev git-fetch <project-or-path>"
       exit 1
     fi
-    run_project_git_command "$ARG1" "fetch"
+    run_project_git_command "$ARG1" fetch --all --prune
     ;;
 
   git-pull)
@@ -262,7 +285,7 @@ case "$COMMAND" in
       echo "Usage: laravel-dev git-pull <project-or-path>"
       exit 1
     fi
-    run_project_git_command "$ARG1" "pull"
+    run_project_git_command "$ARG1" pull --ff-only
     ;;
 
   git-push)
@@ -270,7 +293,7 @@ case "$COMMAND" in
       echo "Usage: laravel-dev git-push <project-or-path>"
       exit 1
     fi
-    run_project_git_command "$ARG1" "push"
+    run_project_git_command "$ARG1" push
     ;;
 
   git-status)
@@ -278,7 +301,39 @@ case "$COMMAND" in
       echo "Usage: laravel-dev git-status <project-or-path>"
       exit 1
     fi
-    run_project_git_command "$ARG1" "status"
+    run_project_git_command "$ARG1" status --short --branch
+    ;;
+
+  git)
+    if [[ -z "$ARG1" ]]; then
+      echo "Usage: laravel-dev git <project-or-path> -- <git-args...>"
+      exit 1
+    fi
+    shift 2
+    if [[ "${1:-}" == "--" ]]; then
+      shift
+    fi
+    if [[ $# -eq 0 ]]; then
+      echo "Usage: laravel-dev git <project-or-path> -- <git-args...>"
+      exit 1
+    fi
+    run_project_git_command "$ARG1" "$@"
+    ;;
+
+  auth-refresh)
+    require_system_access
+    echo "sudo_session=active"
+    echo "expires_at=$(sudo_session_expires_at)"
+    ;;
+
+  auth-sudo-status)
+    if sudo_session_is_active; then
+      echo "sudo_session=active"
+      echo "expires_at=$(sudo_session_expires_at)"
+    else
+      echo "sudo_session=inactive"
+      echo "expires_at=0"
+    fi
     ;;
 
   configure-db)
@@ -306,7 +361,11 @@ case "$COMMAND" in
     ;;
 
   list)
-    ls -1 "$SITES_DIR" 2>/dev/null || true
+    if list_registered_project_names | grep -q . 2>/dev/null; then
+      list_registered_project_names | sort -u
+    else
+      ls -1 "$LARAVEL_SITES_DIR" 2>/dev/null || true
+    fi
     ;;
 
   php-versions)

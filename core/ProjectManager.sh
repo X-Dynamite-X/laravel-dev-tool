@@ -180,7 +180,7 @@ resolve_php_binary() {
 create_project() {
   local name="$1"
   local php_version="$2"
-  local dir="$SITES_DIR/$name"
+  local dir="$LARAVEL_SITES_DIR/$name"
   local php_bin=""
 
   if [[ -d "$dir" ]]; then
@@ -188,7 +188,7 @@ create_project() {
     exit 1
   fi
 
-  mkdir -p "$SITES_DIR"
+  mkdir -p "$LARAVEL_SITES_DIR"
 
   php_bin="$(resolve_php_binary "$php_version")"
   if [[ -z "$php_bin" ]]; then
@@ -204,11 +204,39 @@ create_project() {
 
   "$php_bin" "$(command -v composer)" create-project laravel/laravel "$dir"
   fix_project_permissions "$dir"
+  if declare -F write_project_record >/dev/null 2>&1; then
+    write_project_record "$name" \
+      "PROJECT_TYPE" "laravel" \
+      "RUNTIME" "php-fpm" \
+      "APP_ROLE" "fullstack" \
+      "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
+      "PROJECT_PATH" "$dir" \
+      "DOMAIN" "${name}.test" \
+      "PORT" "80" \
+      "RUN_COMMAND" "" \
+      "INSTALL_COMMAND" "composer create-project laravel/laravel" \
+      "EXPOSURE_MODE" "local" \
+      "WORKSPACE_ID" "" \
+      "STATUS" "ready" \
+      "PUBLIC_URL" ""
+  fi
 }
 
 delete_project() {
   local name="$1"
-  local dir="$SITES_DIR/$name"
+  local dir="${2:-$LARAVEL_SITES_DIR/$name}"
+  local project_type=""
+  local runtime=""
+
+  if declare -F get_project_field >/dev/null 2>&1; then
+    project_type="$(get_project_field "$name" "PROJECT_TYPE" 2>/dev/null || true)"
+    runtime="$(get_project_field "$name" "RUNTIME" 2>/dev/null || true)"
+    dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
+  fi
+
+  if [[ "$runtime" == "node" ]] && declare -F stop_node_project >/dev/null 2>&1; then
+    stop_node_project "$name" >/dev/null 2>&1 || true
+  fi
 
   rm -rf "$dir"
 
@@ -224,9 +252,15 @@ delete_project() {
     sudo_cmd sed -i "/^127\\.0\\.0\\.1[[:space:]]\\+$name\\.test$/d" /etc/hosts || true
   fi
 
-  mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
+  if [[ "$project_type" == "laravel" || "$project_type" == "" ]]; then
+    mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
+  fi
 
   sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart || true
+
+  if declare -F delete_project_record >/dev/null 2>&1; then
+    delete_project_record "$name"
+  fi
 
   echo "Deleted project: $name"
 }
@@ -291,6 +325,23 @@ link_project() {
   # Configure .env and permissions
   configure_project_env "$path" "$name"
   fix_project_permissions "$path"
+
+  if declare -F write_project_record >/dev/null 2>&1; then
+    write_project_record "$name" \
+      "PROJECT_TYPE" "laravel" \
+      "RUNTIME" "php-fpm" \
+      "APP_ROLE" "fullstack" \
+      "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
+      "PROJECT_PATH" "$path" \
+      "DOMAIN" "${name}.test" \
+      "PORT" "80" \
+      "RUN_COMMAND" "" \
+      "INSTALL_COMMAND" "composer install" \
+      "EXPOSURE_MODE" "local" \
+      "WORKSPACE_ID" "" \
+      "STATUS" "ready" \
+      "PUBLIC_URL" ""
+  fi
 
   echo "Successfully linked project: $name"
 }

@@ -29,12 +29,12 @@ function normalize_view(?string $view): string
 function view_for_action(string $action): string
 {
     return match ($action) {
-        'create' => 'create',
-        'git_clone', 'git_fetch', 'git_pull', 'git_push' => 'git',
-        'link' => 'link',
-        'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop' => 'services',
+        'create', 'create_node' => 'create',
+        'git_clone', 'git_fetch', 'git_pull', 'git_push', 'git_run', 'git_commit' => 'git',
+        'link', 'link_node', 'workspace_link' => 'link',
+        'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh' => 'services',
         'save_settings' => 'settings',
-        'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete' => 'projects',
+        'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete', 'start_project', 'stop_project', 'restart_project', 'expose_project' => 'projects',
         default => 'dashboard',
     };
 }
@@ -94,16 +94,25 @@ function read_settings(string $systemConfigFile, string $userConfigFile): array
     $home = getenv('HOME') ?: '/home';
     $defaults = [
         'SITES_DIR' => $home . '/Sites',
+        'LARAVEL_SITES_DIR' => $home . '/Sites',
+        'NODE_FRONTEND_DIR' => $home . '/NodeApps/frontend',
+        'NODE_BACKEND_DIR' => $home . '/NodeApps/backend',
+        'WORKSPACES_DIR' => $home . '/NodeApps/workspaces',
         'DB_HOST' => '127.0.0.1',
         'DB_PORT' => '3306',
         'DB_USER' => getenv('USER') ?: 'root',
         'DB_PASSWORD' => '',
         'DB_TYPE' => 'mysql',
         'WEB_PORT' => '4040',
+        'WEB_BIND_HOST' => '0.0.0.0',
+        'WEB_PUBLIC_HOST' => '127.0.0.1',
+        'WEB_PUBLIC_SCHEME' => 'http',
     ];
 
     $settings = parse_config_file($systemConfigFile, $defaults);
     $settings = parse_config_file($userConfigFile, $settings);
+    $settings['LARAVEL_SITES_DIR'] = $settings['LARAVEL_SITES_DIR'] !== '' ? $settings['LARAVEL_SITES_DIR'] : $settings['SITES_DIR'];
+    $settings['SITES_DIR'] = $settings['LARAVEL_SITES_DIR'];
 
     return $settings;
 }
@@ -116,12 +125,148 @@ function write_settings(string $userConfigFile, array $settings): bool
     }
 
     $content = "# Laravel Dev user settings - auto-generated, do not edit manually\n";
-    foreach (['SITES_DIR', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_TYPE', 'WEB_PORT'] as $key) {
+    foreach (['SITES_DIR', 'LARAVEL_SITES_DIR', 'NODE_FRONTEND_DIR', 'NODE_BACKEND_DIR', 'WORKSPACES_DIR', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_TYPE', 'WEB_PORT', 'WEB_BIND_HOST', 'WEB_PUBLIC_HOST', 'WEB_PUBLIC_SCHEME'] as $key) {
         $value = str_replace('"', '\\"', $settings[$key] ?? '');
         $content .= $key . '="' . $value . '"' . "\n";
     }
 
     return file_put_contents($userConfigFile, $content) !== false;
+}
+
+function parse_key_value_file(string $file): array
+{
+    $values = [];
+    if (!is_file($file)) {
+        return $values;
+    }
+
+    $lines = file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if ($lines === false) {
+        return $values;
+    }
+
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) {
+            continue;
+        }
+        [$key, $val] = explode('=', $line, 2);
+        $values[trim($key)] = trim($val, " \t\n\r\0\x0B\"");
+    }
+
+    return $values;
+}
+
+function project_registry_dir(string $home): string
+{
+    $candidates = [
+        $home . '/.config/laravel-dev/projects.d',
+        '/tmp/laravel-dev-' . (function_exists('posix_geteuid') ? (string)posix_geteuid() : md5($home)) . '/projects.d',
+    ];
+
+    foreach ($candidates as $dir) {
+        if (is_dir($dir) || @mkdir($dir, 0700, true)) {
+            return $dir;
+        }
+    }
+
+    return sys_get_temp_dir();
+}
+
+function project_pid_file(string $home, string $name): string
+{
+    return '/tmp/laravel-dev-' . (function_exists('posix_geteuid') ? (string)posix_geteuid() : md5($home)) . '/projects/' . $name . '.pid';
+}
+
+function read_registered_projects(string $home): array
+{
+    $dir = project_registry_dir($home);
+    $projects = [];
+    if (!is_dir($dir)) {
+        return $projects;
+    }
+
+    foreach (glob($dir . '/*.env') ?: [] as $file) {
+        $data = parse_key_value_file($file);
+        $name = $data['PROJECT_NAME'] ?? basename($file, '.env');
+        $path = $data['PROJECT_PATH'] ?? '';
+        if ($name === '' || $path === '') {
+            continue;
+        }
+        $projects[$name] = [
+            'name' => $name,
+            'path' => $path,
+            'type' => $data['PROJECT_TYPE'] ?? 'laravel',
+            'runtime' => $data['RUNTIME'] ?? 'php-fpm',
+            'role' => $data['APP_ROLE'] ?? 'fullstack',
+            'storage_root' => $data['STORAGE_ROOT'] ?? '',
+            'domain' => $data['DOMAIN'] ?? ($name . '.test'),
+            'port' => $data['PORT'] ?? '',
+            'run_command' => $data['RUN_COMMAND'] ?? '',
+            'install_command' => $data['INSTALL_COMMAND'] ?? '',
+            'exposure_mode' => $data['EXPOSURE_MODE'] ?? 'local',
+            'workspace_id' => $data['WORKSPACE_ID'] ?? '',
+            'status' => $data['STATUS'] ?? 'ready',
+            'public_url' => $data['PUBLIC_URL'] ?? '',
+            'related_backend' => $data['RELATED_BACKEND'] ?? '',
+            'related_frontend' => $data['RELATED_FRONTEND'] ?? '',
+            'api_base_url' => $data['API_BASE_URL'] ?? '',
+            'frontend_url' => $data['FRONTEND_URL'] ?? '',
+            'package_manager' => $data['PACKAGE_MANAGER'] ?? '',
+        ];
+    }
+
+    return $projects;
+}
+
+function discover_legacy_laravel_projects(string $sitesDir): array
+{
+    $projects = [];
+    $sites = is_dir($sitesDir) ? (glob($sitesDir . '/*', GLOB_ONLYDIR) ?: []) : [];
+    foreach ($sites as $site) {
+        $name = basename($site);
+        $projects[$name] = [
+            'name' => $name,
+            'path' => $site,
+            'type' => 'laravel',
+            'runtime' => 'php-fpm',
+            'role' => 'fullstack',
+            'storage_root' => $sitesDir,
+            'domain' => $name . '.test',
+            'port' => '80',
+            'run_command' => '',
+            'install_command' => 'composer install',
+            'exposure_mode' => 'local',
+            'workspace_id' => '',
+            'status' => 'ready',
+            'public_url' => '',
+            'related_backend' => '',
+            'related_frontend' => '',
+            'api_base_url' => '',
+            'frontend_url' => '',
+            'package_manager' => '',
+        ];
+    }
+    return $projects;
+}
+
+function project_runtime_status(array $project, string $home): string
+{
+    if (($project['runtime'] ?? '') !== 'node') {
+        return $project['status'] ?? 'ready';
+    }
+
+    $pidFile = project_pid_file($home, (string)$project['name']);
+    if (!is_file($pidFile)) {
+        return $project['status'] ?: 'stopped';
+    }
+
+    $pid = trim((string)@file_get_contents($pidFile));
+    if ($pid !== '' && preg_match('/^\d+$/', $pid) && ((function_exists('posix_kill') && @posix_kill((int)$pid, 0)) || file_exists('/proc/' . $pid))) {
+        return 'running';
+    }
+
+    return 'stopped';
 }
 
 function run_cmd(string $command): array
@@ -130,6 +275,29 @@ function run_cmd(string $command): array
     $code = 0;
     exec($command . ' 2>&1', $output, $code);
     return ['code' => $code, 'output' => implode("\n", $output)];
+}
+
+function shell_join(array $parts): string
+{
+    return implode(' ', array_map(static fn(string $part): string => escapeshellarg($part), $parts));
+}
+
+function parse_cli_words(string $input): array
+{
+    preg_match_all('/"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|\'([^\']*)\'|(\\S+)/', $input, $matches, PREG_SET_ORDER);
+    $parts = [];
+
+    foreach ($matches as $match) {
+        if ($match[1] !== '') {
+            $parts[] = stripcslashes($match[1]);
+        } elseif ($match[2] !== '') {
+            $parts[] = $match[2];
+        } elseif ($match[3] !== '') {
+            $parts[] = $match[3];
+        }
+    }
+
+    return $parts;
 }
 
 function redact_sensitive_text(string $text, array $secrets): string
@@ -169,9 +337,63 @@ function has_passwordless_sudo(): bool
     return $code === 0;
 }
 
+function sudo_state_file(): string
+{
+    global $userConfigDir, $home;
+
+    $candidates = [
+        $userConfigDir . '/runtime',
+        '/tmp/laravel-dev-' . (function_exists('posix_geteuid') ? (string)posix_geteuid() : md5($home)),
+    ];
+
+    foreach ($candidates as $dir) {
+        if ((is_dir($dir) || @mkdir($dir, 0700, true)) && is_writable($dir)) {
+            return $dir . '/sudo-session';
+        }
+    }
+
+    return sys_get_temp_dir() . '/laravel-dev-sudo-session';
+}
+
+function sudo_session_status(): array
+{
+    $expiresAt = 0;
+    $stateFile = sudo_state_file();
+
+    if (is_file($stateFile)) {
+        $raw = trim((string)@file_get_contents($stateFile));
+        if (ctype_digit($raw)) {
+            $expiresAt = (int)$raw;
+        }
+    }
+
+    if ($expiresAt <= time()) {
+        $expiresAt = 0;
+    }
+
+    $active = false;
+    if ($expiresAt > 0) {
+        $code = 1;
+        exec('sudo -n true >/dev/null 2>&1', $out, $code);
+        $active = $code === 0;
+        if (!$active) {
+            $expiresAt = 0;
+        }
+    }
+
+    return [
+        'active' => $active,
+        'expires_at' => $expiresAt,
+        'remaining_seconds' => max(0, $expiresAt - time()),
+    ];
+}
+
 function get_askpass_helper(): string
 {
+    global $baseDir;
+
     $candidates = [
+        $baseDir . '/ui/sudo-askpass.sh',
         getenv('SUDO_ASKPASS') ?: '',
         '/usr/bin/ssh-askpass',
         '/usr/bin/ssh-askpass-fullscreen',
@@ -196,12 +418,34 @@ function has_askpass_helper(): bool
 
 function sudo_help_message(): string
 {
-    return "This action needs sudo.\nRun in terminal: sudo -v\nOr configure passwordless sudo / install askpass package (ssh-askpass / openssh-askpass).";
+    return "This action needs sudo.\nUse Laravel Dev to refresh the sudo session, or install an askpass helper such as zenity or ssh-askpass.";
+}
+
+function ensure_sudo_session(): array
+{
+    global $baseDir;
+
+    if (has_passwordless_sudo()) {
+        return ['code' => 0, 'output' => 'sudo session already active'];
+    }
+
+    $status = sudo_session_status();
+    if ($status['active']) {
+        return ['code' => 0, 'output' => 'sudo session already active'];
+    }
+
+    $cli = shell_join([$baseDir . '/bin/laravel-dev']);
+    return run_cmd('LARAVEL_DEV_BASE_DIR=' . escapeshellarg($baseDir) . ' ' . $cli . ' auth-refresh');
 }
 
 function run_sudo_cmd(string $command): array
 {
-    if (has_passwordless_sudo()) {
+    $ready = ensure_sudo_session();
+    if ($ready['code'] !== 0 && !has_passwordless_sudo()) {
+        return ['code' => 1, 'output' => $ready['output'] !== '' ? $ready['output'] : sudo_help_message()];
+    }
+
+    if (has_passwordless_sudo() || sudo_session_status()['active']) {
         return run_cmd('sudo -n ' . $command);
     }
 
@@ -347,6 +591,40 @@ function sanitize_git_remote_url(string $url): string
     return sanitize_git_text($url);
 }
 
+function git_cli_command(string $baseDir, string $target, array $args): array
+{
+    $segments = ['LARAVEL_DEV_BASE_DIR=' . escapeshellarg($baseDir), escapeshellarg($baseDir . '/bin/laravel-dev'), 'git', escapeshellarg($target), '--'];
+    foreach ($args as $arg) {
+        $segments[] = escapeshellarg($arg);
+    }
+    return run_cmd(implode(' ', $segments));
+}
+
+function detect_phpmyadmin_url(): string
+{
+    $candidates = [
+        'http://127.0.0.1/phpmyadmin/',
+        'http://localhost/phpmyadmin/',
+    ];
+
+    foreach ($candidates as $candidate) {
+        $headers = @get_headers($candidate);
+        if (is_array($headers) && isset($headers[0]) && preg_match('/\s(200|301|302)\s/', $headers[0])) {
+            return $candidate;
+        }
+    }
+
+    return '';
+}
+
+function dashboard_access_url(array $settings): string
+{
+    $scheme = trim((string)($settings['WEB_PUBLIC_SCHEME'] ?? 'http')) ?: 'http';
+    $host = trim((string)($settings['WEB_PUBLIC_HOST'] ?? '127.0.0.1')) ?: '127.0.0.1';
+    $port = trim((string)($settings['WEB_PORT'] ?? '4040')) ?: '4040';
+    return $scheme . '://' . $host . ':' . $port;
+}
+
 function git_project_summary(string $path): ?array
 {
     if (!is_git_repository($path)) {
@@ -396,6 +674,37 @@ function git_project_summary(string $path): ?array
         'ahead' => $ahead,
         'behind' => $behind,
     ];
+}
+
+function git_status_counts(string $statusOutput): array
+{
+    $counts = [
+        'changed' => 0,
+        'untracked' => 0,
+        'conflicts' => 0,
+    ];
+
+    foreach (preg_split('/\R+/', trim($statusOutput)) ?: [] as $line) {
+        $line = rtrim($line);
+        if ($line === '' || str_starts_with($line, '##')) {
+            continue;
+        }
+
+        $code = substr($line, 0, 2);
+        if ($code === '??') {
+            $counts['untracked']++;
+            continue;
+        }
+
+        if (preg_match('/^(DD|AU|UD|UA|DU|AA|UU)$/', $code)) {
+            $counts['conflicts']++;
+            continue;
+        }
+
+        $counts['changed']++;
+    }
+
+    return $counts;
 }
 
 function ensure_service_unit(string $unit): string
@@ -542,6 +851,10 @@ if ($availablePhpVersions === []) {
 }
 $defaultPhpVersion = $availablePhpVersions[count($availablePhpVersions) - 1];
 $phpFpmServices = command_lines($baseEnv . $cli . ' php-fpm-services');
+$knownProjects = discover_legacy_laravel_projects($settings['LARAVEL_SITES_DIR']);
+foreach (read_registered_projects($home) as $knownProjectName => $knownProjectMeta) {
+    $knownProjects[$knownProjectName] = $knownProjectMeta;
+}
 
 $message = '';
 $error = '';
@@ -555,10 +868,17 @@ $currentView = normalize_view($_GET['view'] ?? 'dashboard');
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = trim((string)($_POST['action'] ?? ''));
     $currentView = normalize_view($_POST['return_view'] ?? view_for_action($action));
-    $needsSudo = in_array($action, ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop'], true);
+    $needsSudo = in_array($action, ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh'], true);
 
     if ($needsSudo && !has_passwordless_sudo() && !has_askpass_helper()) {
         $error = sudo_help_message();
+    }
+
+    if ($error === '' && $action === 'sudo_refresh') {
+        $actionTarget = 'sudo-session';
+        $result = ensure_sudo_session();
+        $commandLog = $result['output'];
+        $result['code'] === 0 ? $message = 'Sudo session refreshed for 10 minutes.' : $error = 'Failed to refresh sudo session.';
     }
 
     if ($error === '' && $action === 'create') {
@@ -579,6 +899,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $error = "Create failed for '$name'.";
             }
+        }
+    }
+
+    if ($error === '' && $action === 'create_node') {
+        $name = trim($_POST['project_name'] ?? '');
+        $framework = trim($_POST['project_type'] ?? 'next');
+        $workspaceId = trim($_POST['workspace_id'] ?? '');
+        $actionTarget = $name;
+
+        if (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
+        } elseif (!in_array($framework, ['next', 'nuxt', 'nest'], true)) {
+            $error = 'Invalid Node framework.';
+        } else {
+            $cmd = $baseEnv . $cli . ' create-node ' . escapeshellarg($name) . ' ' . escapeshellarg($framework);
+            $role = trim($_POST['app_role'] ?? '');
+            if ($role !== '') {
+                $cmd .= ' ' . escapeshellarg($role);
+            }
+            if ($workspaceId !== '') {
+                $cmd .= ' ' . escapeshellarg($workspaceId);
+            }
+            $result = run_cmd($cmd);
+            $commandLog = $result['output'];
+            $result['code'] === 0 ? $message = "Node project '$name' created successfully." : $error = "Create failed for '$name'.";
         }
     }
 
@@ -652,6 +997,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error === '' && $action === 'link_node') {
+        $name = trim($_POST['project_name'] ?? '');
+        $path = trim($_POST['project_path'] ?? '');
+        $framework = trim($_POST['project_type'] ?? 'next');
+        $role = trim($_POST['app_role'] ?? '');
+        $workspaceId = trim($_POST['workspace_id'] ?? '');
+        $actionTarget = $name !== '' ? $name : $path;
+
+        if ($name === '' || $path === '') {
+            $error = 'Project name and path are required.';
+        } elseif (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase, numbers, dash only.';
+        } elseif (!in_array($framework, ['next', 'nuxt', 'nest'], true)) {
+            $error = 'Invalid Node framework.';
+        } else {
+            $cmd = $baseEnv . $cli . ' link-node ' . escapeshellarg($name) . ' ' . escapeshellarg($path) . ' ' . escapeshellarg($framework);
+            if ($role !== '') {
+                $cmd .= ' ' . escapeshellarg($role);
+            }
+            if ($workspaceId !== '') {
+                $cmd .= ' ' . escapeshellarg($workspaceId);
+            }
+            $result = run_cmd($cmd);
+            $commandLog = $result['output'];
+            $result['code'] === 0 ? $message = "Node project '$name' linked successfully." : $error = "Linking failed for '$name'.";
+        }
+    }
+
     if ($error === '' && $action === 'git_clone') {
         $name = trim($_POST['project_name'] ?? '');
         $repoUrl = trim($_POST['repository_url'] ?? '');
@@ -670,17 +1043,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (!in_array($phpVersion, $availablePhpVersions, true)) {
             $error = 'Invalid PHP version.';
         } else {
-            $cmd = $baseEnv . $cli . ' git-clone '
-                . escapeshellarg($name) . ' '
-                . escapeshellarg($repoUrl) . ' '
-                . escapeshellarg($phpVersion);
+            $cmdParts = [$baseEnv . $cli . ' git-clone', escapeshellarg($name), escapeshellarg($repoUrl), escapeshellarg($phpVersion)];
 
             if ($gitToken !== '') {
-                $cmd .= ' ' . escapeshellarg($gitToken);
+                $cmdParts[] = escapeshellarg($gitToken);
                 $secretsToRedact[] = $gitToken;
             }
 
-            $result = run_cmd($cmd);
+            $result = run_cmd(implode(' ', $cmdParts));
             $commandLog = redact_sensitive_text(sanitize_git_text($result['output']), $secretsToRedact);
             if ($result['code'] === 0) {
                 $message = "Repository cloned into '$name' successfully.";
@@ -695,23 +1065,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $allowedDbTypes = ['mysql', 'mariadb', 'pgsql', 'sqlite'];
         $newSettings = [
             'SITES_DIR' => trim($_POST['sites_dir'] ?? $sitesDir),
+            'LARAVEL_SITES_DIR' => trim($_POST['laravel_sites_dir'] ?? $settings['LARAVEL_SITES_DIR']),
+            'NODE_FRONTEND_DIR' => trim($_POST['node_frontend_dir'] ?? $settings['NODE_FRONTEND_DIR']),
+            'NODE_BACKEND_DIR' => trim($_POST['node_backend_dir'] ?? $settings['NODE_BACKEND_DIR']),
+            'WORKSPACES_DIR' => trim($_POST['workspaces_dir'] ?? $settings['WORKSPACES_DIR']),
             'DB_HOST' => trim($_POST['db_host'] ?? '127.0.0.1'),
             'DB_PORT' => trim($_POST['db_port'] ?? '3306'),
             'DB_USER' => trim($_POST['db_user'] ?? (getenv('USER') ?: 'root')),
             'DB_PASSWORD' => (string)($_POST['db_password'] ?? ''),
             'DB_TYPE' => trim($_POST['db_type'] ?? 'mysql'),
             'WEB_PORT' => trim($_POST['web_port'] ?? '4040'),
+            'WEB_BIND_HOST' => trim($_POST['web_bind_host'] ?? ($settings['WEB_BIND_HOST'] ?? '0.0.0.0')),
+            'WEB_PUBLIC_HOST' => trim($_POST['web_public_host'] ?? ($settings['WEB_PUBLIC_HOST'] ?? '127.0.0.1')),
+            'WEB_PUBLIC_SCHEME' => trim($_POST['web_public_scheme'] ?? ($settings['WEB_PUBLIC_SCHEME'] ?? 'http')),
         ];
 
         if (!preg_match('/^[0-9]{2,5}$/', $newSettings['WEB_PORT'])) {
             $error = 'Invalid dashboard port.';
         } elseif ($newSettings['SITES_DIR'] === '') {
             $error = 'Sites directory cannot be empty.';
+        } elseif (!filter_var($newSettings['WEB_BIND_HOST'], FILTER_VALIDATE_IP) && !in_array($newSettings['WEB_BIND_HOST'], ['0.0.0.0', '127.0.0.1', 'localhost'], true)) {
+            $error = 'Invalid dashboard bind host.';
+        } elseif ($newSettings['WEB_PUBLIC_HOST'] === '') {
+            $error = 'Dashboard public host cannot be empty.';
+        } elseif (!in_array($newSettings['WEB_PUBLIC_SCHEME'], ['http', 'https'], true)) {
+            $error = 'Dashboard public scheme must be http or https.';
+        } elseif ($newSettings['LARAVEL_SITES_DIR'] === '' || $newSettings['NODE_FRONTEND_DIR'] === '' || $newSettings['NODE_BACKEND_DIR'] === '' || $newSettings['WORKSPACES_DIR'] === '') {
+            $error = 'All storage directories must be filled.';
         } elseif (!preg_match('/^[0-9]{1,5}$/', $newSettings['DB_PORT'])) {
             $error = 'Invalid database port.';
         } elseif (!in_array($newSettings['DB_TYPE'], $allowedDbTypes, true)) {
             $error = 'Invalid database type.';
         } elseif (write_settings($userConfigFile, $newSettings)) {
+            $newSettings['SITES_DIR'] = $newSettings['LARAVEL_SITES_DIR'];
             $settings = $newSettings;
             $sitesDir = $settings['SITES_DIR'];
             $message = 'Settings saved to ~/.config/laravel-dev/config.env';
@@ -726,7 +1112,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
             $error = 'Invalid project name.';
         } else {
-            $projectDir = is_dir($sitesDir . '/' . $name) ? $sitesDir . '/' . $name : '';
+            $projectDir = $knownProjects[$name]['path'] ?? (is_dir($sitesDir . '/' . $name) ? $sitesDir . '/' . $name : '');
             $envFile = $projectDir !== '' ? $projectDir . '/.env' : '';
 
             if ($envFile === '' || !is_file($envFile)) {
@@ -764,6 +1150,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Invalid project name.';
         } else {
             $cmd = $baseEnv . $cli . ' configure-db ' . escapeshellarg($name);
+            if (isset($knownProjects[$name]['path'])) {
+                $cmd .= ' ' . escapeshellarg((string)$knownProjects[$name]['path']);
+            }
             $result = run_cmd($cmd);
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
@@ -841,12 +1230,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Selected project is not a Git repository.';
         } else {
             $gitArgs = match ($action) {
-                'git_fetch' => 'fetch --all --prune',
-                'git_pull' => 'pull --ff-only',
-                'git_push' => 'push',
-                default => '',
+                'git_fetch' => ['fetch', '--all', '--prune'],
+                'git_pull' => ['pull', '--ff-only'],
+                'git_push' => ['push'],
+                default => [],
             };
-            $result = git_command($projectPath, $gitArgs);
+            $result = git_cli_command($baseDir, $projectPath, $gitArgs);
             $commandLog = sanitize_git_text($result['output']);
 
             if ($result['code'] === 0) {
@@ -864,6 +1253,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     default => 'Git action failed.',
                 };
             }
+        }
+    }
+
+    if ($error === '' && $action === 'git_run') {
+        $projectPath = trim($_POST['project_path'] ?? '');
+        $projectName = trim($_POST['project_name'] ?? '');
+        $gitRawArgs = trim((string)($_POST['git_args'] ?? ''));
+        $actionTarget = $projectName !== '' ? $projectName : $projectPath;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif ($projectPath === '' || !is_dir($projectPath)) {
+            $error = 'Project path not found.';
+        } elseif (!is_git_repository($projectPath)) {
+            $error = 'Selected project is not a Git repository.';
+        } elseif ($gitRawArgs === '') {
+            $error = 'Git command is required.';
+        } else {
+            $gitArgs = array_values(array_filter(array_map('trim', parse_cli_words($gitRawArgs)), static fn(string $arg): bool => $arg !== ''));
+            if ($gitArgs === []) {
+                $error = 'Git command is required.';
+            } else {
+                $result = git_cli_command($baseDir, $projectPath, $gitArgs);
+                $commandLog = sanitize_git_text($result['output']);
+                $result['code'] === 0 ? $message = "Git command completed for '$actionTarget'." : $error = "Git command failed for '$actionTarget'.";
+            }
+        }
+    }
+
+    if ($error === '' && $action === 'git_commit') {
+        $projectPath = trim($_POST['project_path'] ?? '');
+        $projectName = trim($_POST['project_name'] ?? '');
+        $commitMessage = trim((string)($_POST['commit_message'] ?? ''));
+        $commitAll = ($_POST['commit_all'] ?? '') === '1';
+        $actionTarget = $projectName !== '' ? $projectName : $projectPath;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif ($projectPath === '' || !is_dir($projectPath)) {
+            $error = 'Project path not found.';
+        } elseif (!is_git_repository($projectPath)) {
+            $error = 'Selected project is not a Git repository.';
+        } elseif ($commitMessage === '') {
+            $error = 'Commit message is required.';
+        } else {
+            $gitArgs = ['commit'];
+            if ($commitAll) {
+                $gitArgs[] = '--all';
+            }
+            $gitArgs[] = '-m';
+            $gitArgs[] = $commitMessage;
+            $result = git_cli_command($baseDir, $projectPath, $gitArgs);
+            $commandLog = sanitize_git_text($result['output']);
+            $result['code'] === 0 ? $message = "Commit created for '$actionTarget'." : $error = "Commit failed for '$actionTarget'.";
         }
     }
 
@@ -893,6 +1336,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error === '' && in_array($action, ['start_project', 'stop_project', 'restart_project'], true)) {
+        $name = trim($_POST['project_name'] ?? '');
+        $actionTarget = $name;
+        if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
+            $error = 'Invalid project name.';
+        } else {
+            $cmdAction = match ($action) {
+                'start_project' => 'start-project',
+                'stop_project' => 'stop-project',
+                'restart_project' => 'restart-project',
+            };
+            $result = run_cmd($baseEnv . $cli . ' ' . $cmdAction . ' ' . escapeshellarg($name));
+            $commandLog = $result['output'];
+            $result['code'] === 0 ? $message = "Project '$name' updated." : $error = "Failed to update '$name'.";
+        }
+    }
+
+    if ($error === '' && $action === 'expose_project') {
+        $name = trim($_POST['project_name'] ?? '');
+        $mode = trim($_POST['exposure_mode'] ?? 'local');
+        $actionTarget = $name;
+        if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
+            $error = 'Invalid project name.';
+        } elseif (!in_array($mode, ['local', 'lan', 'public_tunnel', 'public_dns'], true)) {
+            $error = 'Invalid exposure mode.';
+        } else {
+            $result = run_cmd($baseEnv . $cli . ' expose ' . escapeshellarg($name) . ' ' . escapeshellarg($mode));
+            $commandLog = $result['output'];
+            $result['code'] === 0 ? $message = "Exposure updated for '$name'." : $error = "Failed to update exposure for '$name'.";
+        }
+    }
+
+    if ($error === '' && $action === 'workspace_link') {
+        $frontend = trim($_POST['frontend_project'] ?? '');
+        $backend = trim($_POST['backend_project'] ?? '');
+        $workspaceId = trim($_POST['workspace_id'] ?? '');
+        $actionTarget = $frontend . ' -> ' . $backend;
+        if ($frontend === '' || $backend === '') {
+            $error = 'Frontend and backend projects are required.';
+        } else {
+            $cmd = $baseEnv . $cli . ' workspace-link ' . escapeshellarg($frontend) . ' ' . escapeshellarg($backend);
+            if ($workspaceId !== '') {
+                $cmd .= ' ' . escapeshellarg($workspaceId);
+            }
+            $result = run_cmd($cmd);
+            $commandLog = $result['output'];
+            $result['code'] === 0 ? $message = 'Workspace relation saved.' : $error = 'Failed to save workspace relation.';
+        }
+    }
+
     if ($action !== '') {
         $status = $error !== '' ? 'error' : 'success';
         $summary = $error !== '' ? $error : ($message !== '' ? $message : 'Action completed.');
@@ -913,38 +1406,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-$projects = [];
-$sites = is_dir($sitesDir) ? (glob($sitesDir . '/*', GLOB_ONLYDIR) ?: []) : [];
-foreach ($sites as $site) {
-    $projects[basename($site)] = $site;
+$projects = read_registered_projects($home);
+foreach (discover_legacy_laravel_projects($settings['LARAVEL_SITES_DIR']) as $projectName => $projectData) {
+    if (!isset($projects[$projectName])) {
+        $projects[$projectName] = $projectData;
+    }
 }
-
-$nginxPaths = ['/etc/nginx/sites-enabled', '/etc/nginx/http.d', '/etc/nginx/conf.d'];
-foreach ($nginxPaths as $nginxPath) {
-    if (!is_dir($nginxPath)) {
-        continue;
-    }
-
-    $configs = glob($nginxPath . '/*');
-    if ($configs === false) {
-        continue;
-    }
-
-    foreach ($configs as $config) {
-        $name = basename($config);
-        if (str_ends_with($name, '.conf')) {
-            $name = substr($name, 0, -5);
-        }
-
-        if (isset($projects[$name]) || in_array($name, ['default', 'laravel-dev-tool'], true)) {
-            continue;
-        }
-
-        $content = @file_get_contents($config);
-        if ($content && preg_match('/root\s+([^;]+)\/public;/', $content, $matches)) {
-            $projects[$name] = $matches[1];
-        }
-    }
+foreach ($projects as $projectName => $projectData) {
+    $projects[$projectName]['status'] = project_runtime_status($projectData, $home);
 }
 ksort($projects);
 
@@ -961,11 +1430,13 @@ foreach ($phpFpmServices as $service) {
 $optionalServices = detect_optional_services();
 $activityLogs = read_activity_logs($activityLogFile, 60);
 $latestActivity = $activityLogs[0] ?? null;
+$sudoStatus = sudo_session_status();
+$phpmyadminUrl = detect_phpmyadmin_url();
 $gitProjects = [];
-foreach ($projects as $projectName => $projectPath) {
-    $gitSummary = git_project_summary($projectPath);
+foreach ($projects as $projectName => $projectMeta) {
+    $gitSummary = git_project_summary((string)$projectMeta['path']);
     if ($gitSummary !== null) {
-        $gitProjects[$projectName] = $gitSummary + ['path' => $projectPath];
+        $gitProjects[$projectName] = $gitSummary + ['path' => (string)$projectMeta['path']];
     }
 }
 
@@ -1494,6 +1965,10 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             gap: 10px;
         }
 
+        .button-row.tight {
+            gap: 8px;
+        }
+
         button,
         .button-link {
             appearance: none;
@@ -1588,9 +2063,27 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             gap: 16px;
         }
 
+        .projects-list.compact {
+            gap: 18px;
+        }
+
         .project-card {
             display: grid;
             gap: 16px;
+        }
+
+        .project-card.git-card {
+            gap: 18px;
+            padding: 20px;
+            background:
+                linear-gradient(180deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0.08)),
+                var(--surface-strong);
+        }
+
+        :root[data-theme="dark"] .project-card.git-card {
+            background:
+                linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(0, 0, 0, 0.06)),
+                var(--surface-strong);
         }
 
         .project-head {
@@ -1630,10 +2123,187 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             margin-top: 8px;
         }
 
+        .badge.tone-warn {
+            background: var(--warn-soft);
+            border-color: rgba(183, 121, 31, 0.22);
+            color: var(--warn);
+        }
+
+        .badge.tone-ok {
+            background: var(--ok-soft);
+            border-color: rgba(12, 139, 99, 0.22);
+            color: var(--ok);
+        }
+
+        .badge.tone-brand {
+            color: var(--brand);
+            background: var(--brand-soft);
+            border-color: rgba(15, 118, 110, 0.2);
+        }
+
         .project-actions {
             display: flex;
             gap: 10px;
             flex-wrap: wrap;
+        }
+
+        .project-actions.inline-forms form {
+            display: inline-flex;
+        }
+
+        .project-summary-grid,
+        .git-metric-grid,
+        .git-workbench,
+        .git-highlight {
+            display: grid;
+            gap: 14px;
+        }
+
+        .project-summary-grid,
+        .git-metric-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .git-metric {
+            padding: 14px 15px;
+            border-radius: 16px;
+            border: 1px solid var(--border);
+            background: var(--surface);
+        }
+
+        .git-metric strong {
+            display: block;
+            font-size: 0.78rem;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        .git-metric span {
+            display: block;
+            margin-top: 8px;
+            font-size: 1rem;
+            font-weight: 700;
+            line-height: 1.4;
+        }
+
+        .git-workbench {
+            grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.2fr);
+            align-items: start;
+        }
+
+        .git-panel {
+            display: grid;
+            gap: 14px;
+            padding: 16px;
+            border-radius: 18px;
+            border: 1px solid var(--border);
+            background: var(--surface);
+        }
+
+        .git-panel-title {
+            display: grid;
+            gap: 4px;
+        }
+
+        .git-panel-title h3 {
+            font-size: 0.98rem;
+            letter-spacing: -0.02em;
+        }
+
+        .git-panel-title p {
+            color: var(--muted);
+            font-size: 0.86rem;
+            line-height: 1.6;
+            margin: 0;
+        }
+
+        .command-palette {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .command-chip {
+            appearance: none;
+            border: 1px solid var(--border);
+            background: var(--surface-strong);
+            color: var(--text);
+            border-radius: 999px;
+            padding: 8px 11px;
+            font: inherit;
+            font-size: 0.8rem;
+            font-weight: 700;
+            cursor: pointer;
+        }
+
+        .command-chip:hover {
+            border-color: var(--border-strong);
+            background: linear-gradient(135deg, var(--accent-soft), var(--brand-soft));
+        }
+
+        .git-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            margin-bottom: 18px;
+        }
+
+        .git-search {
+            max-width: 360px;
+            width: 100%;
+        }
+
+        .git-highlight {
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            margin-bottom: 18px;
+        }
+
+        .git-highlight-card {
+            padding: 16px;
+            border-radius: 18px;
+            border: 1px solid var(--border);
+            background: linear-gradient(135deg, var(--surface), rgba(255, 255, 255, 0.04));
+        }
+
+        .git-highlight-card strong {
+            display: block;
+            color: var(--muted);
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+        }
+
+        .git-highlight-card span {
+            display: block;
+            margin-top: 8px;
+            font-size: 1.55rem;
+            font-weight: 800;
+            letter-spacing: -0.04em;
+        }
+
+        .git-highlight-card small {
+            display: block;
+            margin-top: 8px;
+            color: var(--muted);
+            line-height: 1.6;
+        }
+
+        .section-kicker {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 11px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, var(--accent-soft), var(--brand-soft));
+            border: 1px solid var(--border);
+            color: var(--text);
+            font-size: 0.78rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
         }
 
         details {
@@ -1739,6 +2409,10 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             .two-panel-grid { grid-template-columns: 1fr; }
             .hero-card,
             .hero-side { grid-column: span 12; }
+            .project-summary-grid,
+            .git-metric-grid,
+            .git-workbench,
+            .git-highlight { grid-template-columns: 1fr; }
         }
 
         @media (max-width: 940px) {
@@ -1777,6 +2451,14 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             .grid-metrics,
             .form-grid {
                 grid-template-columns: 1fr;
+            }
+
+            .git-toolbar {
+                align-items: stretch;
+            }
+
+            .git-search {
+                max-width: none;
             }
 
             .topbar-actions,
@@ -2000,78 +2682,179 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             <?php endif; ?>
 
             <?php if ($currentView === 'create'): ?>
-                <section class="panel">
-                    <div class="panel-header">
-                        <div>
-                            <h2 class="panel-title">Create a new Laravel project</h2>
-                            <p class="panel-subtitle">The generated project will be created under the configured sites directory and wired into the local stack.</p>
+                <section class="split-grid">
+                    <article class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Create Laravel app</h2>
+                                <p class="panel-subtitle">Provision a classic Laravel project inside the Laravel storage root.</p>
+                            </div>
                         </div>
-                    </div>
-                    <div class="panel-body">
-                        <form method="post">
-                            <input type="hidden" name="action" value="create">
-                            <?= current_view_input('create') ?>
-                            <div class="form-grid">
-                                <label>
-                                    Project name
-                                    <input type="text" name="project_name" placeholder="e.g. my-blog" required>
-                                </label>
-                                <label>
-                                    PHP version
-                                    <select name="php_version">
-                                        <?php foreach ($availablePhpVersions as $version): ?>
-                                            <option value="<?= h($version) ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>PHP <?= h($version) ?></option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </label>
+                        <div class="panel-body">
+                            <form method="post">
+                                <input type="hidden" name="action" value="create">
+                                <?= current_view_input('create') ?>
+                                <div class="form-grid">
+                                    <label>
+                                        Project name
+                                        <input type="text" name="project_name" placeholder="e.g. my-blog" required>
+                                    </label>
+                                    <label>
+                                        PHP version
+                                        <select name="php_version">
+                                            <?php foreach ($availablePhpVersions as $version): ?>
+                                                <option value="<?= h($version) ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>PHP <?= h($version) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                </div>
+                                <p class="helper-text">Laravel apps are created inside <code><?= h($settings['LARAVEL_SITES_DIR']) ?></code>.</p>
+                                <div class="button-row">
+                                    <button class="button-primary" type="submit">Create Laravel Project</button>
+                                </div>
+                            </form>
+                        </div>
+                    </article>
+
+                    <article class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Create Node workspace app</h2>
+                                <p class="panel-subtitle">Scaffold Next.js, Nuxt, or Nest and register it as a managed project with runtime, port, and domain metadata.</p>
                             </div>
-                            <p class="helper-text">Projects are created inside <code><?= h($sitesDir) ?></code>. You can change that from the Settings tab.</p>
-                            <div class="button-row">
-                                <button class="button-primary" type="submit">Create Project</button>
-                                <a class="button-link button-secondary" href="<?= h(view_url('dashboard')) ?>">Back to Dashboard</a>
-                            </div>
-                        </form>
-                    </div>
+                        </div>
+                        <div class="panel-body">
+                            <form method="post">
+                                <input type="hidden" name="action" value="create_node">
+                                <?= current_view_input('create') ?>
+                                <div class="form-grid">
+                                    <label>
+                                        Project name
+                                        <input type="text" name="project_name" placeholder="e.g. client-web" required>
+                                    </label>
+                                    <label>
+                                        Framework
+                                        <select name="project_type">
+                                            <?php foreach (['next' => 'Next.js', 'nuxt' => 'Nuxt', 'nest' => 'NestJS'] as $value => $label): ?>
+                                                <option value="<?= h($value) ?>"><?= h($label) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                </div>
+                                <div class="form-grid">
+                                    <label>
+                                        Role
+                                        <select name="app_role">
+                                            <?php foreach (['frontend', 'backend', 'service'] as $role): ?>
+                                                <option value="<?= h($role) ?>"><?= h(ucfirst($role)) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                    <label>
+                                        Workspace ID
+                                        <input type="text" name="workspace_id" placeholder="optional-shared-workspace">
+                                    </label>
+                                </div>
+                                <p class="helper-text">Next and Nuxt default to <code><?= h($settings['NODE_FRONTEND_DIR']) ?></code>; Nest defaults to <code><?= h($settings['NODE_BACKEND_DIR']) ?></code>.</p>
+                                <div class="button-row">
+                                    <button class="button-primary" type="submit">Create Node Project</button>
+                                    <a class="button-link button-secondary" href="<?= h(view_url('dashboard')) ?>">Back to Dashboard</a>
+                                </div>
+                            </form>
+                        </div>
+                    </article>
                 </section>
             <?php endif; ?>
 
             <?php if ($currentView === 'link'): ?>
-                <section class="panel">
-                    <div class="panel-header">
-                        <div>
-                            <h2 class="panel-title">Link an existing Laravel project</h2>
-                            <p class="panel-subtitle">Register a project already on disk so Laravel Dev can manage it like local generated projects.</p>
+                <section class="split-grid">
+                    <article class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Link Laravel project</h2>
+                                <p class="panel-subtitle">Register an existing Laravel codebase and wire it into the local stack.</p>
+                            </div>
                         </div>
-                    </div>
-                    <div class="panel-body">
-                        <form method="post">
-                            <input type="hidden" name="action" value="link">
-                            <?= current_view_input('link') ?>
-                            <div class="form-grid">
+                        <div class="panel-body">
+                            <form method="post">
+                                <input type="hidden" name="action" value="link">
+                                <?= current_view_input('link') ?>
+                                <div class="form-grid">
+                                    <label>
+                                        Project name
+                                        <span class="field-note">This becomes <code>name.test</code>.</span>
+                                        <input type="text" name="project_name" placeholder="e.g. legacy-site" required>
+                                    </label>
+                                    <label>
+                                        PHP version
+                                        <select name="php_version">
+                                            <?php foreach ($availablePhpVersions as $version): ?>
+                                                <option value="<?= h($version) ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>PHP <?= h($version) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                </div>
                                 <label>
-                                    Project name
-                                    <span class="field-note">This becomes <code>name.test</code>.</span>
-                                    <input type="text" name="project_name" placeholder="e.g. legacy-site" required>
+                                    Full path to project root
+                                    <input type="text" name="project_path" placeholder="e.g. /var/www/site" required>
                                 </label>
+                                <div class="button-row">
+                                    <button class="button-primary" type="submit">Link Laravel Project</button>
+                                </div>
+                            </form>
+                        </div>
+                    </article>
+
+                    <article class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2 class="panel-title">Link Node project</h2>
+                                <p class="panel-subtitle">Bring in an existing Next, Nuxt, or Nest codebase, assign it a domain, and optionally attach it to a workspace.</p>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <form method="post">
+                                <input type="hidden" name="action" value="link_node">
+                                <?= current_view_input('link') ?>
+                                <div class="form-grid">
+                                    <label>
+                                        Project name
+                                        <input type="text" name="project_name" placeholder="e.g. client-api" required>
+                                    </label>
+                                    <label>
+                                        Framework
+                                        <select name="project_type">
+                                            <?php foreach (['next' => 'Next.js', 'nuxt' => 'Nuxt', 'nest' => 'NestJS'] as $value => $label): ?>
+                                                <option value="<?= h($value) ?>"><?= h($label) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                </div>
+                                <div class="form-grid">
+                                    <label>
+                                        Role
+                                        <select name="app_role">
+                                            <?php foreach (['frontend', 'backend', 'service'] as $role): ?>
+                                                <option value="<?= h($role) ?>"><?= h(ucfirst($role)) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </label>
+                                    <label>
+                                        Workspace ID
+                                        <input type="text" name="workspace_id" placeholder="optional-shared-workspace">
+                                    </label>
+                                </div>
                                 <label>
-                                    PHP version
-                                    <select name="php_version">
-                                        <?php foreach ($availablePhpVersions as $version): ?>
-                                            <option value="<?= h($version) ?>" <?= $version === $defaultPhpVersion ? 'selected' : '' ?>>PHP <?= h($version) ?></option>
-                                        <?php endforeach; ?>
-                                    </select>
+                                    Full path to project root
+                                    <input type="text" name="project_path" placeholder="e.g. /srv/apps/client-api" required>
                                 </label>
-                            </div>
-                            <label>
-                                Full path to project root
-                                <input type="text" name="project_path" placeholder="e.g. /var/www/site" required>
-                            </label>
-                            <div class="button-row">
-                                <button class="button-primary" type="submit">Link Project</button>
-                                <a class="button-link button-secondary" href="<?= h(view_url('projects')) ?>">View Projects</a>
-                            </div>
-                        </form>
-                    </div>
+                                <div class="button-row">
+                                    <button class="button-primary" type="submit">Link Node Project</button>
+                                    <a class="button-link button-secondary" href="<?= h(view_url('projects')) ?>">View Projects</a>
+                                </div>
+                            </form>
+                        </div>
+                    </article>
                 </section>
             <?php endif; ?>
 
@@ -2080,8 +2863,9 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     <article class="panel">
                         <div class="panel-header">
                             <div>
+                                <span class="section-kicker">Git Workspace</span>
                                 <h2 class="panel-title">Clone a repository</h2>
-                                <p class="panel-subtitle">Download a Laravel project with Git, optionally pass a token for private repositories, and link it into Laravel Dev automatically.</p>
+                                <p class="panel-subtitle">Bring in a repository, let Laravel Dev link it if it is a Laravel app, then manage the day-to-day workflow from the same page.</p>
                             </div>
                         </div>
                         <div class="panel-body">
@@ -2115,8 +2899,8 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                         <input type="text" name="repository_url" placeholder="https://github.com/org/repo.git" required>
                                     </label>
                                     <label>
-                                        Token (optional)
-                                        <span class="field-note">Leave this empty for public repositories or SSH clone URLs. It is redacted from the activity log.</span>
+                                        Token (optional fallback)
+                                        <span class="field-note">Usually you can leave this empty. Laravel Dev now asks for an HTTPS token in a popup only if Git actually needs one.</span>
                                         <input type="password" name="git_token" placeholder="Optional access token">
                                     </label>
                                     <p class="helper-text">The repository is cloned into <code><?= h($sitesDir) ?></code>. If Laravel files are detected, Laravel Dev will also configure Nginx, database defaults, and permissions.</p>
@@ -2152,7 +2936,13 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 <div class="status-item">
                                     <div class="status-meta">
                                         <strong>Supported actions</strong>
-                                        <span><code>clone</code>, <code>fetch</code>, <code>pull --ff-only</code>, and <code>push</code>.</span>
+                                        <span><code>clone</code>, <code>fetch</code>, <code>pull</code>, <code>push</code>, <code>commit</code>, and custom Git commands.</span>
+                                    </div>
+                                </div>
+                                <div class="status-item">
+                                    <div class="status-meta">
+                                        <strong>Credential flow</strong>
+                                        <span>HTTPS token is requested in a popup only when Git needs it.</span>
                                     </div>
                                 </div>
                             </div>
@@ -2163,8 +2953,9 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                 <section class="panel">
                     <div class="panel-header">
                         <div>
+                            <span class="section-kicker">Fast Flow</span>
                             <h2 class="panel-title">Repository actions</h2>
-                            <p class="panel-subtitle">Use these controls to sync each project without dropping into the terminal.</p>
+                            <p class="panel-subtitle">Search a repository, inspect its state, write a commit, or run a custom Git command without leaving the dashboard.</p>
                         </div>
                     </div>
                     <div class="panel-body">
@@ -2174,10 +2965,48 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 <p>Clone a repository from the form above or link a project that already contains a <code>.git</code> directory.</p>
                             </div>
                         <?php else: ?>
-                            <div class="projects-list">
+                            <div class="git-highlight">
+                                <article class="git-highlight-card">
+                                    <strong>Repositories</strong>
+                                    <span><?= h((string)$gitRepoCount) ?></span>
+                                    <small>Projects Laravel Dev can currently control through Git.</small>
+                                </article>
+                                <article class="git-highlight-card">
+                                    <strong>Dirty trees</strong>
+                                    <span><?= h((string)$gitDirtyCount) ?></span>
+                                    <small>Repositories that still contain local changes.</small>
+                                </article>
+                                <article class="git-highlight-card">
+                                    <strong>Popup auth</strong>
+                                    <span><?= has_askpass_helper() ? 'Ready' : 'Limited' ?></span>
+                                    <small><?= has_askpass_helper() ? 'Token and sudo prompts can open in a GUI popup.' : 'Install zenity or another askpass helper for the smoothest auth flow.' ?></small>
+                                </article>
+                                <article class="git-highlight-card">
+                                    <strong>Common flow</strong>
+                                    <span>Fetch → Commit</span>
+                                    <small>Quick actions below are optimized for the most common local dev loop.</small>
+                                </article>
+                            </div>
+
+                            <div class="git-toolbar">
+                                <div class="command-palette">
+                                    <button class="command-chip git-template-button" type="button" data-template="status --short --branch">Status</button>
+                                    <button class="command-chip git-template-button" type="button" data-template="log --oneline -8">Recent log</button>
+                                    <button class="command-chip git-template-button" type="button" data-template="diff --stat">Diff stat</button>
+                                    <button class="command-chip git-template-button" type="button" data-template="branch --all">Branches</button>
+                                    <button class="command-chip git-template-button" type="button" data-template="stash list">Stash list</button>
+                                </div>
+                                <label class="git-search">
+                                    Search repositories
+                                    <input type="search" id="gitRepoSearch" placeholder="Filter by name, branch, path, or remote">
+                                </label>
+                            </div>
+
+                            <div class="projects-list compact" id="gitProjectsList">
                                 <?php foreach ($gitProjects as $projectName => $gitProject): ?>
                                     <?php
                                     $syncSummary = [];
+                                    $statusCounts = git_status_counts((string)$gitProject['status_output']);
                                     if (($gitProject['upstream'] ?? '') !== '') {
                                         $syncSummary[] = 'Upstream: ' . $gitProject['upstream'];
                                         $syncSummary[] = 'Ahead ' . (string)$gitProject['ahead'];
@@ -2186,17 +3015,20 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                         $syncSummary[] = 'No upstream tracking branch';
                                     }
                                     ?>
-                                    <article class="project-card">
+                                    <article
+                                        class="project-card git-card"
+                                        data-git-search="<?= h(strtolower($projectName . ' ' . (string)$gitProject['path'] . ' ' . (string)$gitProject['branch'] . ' ' . (string)$gitProject['remote'])) ?>"
+                                    >
                                         <div class="project-head">
                                             <div>
                                                 <div class="project-name"><?= h($projectName) ?></div>
                                                 <div class="project-meta"><?= h($gitProject['path']) ?></div>
-                                                <span class="badge"><?= h((string)$gitProject['branch']) ?></span>
-                                                <span class="badge" style="<?= ($gitProject['dirty'] ?? false) ? 'background: var(--warn-soft); border-color: rgba(183, 121, 31, 0.22); color: var(--warn);' : 'background: var(--ok-soft); border-color: rgba(12, 139, 99, 0.22); color: var(--ok);' ?>">
+                                                <span class="badge tone-brand"><?= h((string)$gitProject['branch']) ?></span>
+                                                <span class="badge <?= ($gitProject['dirty'] ?? false) ? 'tone-warn' : 'tone-ok' ?>">
                                                     <?= ($gitProject['dirty'] ?? false) ? 'Local Changes' : 'Clean' ?>
                                                 </span>
                                             </div>
-                                            <div class="project-actions">
+                                            <div class="project-actions inline-forms">
                                                 <?php foreach (['git_fetch' => ['label' => 'Fetch', 'class' => 'button-secondary'], 'git_pull' => ['label' => 'Pull', 'class' => 'button-primary'], 'git_push' => ['label' => 'Push', 'class' => 'button-secondary']] as $gitAction => $meta): ?>
                                                     <form method="post">
                                                         <input type="hidden" name="action" value="<?= h($gitAction) ?>">
@@ -2208,22 +3040,88 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                 <?php endforeach; ?>
                                             </div>
                                         </div>
+
+                                        <div class="project-summary-grid">
+                                            <div class="git-metric">
+                                                <strong>Remote</strong>
+                                                <span><?= h((string)$gitProject['remote']) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Sync</strong>
+                                                <span><?= h(implode(' • ', $syncSummary)) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Health</strong>
+                                                <span><?= $statusCounts['conflicts'] > 0 ? h((string)$statusCounts['conflicts']) . ' conflict(s)' : (($gitProject['dirty'] ?? false) ? 'Needs attention' : 'Ready to ship') ?></span>
+                                            </div>
+                                        </div>
+
+                                        <div class="git-metric-grid">
+                                            <div class="git-metric">
+                                                <strong>Changed</strong>
+                                                <span><?= h((string)$statusCounts['changed']) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Untracked</strong>
+                                                <span><?= h((string)$statusCounts['untracked']) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Conflicts</strong>
+                                                <span><?= h((string)$statusCounts['conflicts']) ?></span>
+                                            </div>
+                                        </div>
+
                                         <div class="stack">
-                                            <div class="status-item">
-                                                <div class="status-meta">
-                                                    <strong>Remote</strong>
-                                                    <span><?= h((string)$gitProject['remote']) ?></span>
-                                                </div>
-                                            </div>
-                                            <div class="status-item">
-                                                <div class="status-meta">
-                                                    <strong>Sync status</strong>
-                                                    <span><?= h(implode(' • ', $syncSummary)) ?></span>
-                                                </div>
-                                            </div>
                                             <div>
                                                 <strong style="display: block; margin-bottom: 10px;">Working tree</strong>
                                                 <pre class="code-block"><?= h((string)$gitProject['status_output']) ?></pre>
+                                            </div>
+                                            <div class="git-workbench">
+                                                <form method="post" class="git-panel">
+                                                    <input type="hidden" name="action" value="git_commit">
+                                                    <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
+                                                    <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
+                                                    <?= current_view_input('git') ?>
+                                                    <div class="git-panel-title">
+                                                        <h3>Commit flow</h3>
+                                                        <p>Write a clean message and commit tracked file changes directly from the card.</p>
+                                                    </div>
+                                                    <label>
+                                                        Commit message
+                                                        <input type="text" name="commit_message" placeholder="Describe this change" required>
+                                                    </label>
+                                                    <label style="display: flex; align-items: center; gap: 10px;">
+                                                        <input type="checkbox" name="commit_all" value="1" checked>
+                                                        <span>Stage tracked file changes with <code>--all</code></span>
+                                                    </label>
+                                                    <div class="button-row tight">
+                                                        <button class="button-primary" type="submit">Commit Now</button>
+                                                    </div>
+                                                </form>
+                                                <form method="post" class="git-panel">
+                                                    <input type="hidden" name="action" value="git_run">
+                                                    <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
+                                                    <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
+                                                    <?= current_view_input('git') ?>
+                                                    <div class="git-panel-title">
+                                                        <h3>Command runner</h3>
+                                                        <p>Run advanced Git commands without leaving the dashboard.</p>
+                                                    </div>
+                                                    <div class="command-palette">
+                                                        <button class="command-chip git-template-button" type="button" data-target="git-command-<?= h($projectName) ?>" data-template="log --oneline -5">Recent log</button>
+                                                        <button class="command-chip git-template-button" type="button" data-target="git-command-<?= h($projectName) ?>" data-template="diff --stat">Diff stat</button>
+                                                        <button class="command-chip git-template-button" type="button" data-target="git-command-<?= h($projectName) ?>" data-template="checkout ">Checkout</button>
+                                                        <button class="command-chip git-template-button" type="button" data-target="git-command-<?= h($projectName) ?>" data-template="stash push -u">Stash</button>
+                                                    </div>
+                                                    <label>
+                                                        Run any Git command
+                                                        <span class="field-note">Examples: <code>log --oneline -5</code>, <code>checkout feature/login</code>, <code>stash push -u</code>.</span>
+                                                        <input id="git-command-<?= h($projectName) ?>" class="git-command-input" type="text" name="git_args" placeholder="log --oneline -5" required>
+                                                    </label>
+                                                    <div class="button-row tight">
+                                                        <button class="button-secondary" type="submit">Run Git Command</button>
+                                                    </div>
+                                                </form>
                                             </div>
                                         </div>
                                     </article>
@@ -2274,6 +3172,31 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     <article class="panel" style="grid-column: span 5;">
                         <div class="panel-header">
                             <div>
+                                <h2 class="panel-title">Sudo session</h2>
+                                <p class="panel-subtitle">Laravel Dev keeps sudo authorization warm for up to 10 minutes without storing the password.</p>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <div class="status-item">
+                                <div class="status-meta">
+                                    <strong>Status</strong>
+                                    <span><?= $sudoStatus['active'] ? 'Active for about ' . h((string)max(1, (int)ceil($sudoStatus['remaining_seconds'] / 60))) . ' minute(s).' : 'Inactive. Refresh before privileged actions if you want a smoother flow.' ?></span>
+                                </div>
+                                <span class="status-pill tone-<?= $sudoStatus['active'] ? 'ok' : 'warn' ?>"><?= $sudoStatus['active'] ? 'active' : 'inactive' ?></span>
+                            </div>
+                            <div class="button-row" style="margin-top: 18px;">
+                                <form method="post">
+                                    <input type="hidden" name="action" value="sudo_refresh">
+                                    <?= current_view_input('services') ?>
+                                    <button class="button-primary" type="submit">Refresh sudo session</button>
+                                </form>
+                            </div>
+                        </div>
+                    </article>
+
+                    <article class="panel" style="grid-column: span 12;">
+                        <div class="panel-header">
+                            <div>
                                 <h2 class="panel-title">Optional services</h2>
                                 <p class="panel-subtitle">Only installed optional services appear here.</p>
                             </div>
@@ -2322,42 +3245,154 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     <div class="panel-header">
                         <div>
                             <h2 class="panel-title">Project management</h2>
-                            <p class="panel-subtitle">Repair sites, manage per-project database config, and keep scheduled tasks visible.</p>
+                            <p class="panel-subtitle">Search, filter, operate, and connect Laravel plus Node workspaces from one place.</p>
                         </div>
                     </div>
                     <div class="panel-body">
                         <?php if ($projectCount === 0): ?>
                             <div class="empty-state">
                                 <h3>No projects found</h3>
-                                <p>No sites were found in <code><?= h($sitesDir) ?></code>. <a class="muted-link" href="<?= h(view_url('create')) ?>">Create one</a> or <a class="muted-link" href="<?= h(view_url('link')) ?>">link an existing project</a>.</p>
+                                <p>No registered projects were found. <a class="muted-link" href="<?= h(view_url('create')) ?>">Create one</a> or <a class="muted-link" href="<?= h(view_url('link')) ?>">link an existing project</a>.</p>
                             </div>
                         <?php else: ?>
-                            <div class="projects-list">
-                                <?php foreach ($projects as $pname => $ppath): ?>
+                            <div class="git-toolbar" style="margin-bottom: 18px;">
+                                <label class="git-search">
+                                    Search projects
+                                    <input type="search" id="projectSearch" placeholder="Filter by name, path, domain, type, workspace">
+                                </label>
+                                <div class="button-row tight">
+                                    <label>
+                                        Type
+                                        <select id="projectTypeFilter">
+                                            <option value="">All</option>
+                                            <option value="laravel">Laravel</option>
+                                            <option value="next">Next.js</option>
+                                            <option value="nuxt">Nuxt</option>
+                                            <option value="nest">NestJS</option>
+                                        </select>
+                                    </label>
+                                    <label>
+                                        Status
+                                        <select id="projectStatusFilter">
+                                            <option value="">All</option>
+                                            <option value="ready">Ready</option>
+                                            <option value="running">Running</option>
+                                            <option value="stopped">Stopped</option>
+                                        </select>
+                                    </label>
+                                    <label>
+                                        Exposure
+                                        <select id="projectExposureFilter">
+                                            <option value="">All</option>
+                                            <option value="local">Local</option>
+                                            <option value="lan">LAN</option>
+                                            <option value="public_tunnel">Public tunnel</option>
+                                            <option value="public_dns">Public DNS</option>
+                                        </select>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <section class="split-grid" style="margin-bottom: 18px;">
+                                <article class="panel">
+                                    <div class="panel-header">
+                                        <div>
+                                            <h2 class="panel-title">Workspace linking</h2>
+                                            <p class="panel-subtitle">Bind a frontend app to a backend service and store the relationship for API URL wiring.</p>
+                                        </div>
+                                    </div>
+                                    <div class="panel-body">
+                                        <form method="post">
+                                            <input type="hidden" name="action" value="workspace_link">
+                                            <?= current_view_input('projects') ?>
+                                            <div class="form-grid">
+                                                <label>
+                                                    Frontend project
+                                                    <select name="frontend_project">
+                                                        <option value="">Select frontend</option>
+                                                        <?php foreach ($projects as $projectName => $projectMeta): ?>
+                                                            <?php if (in_array($projectMeta['role'], ['frontend', 'fullstack'], true)): ?>
+                                                                <option value="<?= h($projectName) ?>"><?= h($projectName . ' (' . $projectMeta['type'] . ')') ?></option>
+                                                            <?php endif; ?>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                </label>
+                                                <label>
+                                                    Backend project
+                                                    <select name="backend_project">
+                                                        <option value="">Select backend</option>
+                                                        <?php foreach ($projects as $projectName => $projectMeta): ?>
+                                                            <?php if (in_array($projectMeta['role'], ['backend', 'service', 'fullstack'], true)): ?>
+                                                                <option value="<?= h($projectName) ?>"><?= h($projectName . ' (' . $projectMeta['type'] . ')') ?></option>
+                                                            <?php endif; ?>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                </label>
+                                            </div>
+                                            <label>
+                                                Workspace ID
+                                                <input type="text" name="workspace_id" placeholder="e.g. client-suite">
+                                            </label>
+                                            <button class="button-primary" type="submit">Save Workspace Relation</button>
+                                        </form>
+                                    </div>
+                                </article>
+                            </section>
+
+                            <div class="projects-list compact" id="managedProjectsList">
+                                <?php foreach ($projects as $pname => $project): ?>
                                     <?php
-                                    $isLinked = !str_starts_with($ppath, $sitesDir);
-                                    $envFile = $ppath . '/.env';
-                                    $projEnv = read_project_env($envFile);
+                                    $ppath = (string)$project['path'];
+                                    $isLaravel = ($project['type'] ?? '') === 'laravel';
+                                    $projectType = (string)($project['type'] ?? 'laravel');
+                                    $projectRole = (string)($project['role'] ?? 'fullstack');
+                                    $projectStatus = (string)($project['status'] ?? 'ready');
+                                    $projectDomain = (string)($project['domain'] ?? ($pname . '.test'));
+                                    $projectExposure = (string)($project['exposure_mode'] ?? 'local');
+                                    $workspaceId = (string)($project['workspace_id'] ?? '');
+                                    $projEnv = $isLaravel ? read_project_env($ppath . '/.env') : ['DB_CONNECTION' => '', 'DB_HOST' => '', 'DB_PORT' => '', 'DB_DATABASE' => '', 'DB_USERNAME' => '', 'DB_PASSWORD' => ''];
                                     $projectCrons = read_project_crons($ppath);
+                                    $projectTone = $projectStatus === 'running' ? 'ok' : ($projectStatus === 'stopped' ? 'warn' : 'info');
                                     ?>
-                                    <article class="project-card">
+                                    <article
+                                        class="project-card git-card"
+                                        data-project-search="<?= h(strtolower($pname . ' ' . $ppath . ' ' . $projectDomain . ' ' . $projectType . ' ' . $projectRole . ' ' . $workspaceId . ' ' . (string)($project['public_url'] ?? ''))) ?>"
+                                        data-project-type="<?= h($projectType) ?>"
+                                        data-project-status="<?= h($projectStatus) ?>"
+                                        data-project-exposure="<?= h($projectExposure) ?>"
+                                    >
                                         <div class="project-head">
                                             <div>
                                                 <div class="project-name">
-                                                    <a href="http://<?= rawurlencode($pname) ?>.test" target="_blank" rel="noreferrer"><?= h($pname) ?></a>
+                                                    <a href="http://<?= rawurlencode($projectDomain) ?>" target="_blank" rel="noreferrer"><?= h($pname) ?></a>
                                                 </div>
                                                 <div class="project-meta"><?= h($ppath) ?></div>
-                                                <?php if ($isLinked): ?>
-                                                    <span class="badge">Linked Project</span>
-                                                <?php endif; ?>
+                                                <span class="badge tone-brand"><?= h($projectType) ?></span>
+                                                <span class="badge"><?= h($projectRole) ?></span>
+                                                <span class="badge <?= $projectStatus === 'running' ? 'tone-ok' : 'tone-warn' ?>"><?= h($projectStatus) ?></span>
                                             </div>
                                             <div class="project-actions">
-                                                <form method="post">
-                                                    <input type="hidden" name="action" value="repair">
-                                                    <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                    <?= current_view_input('projects') ?>
-                                                    <button class="button-secondary" type="submit">Repair</button>
-                                                </form>
+                                                <?php if ($isLaravel): ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="repair">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <button class="button-secondary" type="submit">Repair</button>
+                                                    </form>
+                                                <?php else: ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="<?= $projectStatus === 'running' ? 'stop_project' : 'start_project' ?>">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <button class="<?= $projectStatus === 'running' ? 'button-secondary' : 'button-primary' ?>" type="submit"><?= $projectStatus === 'running' ? 'Stop' : 'Start' ?></button>
+                                                    </form>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="restart_project">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <button class="button-secondary" type="submit">Restart</button>
+                                                    </form>
+                                                <?php endif; ?>
                                                 <form method="post" onsubmit="return confirm('Delete project <?= h($pname) ?>?');">
                                                     <input type="hidden" name="action" value="delete">
                                                     <input type="hidden" name="project_name" value="<?= h($pname) ?>">
@@ -2367,60 +3402,136 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             </div>
                                         </div>
 
-                                        <details>
-                                            <summary>Database configuration</summary>
-                                            <div class="details-body">
-                                                <form method="post">
-                                                    <input type="hidden" name="action" value="configure_db">
-                                                    <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                    <?= current_view_input('projects') ?>
-                                                    <div class="form-grid">
-                                                        <label>
-                                                            Driver
-                                                            <select name="db_connection">
-                                                                <?php foreach (['mysql', 'mariadb', 'pgsql', 'sqlite'] as $drv): ?>
-                                                                    <option value="<?= h($drv) ?>" <?= $projEnv['DB_CONNECTION'] === $drv ? 'selected' : '' ?>><?= h($drv) ?></option>
-                                                                <?php endforeach; ?>
-                                                            </select>
-                                                        </label>
-                                                        <label>
-                                                            Port
-                                                            <input type="text" name="db_port" value="<?= h($projEnv['DB_PORT'] ?: '3306') ?>">
-                                                        </label>
-                                                    </div>
-                                                    <div class="form-grid">
-                                                        <label>
-                                                            Host
-                                                            <input type="text" name="db_host" value="<?= h($projEnv['DB_HOST'] ?: '127.0.0.1') ?>">
-                                                        </label>
-                                                        <label>
-                                                            Database name
-                                                            <input type="text" name="db_database" value="<?= h($projEnv['DB_DATABASE'] ?: $pname) ?>">
-                                                        </label>
-                                                    </div>
-                                                    <div class="form-grid">
-                                                        <label>
-                                                            Username
-                                                            <input type="text" name="db_username" value="<?= h($projEnv['DB_USERNAME']) ?>">
-                                                        </label>
-                                                        <label>
-                                                            Password
-                                                            <input type="password" name="db_password" value="<?= h($projEnv['DB_PASSWORD']) ?>">
-                                                        </label>
-                                                    </div>
-                                                    <div class="button-row">
-                                                        <button class="button-primary" type="submit">Save DB Config</button>
-                                                    </div>
-                                                </form>
-                                                <form method="post">
-                                                    <input type="hidden" name="action" value="apply_global_db">
-                                                    <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                    <?= current_view_input('projects') ?>
-                                                    <button class="button-secondary" type="submit">Apply Global DB Settings</button>
-                                                </form>
-                                                <p class="helper-text">This copies the Settings tab database defaults into the project's <code>.env</code>.</p>
+                                        <div class="project-summary-grid">
+                                            <div class="git-metric">
+                                                <strong>Runtime</strong>
+                                                <span><?= h((string)($project['runtime'] ?? 'php-fpm')) ?></span>
                                             </div>
-                                        </details>
+                                            <div class="git-metric">
+                                                <strong>Domain</strong>
+                                                <span><?= h($projectDomain) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Exposure</strong>
+                                                <span><?= h($projectExposure) ?></span>
+                                            </div>
+                                        </div>
+
+                                        <div class="git-metric-grid">
+                                            <div class="git-metric">
+                                                <strong>Workspace</strong>
+                                                <span><?= h($workspaceId !== '' ? $workspaceId : 'Not linked') ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Port</strong>
+                                                <span><?= h((string)($project['port'] ?: '80')) ?></span>
+                                            </div>
+                                            <div class="git-metric">
+                                                <strong>Public URL</strong>
+                                                <span><?= h((string)($project['public_url'] ?: 'Not enabled')) ?></span>
+                                            </div>
+                                        </div>
+
+                                        <div class="status-item">
+                                            <div class="status-meta">
+                                                <strong>Current state</strong>
+                                                <span><?= h('Role: ' . $projectRole . ' • Runtime: ' . (string)($project['runtime'] ?? 'php-fpm')) ?></span>
+                                            </div>
+                                            <span class="status-pill tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
+                                        </div>
+
+                                        <?php if (!$isLaravel): ?>
+                                            <form method="post" class="git-panel">
+                                                <input type="hidden" name="action" value="expose_project">
+                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                <?= current_view_input('projects') ?>
+                                                <div class="git-panel-title">
+                                                    <h3>Networking / exposure</h3>
+                                                    <p>Pick whether this project should stay local, be reachable on LAN, or expose a public tunnel/domain later.</p>
+                                                </div>
+                                                <div class="form-grid">
+                                                    <label>
+                                                        Exposure mode
+                                                        <select name="exposure_mode">
+                                                            <?php foreach (['local' => 'Local domain', 'lan' => 'LAN', 'public_tunnel' => 'Public tunnel', 'public_dns' => 'Public DNS'] as $value => $label): ?>
+                                                                <option value="<?= h($value) ?>" <?= $projectExposure === $value ? 'selected' : '' ?>><?= h($label) ?></option>
+                                                            <?php endforeach; ?>
+                                                        </select>
+                                                    </label>
+                                                    <label>
+                                                        Open current URL
+                                                        <input type="text" value="<?= h((string)($project['public_url'] ?: ('http://' . $projectDomain))) ?>" readonly>
+                                                    </label>
+                                                </div>
+                                                <div class="button-row">
+                                                    <button class="button-secondary" type="submit">Save Exposure</button>
+                                                </div>
+                                            </form>
+                                        <?php endif; ?>
+
+                                        <?php if ($isLaravel): ?>
+                                            <details>
+                                                <summary>Database configuration</summary>
+                                                <div class="details-body">
+                                                    <div class="button-row" style="margin-bottom: 16px;">
+                                                        <?php if ($phpmyadminUrl !== ''): ?>
+                                                            <a class="button-secondary" href="<?= h($phpmyadminUrl) ?>" target="_blank" rel="noreferrer">Open phpMyAdmin</a>
+                                                        <?php else: ?>
+                                                            <span class="helper-text">phpMyAdmin is not installed or not reachable yet.</span>
+                                                        <?php endif; ?>
+                                                    </div>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="configure_db">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <div class="form-grid">
+                                                            <label>
+                                                                Driver
+                                                                <select name="db_connection">
+                                                                    <?php foreach (['mysql', 'mariadb', 'pgsql', 'sqlite'] as $drv): ?>
+                                                                        <option value="<?= h($drv) ?>" <?= $projEnv['DB_CONNECTION'] === $drv ? 'selected' : '' ?>><?= h($drv) ?></option>
+                                                                    <?php endforeach; ?>
+                                                                </select>
+                                                            </label>
+                                                            <label>
+                                                                Port
+                                                                <input type="text" name="db_port" value="<?= h($projEnv['DB_PORT'] ?: '3306') ?>">
+                                                            </label>
+                                                        </div>
+                                                        <div class="form-grid">
+                                                            <label>
+                                                                Host
+                                                                <input type="text" name="db_host" value="<?= h($projEnv['DB_HOST'] ?: '127.0.0.1') ?>">
+                                                            </label>
+                                                            <label>
+                                                                Database name
+                                                                <input type="text" name="db_database" value="<?= h($projEnv['DB_DATABASE'] ?: $pname) ?>">
+                                                            </label>
+                                                        </div>
+                                                        <div class="form-grid">
+                                                            <label>
+                                                                Username
+                                                                <input type="text" name="db_username" value="<?= h($projEnv['DB_USERNAME']) ?>">
+                                                            </label>
+                                                            <label>
+                                                                Password
+                                                                <input type="password" name="db_password" value="<?= h($projEnv['DB_PASSWORD']) ?>">
+                                                            </label>
+                                                        </div>
+                                                        <div class="button-row">
+                                                            <button class="button-primary" type="submit">Save DB Config</button>
+                                                        </div>
+                                                    </form>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="apply_global_db">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <button class="button-secondary" type="submit">Apply Global DB Settings</button>
+                                                    </form>
+                                                    <p class="helper-text">This copies the Settings tab database defaults into the project's <code>.env</code>.</p>
+                                                </div>
+                                            </details>
+                                        <?php endif; ?>
 
                                         <details>
                                             <summary>Cron jobs</summary>
@@ -2484,6 +3595,26 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     Default sites directory
                                     <input type="text" name="sites_dir" value="<?= h($settings['SITES_DIR']) ?>" required>
                                 </label>
+                                <div class="form-grid">
+                                    <label>
+                                        Laravel projects root
+                                        <input type="text" name="laravel_sites_dir" value="<?= h($settings['LARAVEL_SITES_DIR']) ?>" required>
+                                    </label>
+                                    <label>
+                                        Node frontend root
+                                        <input type="text" name="node_frontend_dir" value="<?= h($settings['NODE_FRONTEND_DIR']) ?>" required>
+                                    </label>
+                                </div>
+                                <div class="form-grid">
+                                    <label>
+                                        Node backend root
+                                        <input type="text" name="node_backend_dir" value="<?= h($settings['NODE_BACKEND_DIR']) ?>" required>
+                                    </label>
+                                    <label>
+                                        Workspaces root
+                                        <input type="text" name="workspaces_dir" value="<?= h($settings['WORKSPACES_DIR']) ?>" required>
+                                    </label>
+                                </div>
                                 <label>
                                     Database type
                                     <select name="db_type">
@@ -2516,6 +3647,25 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     Dashboard port
                                     <input type="text" name="web_port" value="<?= h($settings['WEB_PORT']) ?>" required>
                                 </label>
+                                <div class="form-grid">
+                                    <label>
+                                        Dashboard bind host
+                                        <input type="text" name="web_bind_host" value="<?= h($settings['WEB_BIND_HOST']) ?>" required>
+                                    </label>
+                                    <label>
+                                        Dashboard public host / domain
+                                        <input type="text" name="web_public_host" value="<?= h($settings['WEB_PUBLIC_HOST']) ?>" required>
+                                    </label>
+                                </div>
+                                <label>
+                                    Dashboard public scheme
+                                    <select name="web_public_scheme">
+                                        <?php foreach (['http' => 'HTTP', 'https' => 'HTTPS'] as $val => $label): ?>
+                                            <option value="<?= h($val) ?>" <?= $settings['WEB_PUBLIC_SCHEME'] === $val ? 'selected' : '' ?>><?= h($label) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </label>
+                                <p class="helper-text">The dashboard can listen on all interfaces through <code><?= h($settings['WEB_BIND_HOST']) ?></code> while users open it from <code><?= h(dashboard_access_url($settings)) ?></code>. Set a custom host/domain here if you point DNS or a reverse proxy at this machine.</p>
                                 <button class="button-primary" type="submit">Save Settings</button>
                             </form>
                         </div>
@@ -2540,6 +3690,12 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     <div class="status-meta">
                                         <strong>Privileges</strong>
                                         <span>Privileged actions may need <code>sudo -v</code> or an askpass helper.</span>
+                                    </div>
+                                </div>
+                                <div class="status-item">
+                                    <div class="status-meta">
+                                        <strong>Dashboard URL</strong>
+                                        <span><?= h(dashboard_access_url($settings)) ?></span>
                                     </div>
                                 </div>
                                 <div class="status-item">
@@ -2689,6 +3845,85 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                 document.body.classList.toggle("nav-open");
             });
         }
+
+        document.querySelectorAll(".git-template-button").forEach(function (button) {
+            button.addEventListener("click", function () {
+                var template = button.getAttribute("data-template") || "";
+                var targetId = button.getAttribute("data-target");
+                var input = targetId ? document.getElementById(targetId) : document.querySelector(".git-command-input");
+
+                if (!input) {
+                    return;
+                }
+
+                input.value = template;
+                input.focus();
+                if (template.endsWith(" ")) {
+                    input.setSelectionRange(template.length, template.length);
+                } else {
+                    input.select();
+                }
+            });
+        });
+
+        var gitSearch = document.getElementById("gitRepoSearch");
+        var gitCards = Array.prototype.slice.call(document.querySelectorAll("#gitProjectsList .git-card"));
+        if (gitSearch && gitCards.length > 0) {
+            gitSearch.addEventListener("input", function () {
+                var query = gitSearch.value.trim().toLowerCase();
+                gitCards.forEach(function (card) {
+                    var haystack = (card.getAttribute("data-git-search") || "").toLowerCase();
+                    card.style.display = query === "" || haystack.indexOf(query) !== -1 ? "" : "none";
+                });
+            });
+        }
+
+        var projectSearch = document.getElementById("projectSearch");
+        var projectTypeFilter = document.getElementById("projectTypeFilter");
+        var projectStatusFilter = document.getElementById("projectStatusFilter");
+        var projectExposureFilter = document.getElementById("projectExposureFilter");
+        var managedProjectCards = Array.prototype.slice.call(document.querySelectorAll("#managedProjectsList .git-card"));
+
+        function applyProjectFilters() {
+            if (managedProjectCards.length === 0) {
+                return;
+            }
+
+            var query = projectSearch ? projectSearch.value.trim().toLowerCase() : "";
+            var type = projectTypeFilter ? projectTypeFilter.value : "";
+            var status = projectStatusFilter ? projectStatusFilter.value : "";
+            var exposure = projectExposureFilter ? projectExposureFilter.value : "";
+
+            managedProjectCards.forEach(function (card) {
+                var haystack = (card.getAttribute("data-project-search") || "").toLowerCase();
+                var cardType = card.getAttribute("data-project-type") || "";
+                var cardStatus = card.getAttribute("data-project-status") || "";
+                var cardExposure = card.getAttribute("data-project-exposure") || "";
+                var visible = true;
+
+                if (query !== "" && haystack.indexOf(query) === -1) {
+                    visible = false;
+                }
+                if (type !== "" && cardType !== type) {
+                    visible = false;
+                }
+                if (status !== "" && cardStatus !== status) {
+                    visible = false;
+                }
+                if (exposure !== "" && cardExposure !== exposure) {
+                    visible = false;
+                }
+
+                card.style.display = visible ? "" : "none";
+            });
+        }
+
+        [projectSearch, projectTypeFilter, projectStatusFilter, projectExposureFilter].forEach(function (node) {
+            if (node) {
+                node.addEventListener("input", applyProjectFilters);
+                node.addEventListener("change", applyProjectFilters);
+            }
+        });
     })();
 </script>
 </body>

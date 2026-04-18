@@ -48,11 +48,14 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
+        nodejs npm
         python3 python3-gi gir1.2-gtk-3.0
         ssh-askpass
         zenity
       )
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_pkgs[@]}"
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this apt repository."
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this apt repository."
       if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.1
       elif apt-cache show gir1.2-webkit2-4.0 >/dev/null 2>&1; then
@@ -66,11 +69,14 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
+        nodejs npm
         python python-gobject gtk3 webkit2gtk
         x11-ssh-askpass
         zenity
       )
       sudo pacman -S --noconfirm --needed "${pacman_pkgs[@]}"
+      sudo pacman -S --noconfirm --needed phpmyadmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this pacman repository."
+      sudo pacman -S --noconfirm --needed cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this pacman repository."
       if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
         sudo ln -sf "$(command -v python)" /usr/local/bin/python3
       fi
@@ -80,22 +86,28 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
+        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
       )
       sudo dnf install -y "${dnf_pkgs[@]}" || sudo dnf install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
+      sudo dnf install -y phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this dnf repository."
+      sudo dnf install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this dnf repository."
       ;;
     yum)
       local yum_pkgs=(
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
+        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
       )
       sudo yum install -y "${yum_pkgs[@]}" || sudo yum install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
+      sudo yum install -y phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this yum repository."
+      sudo yum install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this yum repository."
       ;;
     zypper)
       local zypper_pkgs=(
@@ -103,19 +115,83 @@ install_dependencies() {
         nginx mariadb
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
         composer
+        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
       )
       sudo zypper --non-interactive refresh
       sudo zypper --non-interactive install --no-recommends "${zypper_pkgs[@]}" || sudo zypper --non-interactive install nginx mariadb php8 php8-fpm composer python3
+      sudo zypper --non-interactive install phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this zypper repository."
+      sudo zypper --non-interactive install cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this zypper repository."
       ;;
   esac
 }
 
+phpmyadmin_source_dir() {
+  local candidates=(
+    /usr/share/phpmyadmin
+    /usr/share/phpMyAdmin
+    /usr/share/webapps/phpmyadmin
+    /usr/share/webapps/phpMyAdmin
+  )
+  local candidate=""
+
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+
+  echo ""
+}
+
+configure_phpmyadmin_nginx() {
+  local source_dir="" config_path="/etc/nginx/conf.d/laravel-dev-phpmyadmin.conf" php_socket=""
+  source_dir="$(phpmyadmin_source_dir)"
+
+  if [[ -z "$source_dir" ]]; then
+    echo "phpMyAdmin package not detected locally; skipping Nginx alias setup."
+    return 0
+  fi
+
+  php_socket="$(
+    ls -1 /run/php/php*-fpm.sock /run/php-fpm/php*-fpm.sock /run/php-fpm/www.sock /run/php-fpm/php-fpm.sock 2>/dev/null \
+    | head -n1 || true
+  )"
+  if [[ -z "$php_socket" ]]; then
+    echo "phpMyAdmin package found, but no PHP-FPM socket was detected yet; skipping alias setup."
+    return 0
+  fi
+
+  sudo mkdir -p /etc/nginx/conf.d
+  sudo tee "$config_path" >/dev/null <<EOF
+location /phpmyadmin {
+    alias ${source_dir}/;
+    index index.php;
+}
+
+location ~ ^/phpmyadmin/(.+\.php)$ {
+    alias ${source_dir}/\$1;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME ${source_dir}/\$1;
+    fastcgi_pass unix:${php_socket};
+}
+EOF
+
+  sudo nginx -t >/dev/null 2>&1 || {
+    echo "Warning: phpMyAdmin Nginx alias could not be validated. Leaving existing Nginx config unchanged."
+    sudo rm -f "$config_path"
+    return 0
+  }
+
+  sudo systemctl reload nginx >/dev/null 2>&1 || sudo service nginx reload >/dev/null 2>&1 || true
+}
+
 verify_dependencies() {
   local missing=()
-  local required_cmds=(bash sudo nginx php composer mysql python3)
+  local required_cmds=(bash sudo nginx php composer mysql python3 node npm)
   local c=""
 
   for c in "${required_cmds[@]}"; do
@@ -229,6 +305,7 @@ echo "Installing Laravel Dev"
 install_dependencies
 verify_dependencies
 enable_runtime_services
+configure_phpmyadmin_nginx
 
 sudo mkdir -p "$INSTALL_DIR"
 sudo cp -r bin config core public ui "$INSTALL_DIR/"
@@ -264,6 +341,9 @@ sudo chmod +x "$INSTALL_DIR/bin/laravel-dev"
 sudo chmod +x "$INSTALL_DIR/ui/linux-app.py"
 if [[ -f "$INSTALL_DIR/ui/sudo-askpass.sh" ]]; then
   sudo chmod +x "$INSTALL_DIR/ui/sudo-askpass.sh"
+fi
+if [[ -f "$INSTALL_DIR/ui/git-askpass.sh" ]]; then
+  sudo chmod +x "$INSTALL_DIR/ui/git-askpass.sh"
 fi
 
 echo "Installation complete"

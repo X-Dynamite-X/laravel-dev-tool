@@ -4,7 +4,7 @@ This guide is for the project owner/maintainer.
 
 ## 1) Project Structure
 - `bin/laravel-dev`: main CLI
-- `core/`: managers (project, nginx, database, php, config)
+- `core/`: managers (project, registry, node, nginx, database, php, config)
 - `public/`: dashboard backend/UI
 - `ui/linux-app.py`: desktop app window (Linux GUI)
 - `assets/laravel-dev.desktop`: app launcher
@@ -33,6 +33,13 @@ Output files:
 - `dist/laravel-dev-<version>-installer.sh`
 - `./laravel-dev-installer.sh` (copy for easy sharing)
 
+The build script now also syncs:
+
+- `github-release/laravel-dev-installer.sh`
+- `github-release/laravel-dev-<version>-installer.sh`
+- `github-release/laravel-dev-tool.tar.gz`
+- `github-release/laravel-dev-<version>.tar.gz.sha256`
+
 Version source:
 - `VERSION` file (update before building a new release)
 
@@ -50,12 +57,18 @@ Optional integrity verification assets:
 ## 6) Dependencies (Target Machine)
 Required:
 - `bash`, `sudo`, `php`, `composer`, `nginx`, `mysql` or `mariadb`
+- `node`, `npm`
 
 Desktop app runtime:
 - `python3`
 - `python3-gi`
 - `gir1.2-gtk-3.0`
 - `gir1.2-webkit2-4.1` (or `gir1.2-webkit2-4.0`)
+
+Optional but supported:
+
+- `phpMyAdmin`
+- `cloudflared`
 
 ## 7) Quick Maintenance Commands
 Reinstall latest local code:

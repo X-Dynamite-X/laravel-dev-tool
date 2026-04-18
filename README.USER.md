@@ -29,6 +29,7 @@ If your distro/package names differ, install these manually:
 - `mariadb` or `mysql`
 - `php`, `php-fpm`, `php-mysql`
 - `composer`
+- `node`, `npm`
 - `python3`, `python3-gi`, `gtk3`, `webkit2gtk`
 
 ## 3) Start App
@@ -37,6 +38,13 @@ Run:
 laravel-dev app
 ```
 Or open from app menu: **Laravel Dev**
+
+The dashboard now listens on all interfaces by default through `0.0.0.0`.
+
+If you want a specific URL or host:
+
+- Set `WEB_PUBLIC_HOST` in `~/.config/laravel-dev/config.env`
+- Optionally point a custom DNS host or reverse proxy to the machine
 
 ## 4) Create Project
 Inside app UI, create a project with selected PHP version.
@@ -48,10 +56,28 @@ laravel-dev create myproject 8.4
 Then open:
 - `http://myproject.test`
 
+You can also create managed Node projects such as:
+
+- `Next.js`
+- `Nuxt`
+- `NestJS`
+
+and link frontend/backend workspaces from the dashboard.
+
 ## 5) Useful Commands
 List projects:
 ```bash
 laravel-dev list
+```
+
+Create a Node project:
+```bash
+laravel-dev create-node my-frontend next
+```
+
+Expose a managed project:
+```bash
+laravel-dev expose my-frontend lan
 ```
 
 Repair project setup:

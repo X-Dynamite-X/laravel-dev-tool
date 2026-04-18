@@ -35,6 +35,55 @@ ensure_git_repository() {
   fi
 }
 
+git_authentication_required() {
+  local output="$1"
+
+  [[ "$output" == *"could not read Username"* ]] \
+    || [[ "$output" == *"could not read Password"* ]] \
+    || [[ "$output" == *"Authentication failed"* ]] \
+    || [[ "$output" == *"HTTP Basic: Access denied"* ]] \
+    || [[ "$output" == *"Repository not found"* ]] \
+    || [[ "$output" == *"fatal: could not read"* ]]
+}
+
+git_command_capture() {
+  local dir="$1"
+  shift
+
+  local output_file="" exit_code=0 output="" askpass_bin=""
+  output_file="$(mktemp)"
+
+  if git -C "$dir" "$@" >"$output_file" 2>&1; then
+    cat "$output_file"
+    rm -f "$output_file"
+    return 0
+  fi
+
+  exit_code=$?
+  output="$(cat "$output_file")"
+
+  if git_authentication_required "$output"; then
+    askpass_bin="$(find_git_askpass_helper)"
+    if [[ -n "$askpass_bin" ]]; then
+      if GIT_TERMINAL_PROMPT=0 \
+        GIT_ASKPASS="$askpass_bin" \
+        LARAVEL_DEV_RUNTIME_DIR="$(auth_runtime_dir)" \
+        LARAVEL_DEV_GIT_TOKEN_FILE="$(git_token_state_file)" \
+        git -C "$dir" "$@" >"$output_file" 2>&1; then
+        cat "$output_file"
+        rm -f "$output_file"
+        return 0
+      fi
+      exit_code=$?
+      output="$(cat "$output_file")"
+    fi
+  fi
+
+  printf '%s' "$output"
+  rm -f "$output_file"
+  return "$exit_code"
+}
+
 build_clone_url_with_token() {
   local repo_url="$1"
   local token="${2:-}"
@@ -45,8 +94,8 @@ build_clone_url_with_token() {
   fi
 
   if [[ ! "$repo_url" =~ ^https?:// ]]; then
-    echo "Error: token-based clone currently supports only http/https repository URLs."
-    exit 1
+    echo "$repo_url"
+    return 0
   fi
 
   local scheme="${repo_url%%://*}"
@@ -66,7 +115,7 @@ clone_project_repo() {
   local php_version="$3"
   local token="${4:-}"
   local dir="$SITES_DIR/$name"
-  local clone_url=""
+  local output=""
 
   ensure_git_available
 
@@ -76,10 +125,18 @@ clone_project_repo() {
   fi
 
   mkdir -p "$SITES_DIR"
-  clone_url="$(build_clone_url_with_token "$repo_url" "$token")"
+
+  if [[ -n "$token" ]]; then
+    store_git_token "$token"
+  fi
 
   echo "Cloning '$repo_url' into '$dir'..."
-  git clone "$clone_url" "$dir"
+  if ! output="$(git_command_capture "$SITES_DIR" clone "$repo_url" "$dir")"; then
+    printf '%s\n' "$output"
+    exit 1
+  fi
+
+  [[ -n "$output" ]] && printf '%s\n' "$output"
 
   if [[ -f "$dir/artisan" || -f "$dir/public/index.php" ]]; then
     echo "Laravel-style project detected. Linking it into Laravel Dev..."
@@ -92,29 +149,22 @@ clone_project_repo() {
 
 run_project_git_command() {
   local target="$1"
-  local git_action="$2"
-  local dir=""
+  shift
+  local dir="" output=""
 
   ensure_git_available
   dir="$(resolve_git_target_path "$target")"
   ensure_git_repository "$dir"
 
-  case "$git_action" in
-    fetch)
-      git -C "$dir" fetch --all --prune
-      ;;
-    pull)
-      git -C "$dir" pull --ff-only
-      ;;
-    push)
-      git -C "$dir" push
-      ;;
-    status)
-      git -C "$dir" status --short --branch
-      ;;
-    *)
-      echo "Error: unsupported git action '$git_action'."
-      exit 1
-      ;;
-  esac
+  if [[ $# -eq 0 ]]; then
+    echo "Error: no git arguments were provided."
+    exit 1
+  fi
+
+  if ! output="$(git_command_capture "$dir" "$@")"; then
+    printf '%s\n' "$output"
+    exit 1
+  fi
+
+  printf '%s\n' "$output"
 }
