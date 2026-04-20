@@ -32,8 +32,6 @@ source "$BASE_DIR/core/DatabaseManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/PHPManager.sh"
 # shellcheck source=/dev/null
-source "$BASE_DIR/core/NodeManager.sh"
-# shellcheck source=/dev/null
 source "$BASE_DIR/core/GitManager.sh"
 
 load_config
@@ -42,16 +40,10 @@ usage() {
   cat <<USAGE
 Usage:
   laravel-dev create <project> <php-version>
-  laravel-dev create-node <project> <framework> [role] [workspace-id]
   laravel-dev link <project> <path> [php-version]
-  laravel-dev link-node <project> <path> <framework> [role] [workspace-id]
   laravel-dev delete <project>
   laravel-dev repair <project>
-  laravel-dev start-project <project>
-  laravel-dev stop-project <project>
-  laravel-dev restart-project <project>
   laravel-dev expose <project> <local|lan|public_tunnel|public_dns>
-  laravel-dev workspace-link <frontend> <backend> [workspace-id]
   laravel-dev git-clone <project> <repository-url> [php-version] [token]
   laravel-dev git-fetch <project-or-path>
   laravel-dev git-pull <project-or-path>
@@ -149,19 +141,6 @@ case "$COMMAND" in
     echo "http://$PROJECT.test"
     ;;
 
-  create-node)
-    NODE_FRAMEWORK="${ARG2:-}"
-    NODE_ROLE="${ARG3:-}"
-    NODE_WORKSPACE="${4:-}"
-    if [[ -z "$PROJECT" || -z "$NODE_FRAMEWORK" ]]; then
-      echo "Usage: laravel-dev create-node <project> <framework> [role] [workspace-id]"
-      exit 1
-    fi
-    validate_project_name "$PROJECT"
-    validate_domain_project_name "$PROJECT"
-    require_system_access
-    create_node_project "$PROJECT" "$NODE_FRAMEWORK" "$NODE_ROLE" "$NODE_WORKSPACE"
-    ;;
   
   link)
     LINK_PATH="${3:-}"
@@ -176,20 +155,6 @@ case "$COMMAND" in
     link_project "$PROJECT" "$LINK_PATH" "$LINK_PHP_VERSION"
     ;;
 
-  link-node)
-    NODE_LINK_PATH="${ARG2:-}"
-    NODE_FRAMEWORK="${ARG3:-}"
-    NODE_ROLE="${ARG4:-}"
-    NODE_WORKSPACE="${5:-}"
-    if [[ -z "$PROJECT" || -z "$NODE_LINK_PATH" || -z "$NODE_FRAMEWORK" ]]; then
-      echo "Usage: laravel-dev link-node <project> <path> <framework> [role] [workspace-id]"
-      exit 1
-    fi
-    validate_project_name "$PROJECT"
-    validate_domain_project_name "$PROJECT"
-    require_system_access
-    link_node_project "$PROJECT" "$NODE_LINK_PATH" "$NODE_FRAMEWORK" "$NODE_ROLE" "$NODE_WORKSPACE"
-    ;;
 
   delete)
     if [[ -z "$PROJECT" ]]; then
@@ -215,30 +180,6 @@ case "$COMMAND" in
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
     ;;
 
-  start-project)
-    if [[ -z "$PROJECT" ]]; then
-      echo "Usage: laravel-dev start-project <project>"
-      exit 1
-    fi
-    start_node_project "$PROJECT"
-    ;;
-
-  stop-project)
-    if [[ -z "$PROJECT" ]]; then
-      echo "Usage: laravel-dev stop-project <project>"
-      exit 1
-    fi
-    stop_node_project "$PROJECT"
-    ;;
-
-  restart-project)
-    if [[ -z "$PROJECT" ]]; then
-      echo "Usage: laravel-dev restart-project <project>"
-      exit 1
-    fi
-    restart_node_project "$PROJECT"
-    ;;
-
   expose)
     if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
       echo "Usage: laravel-dev expose <project> <local|lan|public_tunnel|public_dns>"
@@ -247,13 +188,6 @@ case "$COMMAND" in
     expose_project "$PROJECT" "$PHP_VERSION"
     ;;
 
-  workspace-link)
-    if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
-      echo "Usage: laravel-dev workspace-link <frontend> <backend> [workspace-id]"
-      exit 1
-    fi
-    workspace_link_projects "$PROJECT" "$PHP_VERSION" "${ARG3:-}"
-    ;;
 
   git-clone)
     GIT_REPOSITORY_URL="${ARG2:-}"

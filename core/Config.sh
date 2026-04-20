@@ -5,9 +5,6 @@ set -euo pipefail
 load_config() {
   SITES_DIR="$HOME/Sites"
   LARAVEL_SITES_DIR="$HOME/Sites"
-  NODE_FRONTEND_DIR="$HOME/NodeApps/frontend"
-  NODE_BACKEND_DIR="$HOME/NodeApps/backend"
-  WORKSPACES_DIR="$HOME/NodeApps/workspaces"
   DB_HOST="127.0.0.1"
   DB_PORT="3306"
   DB_USER="root"

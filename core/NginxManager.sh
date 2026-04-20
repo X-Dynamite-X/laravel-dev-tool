@@ -278,41 +278,6 @@ create_nginx() {
     || sudo_cmd service nginx restart
 }
 
-create_node_nginx() {
-  local name="$1"
-  local project_port="$2"
-  local domain="${3:-${name}.test}"
-  local config
-
-  config="$(get_nginx_config_path "$name")"
-  ensure_nginx_include_exists
-  sudo_cmd mkdir -p "$(dirname "$config")"
-
-  if [[ ! -f "$BASE_DIR/config/nginx-node-template.conf" ]]; then
-    echo "Error: node nginx template not found"
-    exit 1
-  fi
-
-  sudo_cmd cp "$BASE_DIR/config/nginx-node-template.conf" "$config"
-  sudo_cmd sed -i "s/PROJECT_PORT/$project_port/g" "$config"
-  sudo_cmd sed -i "s/PROJECT/$name/g" "$config"
-
-  if [[ -d /etc/nginx/sites-available ]]; then
-    sudo_cmd mkdir -p /etc/nginx/sites-enabled
-    sudo_cmd rm -f "/etc/nginx/sites-enabled/$name"
-    sudo_cmd ln -s "$config" "/etc/nginx/sites-enabled/$name"
-  elif [[ -d /etc/nginx/sites-enabled ]]; then
-    sudo_cmd ln -sfn "$config" "/etc/nginx/sites-enabled/$name"
-  fi
-
-  ensure_domain_mapping "$name" "$domain"
-  sudo_cmd nginx -t
-  sudo_cmd systemctl reload nginx 2>/dev/null \
-    || sudo_cmd systemctl restart nginx 2>/dev/null \
-    || sudo_cmd service nginx reload 2>/dev/null \
-    || sudo_cmd service nginx restart
-  echo "Node Nginx ready: http://${domain}"
-}
 
 diagnose_project() {
   local name="$1"

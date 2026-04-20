@@ -29,7 +29,6 @@ If your distro/package names differ, install these manually:
 - `mariadb` or `mysql`
 - `php`, `php-fpm`, `php-mysql`
 - `composer`
-- `node`, `npm`
 - `python3`, `python3-gi`, `gtk3`, `webkit2gtk`
 
 ## 3) Start App
@@ -56,23 +55,11 @@ laravel-dev create myproject 8.4
 Then open:
 - `http://myproject.test`
 
-You can also create managed Node projects such as:
-
-- `Next.js`
-- `Nuxt`
-- `NestJS`
-
-and link frontend/backend workspaces from the dashboard.
 
 ## 5) Useful Commands
 List projects:
 ```bash
 laravel-dev list
-```
-
-Create a Node project:
-```bash
-laravel-dev create-node my-frontend next
 ```
 
 Expose a managed project:

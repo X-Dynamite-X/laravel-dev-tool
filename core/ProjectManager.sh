@@ -216,7 +216,6 @@ create_project() {
       "RUN_COMMAND" "" \
       "INSTALL_COMMAND" "composer create-project laravel/laravel" \
       "EXPOSURE_MODE" "local" \
-      "WORKSPACE_ID" "" \
       "STATUS" "ready" \
       "PUBLIC_URL" ""
   fi
@@ -234,9 +233,6 @@ delete_project() {
     dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
   fi
 
-  if [[ "$runtime" == "node" ]] && declare -F stop_node_project >/dev/null 2>&1; then
-    stop_node_project "$name" >/dev/null 2>&1 || true
-  fi
 
   rm -rf "$dir"
 
@@ -338,7 +334,6 @@ link_project() {
       "RUN_COMMAND" "" \
       "INSTALL_COMMAND" "composer install" \
       "EXPOSURE_MODE" "local" \
-      "WORKSPACE_ID" "" \
       "STATUS" "ready" \
       "PUBLIC_URL" ""
   fi

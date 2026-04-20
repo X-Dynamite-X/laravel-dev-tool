@@ -16,11 +16,10 @@ This separation keeps development work in the private repository while the publi
 Laravel Dev is a Linux-first local development tool for Laravel projects. It provides:
 
 - A CLI for creating, linking, repairing, listing, and diagnosing Laravel projects
-- Managed Node workspaces for `Next.js`, `Nuxt`, and `NestJS`
 - A local dashboard built with PHP
 - A Linux desktop wrapper built with GTK/WebKit
 - Local service management for Nginx, database, and PHP-FPM
-- Project-level database configuration, cron management, and workspace linking
+- Project-level database configuration and cron management
 - Search and filtering across managed projects
 - Local/LAN/public-oriented dashboard access settings
 - A branded UI with light/dark mode and activity logs
@@ -30,7 +29,7 @@ Laravel Dev is a Linux-first local development tool for Laravel projects. It pro
 - `bin/laravel-dev`
   Main CLI entrypoint.
 - `core/`
-  Bash managers for project setup, registry, Node runtimes, Nginx, database, PHP, and config logic.
+  Bash managers for project setup, registry, Nginx, database, PHP, and config logic.
 - `public/`
   Dashboard backend and UI.
 - `ui/linux-app.py`
@@ -146,7 +145,6 @@ Supported package manager families in the current installer:
 
 The installer now also attempts to install:
 
-- Node.js and npm for managed `Next.js`, `Nuxt`, and `NestJS` projects
 - `cloudflared` when available for public tunnel workflows
 - `phpMyAdmin` when available for local database inspection
 

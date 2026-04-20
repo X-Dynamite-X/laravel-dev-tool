@@ -1,6 +1,6 @@
 <?php
-
 declare(strict_types=1);
+session_start();
 
 $baseDir = realpath(__DIR__ . '/..') ?: dirname(__DIR__);
 $home = getenv('HOME') ?: ($_SERVER['HOME'] ?? '');
@@ -13,6 +13,91 @@ $activityLogFile = $userConfigDir . '/activity.log';
 function h(mixed $value): string
 {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+}
+
+function get_file_icon(string $filename): string
+{
+    $filename = strtolower($filename);
+    
+    // Framework-specific file detections
+    if (str_ends_with($filename, '.blade.php')) return '<i class="devicon-laravel-plain colored"></i>';
+    if (str_ends_with($filename, '.vue')) return '<i class="devicon-vuejs-plain colored"></i>';
+    if (str_ends_with($filename, '.jsx') || str_ends_with($filename, '.tsx')) return '<i class="devicon-react-original colored"></i>';
+    
+    $ext = pathinfo($filename, PATHINFO_EXTENSION);
+    $icon = match($ext) {
+        'php' => 'devicon-php-plain colored',
+        'js', 'mjs', 'cjs' => 'devicon-javascript-plain colored',
+        'ts' => 'devicon-typescript-plain colored',
+        'py' => 'devicon-python-plain colored',
+        'css', 'scss', 'sass' => 'devicon-css3-plain colored',
+        'html', 'htm' => 'devicon-html5-plain colored',
+        'json' => 'devicon-json-plain colored',
+        'md' => 'devicon-markdown-original',
+        'sql' => 'devicon-mysql-plain colored',
+        'sh' => 'devicon-bash-plain',
+        'yaml', 'yml' => 'devicon-yaml-plain colored',
+        'png', 'jpg', 'jpeg', 'svg', 'gif', 'ico' => 'devicon-photoshop-plain', // Generic graphics
+        'txt', 'log' => 'devicon-document-plain',
+        'rb' => 'devicon-ruby-plain colored',
+        'go' => 'devicon-go-original-wordmark colored',
+        'rs' => 'devicon-rust-plain',
+        'java' => 'devicon-java-plain colored',
+        'c' => 'devicon-c-plain colored',
+        'cpp' => 'devicon-cplusplus-plain colored',
+        'cs' => 'devicon-csharp-plain colored',
+        default => 'devicon-document-plain'
+    };
+    
+    // Special filenames
+    if (str_contains($filename, 'dockerfile')) $icon = 'devicon-docker-plain colored';
+    if (str_contains($filename, 'package.json')) $icon = 'devicon-npm-original-wordmark colored';
+    if (str_contains($filename, 'composer.json')) $icon = 'devicon-composer-line colored';
+    if (str_contains($filename, 'webpack')) $icon = 'devicon-webpack-plain colored';
+    if (str_contains($filename, 'vite.config')) $icon = 'devicon-vite-plain colored';
+    if (str_contains($filename, '.env')) $icon = 'devicon-config-plain';
+    if (str_contains($filename, 'tailwind')) $icon = 'devicon-tailwindcss-plain colored';
+    
+    return '<i class="' . h($icon) . '"></i>';
+}
+
+function format_time(mixed $timestamp): string
+{
+    if (empty($timestamp)) return 'Unknown';
+    $time = is_numeric($timestamp) ? (int)$timestamp : strtotime((string)$timestamp);
+    if (!$time) return (string)$timestamp;
+
+    $diff = time() - $time;
+    
+    if ($diff < 1) return 'Just now';
+    
+    $intervals = [
+        31536000 => 'year',
+        2592000  => 'month',
+        604800   => 'week',
+        86400    => 'day',
+        3600     => 'hour',
+        60       => 'minute',
+        1        => 'second',
+    ];
+
+    foreach ($intervals as $secs => $label) {
+        $div = $diff / $secs;
+        if ($div >= 1) {
+            $round = (int)round($div);
+            return $round . ' ' . $label . ($round > 1 ? 's' : '') . ' ago';
+        }
+    }
+    
+    return date('Y-m-d H:i', $time);
+}
+
+function full_date(mixed $timestamp): string
+{
+    if (empty($timestamp)) return '';
+    $time = is_numeric($timestamp) ? (int)$timestamp : strtotime((string)$timestamp);
+    if (!$time) return (string)$timestamp;
+    return date('Y-m-d H:i:s', $time);
 }
 
 function allowed_views(): array
@@ -29,9 +114,10 @@ function normalize_view(?string $view): string
 function view_for_action(string $action): string
 {
     return match ($action) {
-        'create', 'create_node' => 'create',
+        'create' => 'create',
         'git_clone', 'git_fetch', 'git_pull', 'git_push', 'git_run', 'git_commit' => 'git',
-        'link', 'link_node', 'workspace_link' => 'link',
+        'link' => 'link',
+        'workspace_link' => 'link',
         'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh' => 'services',
         'save_settings' => 'settings',
         'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete', 'start_project', 'stop_project', 'restart_project', 'expose_project' => 'projects',
@@ -95,9 +181,6 @@ function read_settings(string $systemConfigFile, string $userConfigFile): array
     $defaults = [
         'SITES_DIR' => $home . '/Sites',
         'LARAVEL_SITES_DIR' => $home . '/Sites',
-        'NODE_FRONTEND_DIR' => $home . '/NodeApps/frontend',
-        'NODE_BACKEND_DIR' => $home . '/NodeApps/backend',
-        'WORKSPACES_DIR' => $home . '/NodeApps/workspaces',
         'DB_HOST' => '127.0.0.1',
         'DB_PORT' => '3306',
         'DB_USER' => getenv('USER') ?: 'root',
@@ -125,7 +208,7 @@ function write_settings(string $userConfigFile, array $settings): bool
     }
 
     $content = "# Laravel Dev user settings - auto-generated, do not edit manually\n";
-    foreach (['SITES_DIR', 'LARAVEL_SITES_DIR', 'NODE_FRONTEND_DIR', 'NODE_BACKEND_DIR', 'WORKSPACES_DIR', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_TYPE', 'WEB_PORT', 'WEB_BIND_HOST', 'WEB_PUBLIC_HOST', 'WEB_PUBLIC_SCHEME'] as $key) {
+    foreach (['SITES_DIR', 'LARAVEL_SITES_DIR', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_TYPE', 'WEB_PORT', 'WEB_BIND_HOST', 'WEB_PUBLIC_HOST', 'WEB_PUBLIC_SCHEME'] as $key) {
         $value = str_replace('"', '\\"', $settings[$key] ?? '');
         $content .= $key . '="' . $value . '"' . "\n";
     }
@@ -252,21 +335,7 @@ function discover_legacy_laravel_projects(string $sitesDir): array
 
 function project_runtime_status(array $project, string $home): string
 {
-    if (($project['runtime'] ?? '') !== 'node') {
-        return $project['status'] ?? 'ready';
-    }
-
-    $pidFile = project_pid_file($home, (string)$project['name']);
-    if (!is_file($pidFile)) {
-        return $project['status'] ?: 'stopped';
-    }
-
-    $pid = trim((string)@file_get_contents($pidFile));
-    if ($pid !== '' && preg_match('/^\d+$/', $pid) && ((function_exists('posix_kill') && @posix_kill((int)$pid, 0)) || file_exists('/proc/' . $pid))) {
-        return 'running';
-    }
-
-    return 'stopped';
+    return $project['status'] ?? 'ready';
 }
 
 function run_cmd(string $command): array
@@ -357,34 +426,43 @@ function sudo_state_file(): string
 
 function sudo_session_status(): array
 {
-    $expiresAt = 0;
     $stateFile = sudo_state_file();
+    $active = false;
+    $remaining = 0;
 
-    if (is_file($stateFile)) {
-        $raw = trim((string)@file_get_contents($stateFile));
-        if (ctype_digit($raw)) {
-            $expiresAt = (int)$raw;
+    // Check traditional sudo -n (warm session)
+    exec('sudo -n true >/dev/null 2>&1', $out, $code);
+    if ($code === 0) {
+        $active = true;
+        $remaining = 600; // Assume 10 mins
+    }
+
+    // Check PHP cached password (5 minutes cache)
+    if (!$active && isset($_SESSION['sudo_pass'], $_SESSION['sudo_time'])) {
+        if (time() - $_SESSION['sudo_time'] < 300) {
+            $active = true;
+            $remaining = 300 - (time() - $_SESSION['sudo_time']);
+        } else {
+            // Expired
+            unset($_SESSION['sudo_pass'], $_SESSION['sudo_time']);
         }
     }
 
-    if ($expiresAt <= time()) {
-        $expiresAt = 0;
-    }
-
-    $active = false;
-    if ($expiresAt > 0) {
-        $code = 1;
-        exec('sudo -n true >/dev/null 2>&1', $out, $code);
-        $active = $code === 0;
-        if (!$active) {
-            $expiresAt = 0;
+    if (!$active && is_file($stateFile)) {
+        $raw = trim((string)@file_get_contents($stateFile));
+        if (ctype_digit($raw)) {
+            $expiresAt = (int)$raw;
+            if ($expiresAt > time()) {
+                $active = true;
+                $remaining = $expiresAt - time();
+            }
         }
     }
 
     return [
         'active' => $active,
-        'expires_at' => $expiresAt,
-        'remaining_seconds' => max(0, $expiresAt - time()),
+        'expires_at' => time() + $remaining,
+        'remaining_seconds' => $remaining,
     ];
 }
 
@@ -418,10 +496,10 @@ function has_askpass_helper(): bool
 
 function sudo_help_message(): string
 {
-    return "This action needs sudo.\nUse Laravel Dev to refresh the sudo session, or install an askpass helper such as zenity or ssh-askpass.";
+    return "This action requires sudo privileges.\nPlease refresh your sudo session in the 'Services' section with your password, or enter it when prompted.";
 }
 
-function ensure_sudo_session(): array
+function ensure_sudo_session(?string $providedPass = null): array
 {
     global $baseDir;
 
@@ -429,9 +507,30 @@ function ensure_sudo_session(): array
         return ['code' => 0, 'output' => 'sudo session already active'];
     }
 
+    if ($providedPass !== null && $providedPass !== '') {
+        $res = run_cmd('echo ' . escapeshellarg($providedPass) . ' | sudo -S -v 2>&1');
+        if ($res['code'] === 0) {
+            $_SESSION['sudo_pass'] = $providedPass;
+            $_SESSION['sudo_time'] = time();
+            return ['code' => 0, 'output' => 'sudo session authorized and cached'];
+        }
+        return ['code' => 1, 'output' => 'Invalid sudo password.'];
+    }
+
     $status = sudo_session_status();
     if ($status['active']) {
         return ['code' => 0, 'output' => 'sudo session already active'];
+    }
+
+    $pass = $_SESSION['sudo_pass'] ?? '';
+    if ($pass !== '') {
+        $res = run_cmd('echo ' . escapeshellarg($pass) . ' | sudo -S -v');
+        if ($res['code'] === 0) {
+            $_SESSION['sudo_time'] = time();
+            return $res;
+        }
+        // Cached pass no longer works
+        unset($_SESSION['sudo_pass'], $_SESSION['sudo_time']);
     }
 
     $cli = shell_join([$baseDir . '/bin/laravel-dev']);
@@ -440,18 +539,37 @@ function ensure_sudo_session(): array
 
 function run_sudo_cmd(string $command): array
 {
+    global $baseDir, $home;
+    $pass = $_SESSION['sudo_pass'] ?? '';
+    $time = $_SESSION['sudo_time'] ?? 0;
+    $baseEnv = 'LARAVEL_DEV_BASE_DIR=' . escapeshellarg($baseDir) . ' HOME=' . escapeshellarg($home) . ' ';
+
+    if ($pass !== '' && (time() - $time < 300)) {
+        // Use cached password directly
+        $fullCmd = 'echo ' . escapeshellarg($pass) . ' | sudo -S ' . $baseEnv . $command . ' 2>&1';
+        $res = run_cmd($fullCmd);
+        
+        // If it was a sudo failure (wrong password), we fall back. 
+        // Otherwise, we return the result (success or app failure).
+        if ($res['code'] !== 0 && (stripos($res['output'], 'incorrect password') !== false || stripos($res['output'], 'password is required') !== false)) {
+            unset($_SESSION['sudo_pass'], $_SESSION['sudo_time']);
+        } else {
+            return $res;
+        }
+    }
+
     $ready = ensure_sudo_session();
     if ($ready['code'] !== 0 && !has_passwordless_sudo()) {
         return ['code' => 1, 'output' => $ready['output'] !== '' ? $ready['output'] : sudo_help_message()];
     }
 
     if (has_passwordless_sudo() || sudo_session_status()['active']) {
-        return run_cmd('sudo -n ' . $command);
+        return run_cmd('sudo -n ' . $baseEnv . $command . ' 2>&1');
     }
 
     $askpass = get_askpass_helper();
     if ($askpass !== '') {
-        return run_cmd('SUDO_ASKPASS=' . escapeshellarg($askpass) . ' sudo -A ' . $command);
+        return run_cmd('SUDO_ASKPASS=' . escapeshellarg($askpass) . ' sudo -A ' . $baseEnv . $command . ' 2>&1');
     }
 
     return ['code' => 1, 'output' => sudo_help_message()];
@@ -682,6 +800,7 @@ function git_status_counts(string $statusOutput): array
         'changed' => 0,
         'untracked' => 0,
         'conflicts' => 0,
+        'files' => [],
     ];
 
     foreach (preg_split('/\R+/', trim($statusOutput)) ?: [] as $line) {
@@ -691,6 +810,14 @@ function git_status_counts(string $statusOutput): array
         }
 
         $code = substr($line, 0, 2);
+        $file = trim(substr($line, 2));
+
+        $counts['files'][] = [
+            'code' => $code,
+            'file' => $file,
+            'staged' => ($code[0] !== ' ' && $code[0] !== '?'),
+        ];
+
         if ($code === '??') {
             $counts['untracked']++;
             continue;
@@ -870,15 +997,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $currentView = normalize_view($_POST['return_view'] ?? view_for_action($action));
     $needsSudo = in_array($action, ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh'], true);
 
-    if ($needsSudo && !has_passwordless_sudo() && !has_askpass_helper()) {
-        $error = sudo_help_message();
+    $sudoPass = $_POST['sudo_pass'] ?? '';
+    if ($needsSudo && $sudoPass !== '') {
+        ensure_sudo_session($sudoPass);
     }
 
     if ($error === '' && $action === 'sudo_refresh') {
         $actionTarget = 'sudo-session';
-        $result = ensure_sudo_session();
+        $sudoPass = $_POST['sudo_pass'] ?? '';
+        $result = ensure_sudo_session($sudoPass);
         $commandLog = $result['output'];
-        $result['code'] === 0 ? $message = 'Sudo session refreshed for 10 minutes.' : $error = 'Failed to refresh sudo session.';
+        if ($result['code'] === 0) {
+            $message = 'Sudo session refreshed successfully' . ($sudoPass !== '' ? ' and cached for 5 minutes.' : '.');
+        } else {
+            $error = 'Failed to refresh sudo session. ' . $result['output'];
+        }
     }
 
     if ($error === '' && $action === 'create') {
@@ -891,8 +1024,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (!in_array($phpVersion, $availablePhpVersions, true)) {
             $error = 'Invalid PHP version.';
         } else {
-            $cmd = $baseEnv . $cli . ' create ' . escapeshellarg($name) . ' ' . escapeshellarg($phpVersion);
-            $result = run_cmd($cmd);
+            $result = run_sudo_cmd($cli . ' create ' . escapeshellarg($name) . ' ' . escapeshellarg($phpVersion));
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
                 $message = "Project '$name' created successfully.";
@@ -902,30 +1034,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    if ($error === '' && $action === 'create_node') {
-        $name = trim($_POST['project_name'] ?? '');
-        $framework = trim($_POST['project_type'] ?? 'next');
-        $workspaceId = trim($_POST['workspace_id'] ?? '');
-        $actionTarget = $name;
-
-        if (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
-            $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
-        } elseif (!in_array($framework, ['next', 'nuxt', 'nest'], true)) {
-            $error = 'Invalid Node framework.';
-        } else {
-            $cmd = $baseEnv . $cli . ' create-node ' . escapeshellarg($name) . ' ' . escapeshellarg($framework);
-            $role = trim($_POST['app_role'] ?? '');
-            if ($role !== '') {
-                $cmd .= ' ' . escapeshellarg($role);
-            }
-            if ($workspaceId !== '') {
-                $cmd .= ' ' . escapeshellarg($workspaceId);
-            }
-            $result = run_cmd($cmd);
-            $commandLog = $result['output'];
-            $result['code'] === 0 ? $message = "Node project '$name' created successfully." : $error = "Create failed for '$name'.";
-        }
-    }
 
     if ($error === '' && $action === 'delete') {
         $name = trim($_POST['project_name'] ?? '');
@@ -933,8 +1041,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
             $error = 'Invalid project name.';
         } else {
-            $cmd = $baseEnv . $cli . ' delete ' . escapeshellarg($name);
-            $result = run_cmd($cmd);
+            $result = run_sudo_cmd($cli . ' delete ' . escapeshellarg($name));
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
                 $message = "Project '$name' deleted.";
@@ -950,8 +1057,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
             $error = 'Invalid project name.';
         } else {
-            $cmd = $baseEnv . $cli . ' repair ' . escapeshellarg($name);
-            $result = run_cmd($cmd);
+            $result = run_sudo_cmd($cli . ' repair ' . escapeshellarg($name));
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
                 $message = "Project '$name' repaired.";
@@ -963,14 +1069,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($error === '' && $action === 'services_start') {
         $actionTarget = 'core-services';
-        $result = run_cmd($baseEnv . $cli . ' start');
+        $result = run_sudo_cmd($cli . ' start');
         $commandLog = $result['output'];
         $result['code'] === 0 ? $message = 'Services started.' : $error = 'Failed to start services.';
     }
 
     if ($error === '' && $action === 'services_stop') {
         $actionTarget = 'core-services';
-        $result = run_cmd($baseEnv . $cli . ' stop');
+        $result = run_sudo_cmd($cli . ' stop');
         $commandLog = $result['output'];
         $result['code'] === 0 ? $message = 'Services stopped.' : $error = 'Failed to stop services.';
     }
@@ -994,34 +1100,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $error = "Linking failed for '$name'.";
             }
-        }
-    }
-
-    if ($error === '' && $action === 'link_node') {
-        $name = trim($_POST['project_name'] ?? '');
-        $path = trim($_POST['project_path'] ?? '');
-        $framework = trim($_POST['project_type'] ?? 'next');
-        $role = trim($_POST['app_role'] ?? '');
-        $workspaceId = trim($_POST['workspace_id'] ?? '');
-        $actionTarget = $name !== '' ? $name : $path;
-
-        if ($name === '' || $path === '') {
-            $error = 'Project name and path are required.';
-        } elseif (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
-            $error = 'Invalid project name. Use lowercase, numbers, dash only.';
-        } elseif (!in_array($framework, ['next', 'nuxt', 'nest'], true)) {
-            $error = 'Invalid Node framework.';
-        } else {
-            $cmd = $baseEnv . $cli . ' link-node ' . escapeshellarg($name) . ' ' . escapeshellarg($path) . ' ' . escapeshellarg($framework);
-            if ($role !== '') {
-                $cmd .= ' ' . escapeshellarg($role);
-            }
-            if ($workspaceId !== '') {
-                $cmd .= ' ' . escapeshellarg($workspaceId);
-            }
-            $result = run_cmd($cmd);
-            $commandLog = $result['output'];
-            $result['code'] === 0 ? $message = "Node project '$name' linked successfully." : $error = "Linking failed for '$name'.";
         }
     }
 
@@ -1066,8 +1144,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $newSettings = [
             'SITES_DIR' => trim($_POST['sites_dir'] ?? $sitesDir),
             'LARAVEL_SITES_DIR' => trim($_POST['laravel_sites_dir'] ?? $settings['LARAVEL_SITES_DIR']),
-            'NODE_FRONTEND_DIR' => trim($_POST['node_frontend_dir'] ?? $settings['NODE_FRONTEND_DIR']),
-            'NODE_BACKEND_DIR' => trim($_POST['node_backend_dir'] ?? $settings['NODE_BACKEND_DIR']),
             'WORKSPACES_DIR' => trim($_POST['workspaces_dir'] ?? $settings['WORKSPACES_DIR']),
             'DB_HOST' => trim($_POST['db_host'] ?? '127.0.0.1'),
             'DB_PORT' => trim($_POST['db_port'] ?? '3306'),
@@ -1090,7 +1166,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Dashboard public host cannot be empty.';
         } elseif (!in_array($newSettings['WEB_PUBLIC_SCHEME'], ['http', 'https'], true)) {
             $error = 'Dashboard public scheme must be http or https.';
-        } elseif ($newSettings['LARAVEL_SITES_DIR'] === '' || $newSettings['NODE_FRONTEND_DIR'] === '' || $newSettings['NODE_BACKEND_DIR'] === '' || $newSettings['WORKSPACES_DIR'] === '') {
+        } elseif ($newSettings['LARAVEL_SITES_DIR'] === '') {
             $error = 'All storage directories must be filled.';
         } elseif (!preg_match('/^[0-9]{1,5}$/', $newSettings['DB_PORT'])) {
             $error = 'Invalid database port.';
@@ -1282,6 +1358,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error === '' && $action === 'git_add') {
+        $projectPath = trim($_POST['project_path'] ?? '');
+        $projectName = trim($_POST['project_name'] ?? '');
+        $files = $_POST['git_files'] ?? [];
+        $actionTarget = $projectName !== '' ? $projectName : $projectPath;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif ($projectPath === '' || !is_dir($projectPath)) {
+            $error = 'Project path not found.';
+        } elseif (!is_git_repository($projectPath)) {
+            $error = 'Selected project is not a Git repository.';
+        } elseif (empty($files)) {
+            $error = 'No files selected to stage.';
+        } else {
+            $gitArgs = array_merge(['add'], (array)$files);
+            $result = git_cli_command($baseDir, $projectPath, $gitArgs);
+            $commandLog = sanitize_git_text($result['output']);
+            $result['code'] === 0 ? $message = "Files staged for '$actionTarget'." : $error = "Staging failed for '$actionTarget'.";
+        }
+    }
+
+    if ($error === '' && $action === 'git_unstage') {
+        $projectPath = trim($_POST['project_path'] ?? '');
+        $projectName = trim($_POST['project_name'] ?? '');
+        $files = $_POST['git_files'] ?? [];
+        $actionTarget = $projectName !== '' ? $projectName : $projectPath;
+
+        if (!git_is_available()) {
+            $error = 'Git is not installed on this system.';
+        } elseif ($projectPath === '' || !is_dir($projectPath)) {
+            $error = 'Project path not found.';
+        } elseif (!is_git_repository($projectPath)) {
+            $error = 'Selected project is not a Git repository.';
+        } elseif (empty($files)) {
+            $error = 'No files selected to unstage.';
+        } else {
+            $gitArgs = array_merge(['reset', 'HEAD', '--'], (array)$files);
+            $result = git_cli_command($baseDir, $projectPath, $gitArgs);
+            $commandLog = sanitize_git_text($result['output']);
+            $result['code'] === 0 ? $message = "Files unstaged for '$actionTarget'." : $error = "Unstaging failed for '$actionTarget'.";
+        }
+    }
+
     if ($error === '' && $action === 'git_commit') {
         $projectPath = trim($_POST['project_path'] ?? '');
         $projectName = trim($_POST['project_name'] ?? '');
@@ -1385,7 +1505,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $result['code'] === 0 ? $message = 'Workspace relation saved.' : $error = 'Failed to save workspace relation.';
         }
     }
-
     if ($action !== '') {
         $status = $error !== '' ? 'error' : 'success';
         $summary = $error !== '' ? $error : ($message !== '' ? $message : 'Action completed.');
@@ -1404,6 +1523,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $logNotice = $logResult['error'];
         }
     }
+
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && (($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'XMLHttpRequest' || isset($_POST['is_ajax']))) {
+        header('Content-Type: application/json');
+        echo json_encode([
+            'status' => $error !== '' ? 'error' : 'success',
+            'message' => $error !== '' ? $error : $message,
+            'commandLog' => $commandLog,
+            'action' => $action,
+            'target' => $actionTarget
+        ]);
+        exit;
+    }
 }
 
 $projects = read_registered_projects($home);
@@ -1416,6 +1547,7 @@ foreach ($projects as $projectName => $projectData) {
     $projects[$projectName]['status'] = project_runtime_status($projectData, $home);
 }
 ksort($projects);
+
 
 $mysqlUnit = service_status('mysql') !== 'unknown' ? 'mysql' : 'mariadb';
 $services = [
@@ -1478,6 +1610,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
     <title>Laravel Dev - Local Panel</title>
     <link rel="icon" type="image/svg+xml" href="logo.svg">
     <link rel="shortcut icon" href="logo.svg">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/devicon.min.css">
     <style>
         :root {
             color-scheme: light dark;
@@ -2194,11 +2327,17 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
 
         .git-panel {
             display: grid;
-            gap: 14px;
-            padding: 16px;
-            border-radius: 18px;
+            gap: 16px;
+            padding: 20px;
+            border-radius: 20px;
             border: 1px solid var(--border);
-            background: var(--surface);
+            background: var(--surface-strong);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.03);
+            transition: border-color 0.2s ease;
+        }
+
+        .git-panel:hover {
+            border-color: var(--border-strong);
         }
 
         .git-panel-title {
@@ -2207,14 +2346,16 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
         }
 
         .git-panel-title h3 {
-            font-size: 0.98rem;
-            letter-spacing: -0.02em;
+            font-size: 1.05rem;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+            margin: 0;
         }
 
         .git-panel-title p {
             color: var(--muted);
-            font-size: 0.86rem;
-            line-height: 1.6;
+            font-size: 0.85rem;
+            line-height: 1.5;
             margin: 0;
         }
 
@@ -2222,6 +2363,88 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             display: flex;
             flex-wrap: wrap;
             gap: 8px;
+        }
+
+        .git-file-list {
+            display: grid;
+            gap: 6px;
+            max-height: 250px;
+            overflow-y: auto;
+            padding: 10px;
+            background: var(--code-bg);
+            border: 1px solid var(--border-strong);
+            border-radius: 12px;
+            margin-bottom: 14px;
+        }
+
+        .git-file-list::-webkit-scrollbar { width: 6px; }
+        .git-file-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; }
+
+        .git-file-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-family: var(--font-mono);
+            font-size: 0.84rem;
+            cursor: pointer;
+            padding: 8px 10px;
+            border-radius: 8px;
+            transition: all 0.15s ease;
+            border: 1px solid transparent;
+        }
+
+        .git-file-item:hover {
+            background: var(--surface);
+            border-color: var(--border);
+            transform: translateX(4px);
+        }
+
+        .git-file-item i {
+            font-size: 1.15rem;
+            width: 24px;
+            display: inline-flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .git-file-item input {
+            margin: 0;
+            cursor: pointer;
+            width: 16px;
+            height: 16px;
+        }
+
+        .git-file-code {
+            font-weight: 800;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            text-align: center;
+            min-width: 28px;
+        }
+
+        .git-stable-checkbox {
+            display: flex !important;
+            align-items: center !important;
+            gap: 12px !important;
+            padding: 12px 14px;
+            background: var(--surface-alt);
+            border-radius: 12px;
+            border: 1px solid var(--border);
+            cursor: pointer;
+            width: fit-content;
+            max-width: 100%;
+        }
+
+        .git-stable-checkbox input {
+            margin: 0 !important;
+            flex-shrink: 0;
+        }
+
+        .git-stable-checkbox span {
+            font-size: 0.9rem;
+            line-height: 1.4;
+            white-space: nowrap;
         }
 
         .command-chip {
@@ -2400,6 +2623,110 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             font-weight: 700;
         }
 
+        /* Modal and Loader Styles */
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(4px);
+            z-index: 1000;
+            display: none;
+            place-items: center;
+            padding: 20px;
+        }
+
+        .modal-card {
+            background: var(--surface-strong);
+            width: 100%;
+            max-width: 700px;
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--border-strong);
+            box-shadow: var(--shadow-panel);
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            animation: modalIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        @keyframes modalIn {
+            from { opacity: 0; transform: translateY(15px) scale(0.98); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        .modal-header {
+            padding: 20px 24px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: var(--surface);
+        }
+
+        .modal-title {
+            font-size: 1.15rem;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+            color: var(--text);
+        }
+
+        .modal-body {
+            padding: 24px;
+            max-height: 75vh;
+            overflow-y: auto;
+        }
+
+        .modal-footer {
+            padding: 16px 24px;
+            background: var(--surface);
+            border-top: 1px solid var(--border);
+            display: flex;
+            justify-content: flex-end;
+            gap: 12px;
+        }
+
+        .loader-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(var(--bg-rgb, 255, 255, 255), 0.5);
+            backdrop-filter: blur(2px);
+            z-index: 1100;
+            display: none;
+            place-items: center;
+        }
+
+        .spinner {
+            width: 44px;
+            height: 44px;
+            border: 3.5px solid var(--border-strong);
+            border-top: 3.5px solid var(--accent);
+            border-radius: 50%;
+            animation: spin 0.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .modal-close-btn {
+            background: transparent;
+            border: none;
+            color: var(--muted);
+            font-size: 1.8rem;
+            line-height: 1;
+            cursor: pointer;
+            padding: 4px;
+            border-radius: 8px;
+            transition: 0.15s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .modal-close-btn:hover {
+            color: var(--text);
+            background: var(--surface-strong);
+        }
+
         @media (max-width: 1180px) {
             .grid-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .hero-card,
@@ -2477,6 +2804,22 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             }
         }
     </style>
+    <?php
+    $hasCreatingProject = false;
+    foreach ($projects as $pj) {
+        if (($pj['status'] ?? '') === 'creating') {
+            $hasCreatingProject = true;
+            break;
+        }
+    }
+    if ($hasCreatingProject): ?>
+    <script>
+            setTimeout(function() {
+                window.location.reload();
+            }, 5000);
+        </script>
+    <?php endif; ?>
+    <script>window.sudoActive = <?= json_encode($sudoStatus['active']) ?>;</script>
 </head>
 <body>
 <div class="layout">
@@ -2587,7 +2930,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     <article class="metric-card">
                         <div class="metric-label">Last Operation</div>
                         <div class="metric-value"><?= is_array($latestActivity) ? h(strtoupper((string)($latestActivity['status'] ?? 'info'))) : 'NONE' ?></div>
-                        <div class="metric-note"><?= is_array($latestActivity) ? h((string)($latestActivity['message'] ?? '')) : 'No activity recorded yet.' ?></div>
+                        <div class="metric-note"><?= is_array($latestActivity) ? h((string)($latestActivity['message'] ?? '')) . ' (' . h(format_time($latestActivity['timestamp'] ?? '')) . ')' : 'No activity recorded yet.' ?></div>
                     </article>
                 </section>
 
@@ -2656,7 +2999,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     <div class="log-top">
                                         <div>
                                             <strong><?= h((string)($latestActivity['message'] ?? 'Activity entry')) ?></strong>
-                                            <small><?= h((string)($latestActivity['timestamp'] ?? '')) ?></small>
+                                            <small title="<?= h(full_date($latestActivity['timestamp'] ?? '')) ?>"><?= h(format_time($latestActivity['timestamp'] ?? '')) ?></small>
                                         </div>
                                         <span class="log-pill tone-<?= h($lastActionTone === 'error' ? 'error' : 'ok') ?>"><?= h((string)($latestActivity['status'] ?? 'info')) ?></span>
                                     </div>
@@ -2716,53 +3059,6 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                         </div>
                     </article>
 
-                    <article class="panel">
-                        <div class="panel-header">
-                            <div>
-                                <h2 class="panel-title">Create Node workspace app</h2>
-                                <p class="panel-subtitle">Scaffold Next.js, Nuxt, or Nest and register it as a managed project with runtime, port, and domain metadata.</p>
-                            </div>
-                        </div>
-                        <div class="panel-body">
-                            <form method="post">
-                                <input type="hidden" name="action" value="create_node">
-                                <?= current_view_input('create') ?>
-                                <div class="form-grid">
-                                    <label>
-                                        Project name
-                                        <input type="text" name="project_name" placeholder="e.g. client-web" required>
-                                    </label>
-                                    <label>
-                                        Framework
-                                        <select name="project_type">
-                                            <?php foreach (['next' => 'Next.js', 'nuxt' => 'Nuxt', 'nest' => 'NestJS'] as $value => $label): ?>
-                                                <option value="<?= h($value) ?>"><?= h($label) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </label>
-                                </div>
-                                <div class="form-grid">
-                                    <label>
-                                        Role
-                                        <select name="app_role">
-                                            <?php foreach (['frontend', 'backend', 'service'] as $role): ?>
-                                                <option value="<?= h($role) ?>"><?= h(ucfirst($role)) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </label>
-                                    <label>
-                                        Workspace ID
-                                        <input type="text" name="workspace_id" placeholder="optional-shared-workspace">
-                                    </label>
-                                </div>
-                                <p class="helper-text">Next and Nuxt default to <code><?= h($settings['NODE_FRONTEND_DIR']) ?></code>; Nest defaults to <code><?= h($settings['NODE_BACKEND_DIR']) ?></code>.</p>
-                                <div class="button-row">
-                                    <button class="button-primary" type="submit">Create Node Project</button>
-                                    <a class="button-link button-secondary" href="<?= h(view_url('dashboard')) ?>">Back to Dashboard</a>
-                                </div>
-                            </form>
-                        </div>
-                    </article>
                 </section>
             <?php endif; ?>
 
@@ -2800,57 +3096,6 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 </label>
                                 <div class="button-row">
                                     <button class="button-primary" type="submit">Link Laravel Project</button>
-                                </div>
-                            </form>
-                        </div>
-                    </article>
-
-                    <article class="panel">
-                        <div class="panel-header">
-                            <div>
-                                <h2 class="panel-title">Link Node project</h2>
-                                <p class="panel-subtitle">Bring in an existing Next, Nuxt, or Nest codebase, assign it a domain, and optionally attach it to a workspace.</p>
-                            </div>
-                        </div>
-                        <div class="panel-body">
-                            <form method="post">
-                                <input type="hidden" name="action" value="link_node">
-                                <?= current_view_input('link') ?>
-                                <div class="form-grid">
-                                    <label>
-                                        Project name
-                                        <input type="text" name="project_name" placeholder="e.g. client-api" required>
-                                    </label>
-                                    <label>
-                                        Framework
-                                        <select name="project_type">
-                                            <?php foreach (['next' => 'Next.js', 'nuxt' => 'Nuxt', 'nest' => 'NestJS'] as $value => $label): ?>
-                                                <option value="<?= h($value) ?>"><?= h($label) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </label>
-                                </div>
-                                <div class="form-grid">
-                                    <label>
-                                        Role
-                                        <select name="app_role">
-                                            <?php foreach (['frontend', 'backend', 'service'] as $role): ?>
-                                                <option value="<?= h($role) ?>"><?= h(ucfirst($role)) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </label>
-                                    <label>
-                                        Workspace ID
-                                        <input type="text" name="workspace_id" placeholder="optional-shared-workspace">
-                                    </label>
-                                </div>
-                                <label>
-                                    Full path to project root
-                                    <input type="text" name="project_path" placeholder="e.g. /srv/apps/client-api" required>
-                                </label>
-                                <div class="button-row">
-                                    <button class="button-primary" type="submit">Link Node Project</button>
-                                    <a class="button-link button-secondary" href="<?= h(view_url('projects')) ?>">View Projects</a>
                                 </div>
                             </form>
                         </div>
@@ -3076,28 +3321,60 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                 <strong style="display: block; margin-bottom: 10px;">Working tree</strong>
                                                 <pre class="code-block"><?= h((string)$gitProject['status_output']) ?></pre>
                                             </div>
-                                            <div class="git-workbench">
-                                                <form method="post" class="git-panel">
-                                                    <input type="hidden" name="action" value="git_commit">
-                                                    <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
-                                                    <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
-                                                    <?= current_view_input('git') ?>
-                                                    <div class="git-panel-title">
-                                                        <h3>Commit flow</h3>
-                                                        <p>Write a clean message and commit tracked file changes directly from the card.</p>
-                                                    </div>
-                                                    <label>
-                                                        Commit message
-                                                        <input type="text" name="commit_message" placeholder="Describe this change" required>
-                                                    </label>
-                                                    <label style="display: flex; align-items: center; gap: 10px;">
-                                                        <input type="checkbox" name="commit_all" value="1" checked>
-                                                        <span>Stage tracked file changes with <code>--all</code></span>
-                                                    </label>
-                                                    <div class="button-row tight">
-                                                        <button class="button-primary" type="submit">Commit Now</button>
-                                                    </div>
-                                                </form>
+                                            <div class="git-workbench" dir="ltr">
+                                                <div class="stack">
+                                                    <form method="post" class="git-panel">
+                                                        <input type="hidden" name="action" value="git_add">
+                                                        <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
+                                                        <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
+                                                        <?= current_view_input('git') ?>
+                                                        <div class="git-panel-title">
+                                                            <h3>Stage changes</h3>
+                                                            <p>Select modified or untracked files to stage (git add) before committing.</p>
+                                                        </div>
+                                                        <div class="git-file-list">
+                                                            <?php if (empty($statusCounts['files'])): ?>
+                                                                <div style="padding: 10px; color: var(--muted); font-size: 0.9rem;">No files to stage.</div>
+                                                            <?php else: ?>
+                                                                 <?php foreach ($statusCounts['files'] as $f): ?>
+                                                                    <label class="git-file-item">
+                                                                        <input type="checkbox" name="git_files[]" value="<?= h($f['file']) ?>" <?= $f['staged'] ? 'checked' : '' ?> class="git-auto-stage-cb">
+                                                                        <span class="git-file-code <?= str_contains($f['code'], 'U') ? 'tone-error' : (str_contains($f['code'], '?') ? 'tone-warn' : 'tone-ok') ?>"><?= h($f['code']) ?></span>
+                                                                        <span style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                                                            <?= get_file_icon($f['file']) ?>
+                                                                            <span style="margin-left: 4px;"><?= h($f['file']) ?></span>
+                                                                        </span>
+                                                                    </label>
+                                                                <?php endforeach; ?>
+                                                            <?php endif; ?>
+                                                        </div>
+                                                        <div class="button-row tight">
+                                                            <button class="button-secondary" type="submit" <?= empty($statusCounts['files']) ? 'disabled' : '' ?>>Stage Selected</button>
+                                                        </div>
+                                                    </form>
+
+                                                    <form method="post" class="git-panel">
+                                                        <input type="hidden" name="action" value="git_commit">
+                                                        <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
+                                                        <input type="hidden" name="project_path" value="<?= h((string)$gitProject['path']) ?>">
+                                                        <?= current_view_input('git') ?>
+                                                        <div class="git-panel-title">
+                                                            <h3>Commit flow</h3>
+                                                            <p>Write a clean message and commit tracked file changes directly from the card.</p>
+                                                        </div>
+                                                        <label>
+                                                            Commit message
+                                                            <input type="text" name="commit_message" placeholder="Describe this change" required>
+                                                        </label>
+                                                        <label class="git-stable-checkbox">
+                                                            <input type="checkbox" name="commit_all" value="1" checked>
+                                                            <span>Stage tracked file changes with <code>--all</code></span>
+                                                        </label>
+                                                        <div class="button-row tight">
+                                                            <button class="button-primary" type="submit">Commit Now</button>
+                                                        </div>
+                                                    </form>
+                                                </div>
                                                 <form method="post" class="git-panel">
                                                     <input type="hidden" name="action" value="git_run">
                                                     <input type="hidden" name="project_name" value="<?= h($projectName) ?>">
@@ -3180,15 +3457,21 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                             <div class="status-item">
                                 <div class="status-meta">
                                     <strong>Status</strong>
-                                    <span><?= $sudoStatus['active'] ? 'Active for about ' . h((string)max(1, (int)ceil($sudoStatus['remaining_seconds'] / 60))) . ' minute(s).' : 'Inactive. Refresh before privileged actions if you want a smoother flow.' ?></span>
+                                    <span title="<?= full_date($sudoStatus['expires_at'] - $sudoStatus['remaining_seconds']) ?>">
+                                        <?= $sudoStatus['active'] ? 'Active (expires in ' . h((string)max(1, (int)ceil($sudoStatus['remaining_seconds'] / 60))) . ' min)' : 'Inactive. Refresh for a smoother flow.' ?>
+                                    </span>
                                 </div>
                                 <span class="status-pill tone-<?= $sudoStatus['active'] ? 'ok' : 'warn' ?>"><?= $sudoStatus['active'] ? 'active' : 'inactive' ?></span>
                             </div>
                             <div class="button-row" style="margin-top: 18px;">
-                                <form method="post">
+                                <form method="post" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;">
                                     <input type="hidden" name="action" value="sudo_refresh">
                                     <?= current_view_input('services') ?>
-                                    <button class="button-primary" type="submit">Refresh sudo session</button>
+                                    <label style="margin-bottom: 0; flex: 1; min-width: 200px;">
+                                        Sudo password
+                                        <input type="password" name="sudo_pass" placeholder="Enter your system password" style="height: 42px;">
+                                    </label>
+                                    <button class="button-primary" type="submit" style="height: 42px;">Refresh session</button>
                                 </form>
                             </div>
                         </div>
@@ -3245,7 +3528,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     <div class="panel-header">
                         <div>
                             <h2 class="panel-title">Project management</h2>
-                            <p class="panel-subtitle">Search, filter, operate, and connect Laravel plus Node workspaces from one place.</p>
+                            <p class="panel-subtitle">Search, filter, operate, and connect Laravel workspaces from one place.</p>
                         </div>
                     </div>
                     <div class="panel-body">
@@ -3258,108 +3541,30 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                             <div class="git-toolbar" style="margin-bottom: 18px;">
                                 <label class="git-search">
                                     Search projects
-                                    <input type="search" id="projectSearch" placeholder="Filter by name, path, domain, type, workspace">
+                                    <input type="search" id="projectSearch" placeholder="Filter by name, path, domain">
                                 </label>
-                                <div class="button-row tight">
-                                    <label>
-                                        Type
-                                        <select id="projectTypeFilter">
-                                            <option value="">All</option>
-                                            <option value="laravel">Laravel</option>
-                                            <option value="next">Next.js</option>
-                                            <option value="nuxt">Nuxt</option>
-                                            <option value="nest">NestJS</option>
-                                        </select>
-                                    </label>
-                                    <label>
-                                        Status
-                                        <select id="projectStatusFilter">
-                                            <option value="">All</option>
-                                            <option value="ready">Ready</option>
-                                            <option value="running">Running</option>
-                                            <option value="stopped">Stopped</option>
-                                        </select>
-                                    </label>
-                                    <label>
-                                        Exposure
-                                        <select id="projectExposureFilter">
-                                            <option value="">All</option>
-                                            <option value="local">Local</option>
-                                            <option value="lan">LAN</option>
-                                            <option value="public_tunnel">Public tunnel</option>
-                                            <option value="public_dns">Public DNS</option>
-                                        </select>
-                                    </label>
-                                </div>
                             </div>
-
-                            <section class="split-grid" style="margin-bottom: 18px;">
-                                <article class="panel">
-                                    <div class="panel-header">
-                                        <div>
-                                            <h2 class="panel-title">Workspace linking</h2>
-                                            <p class="panel-subtitle">Bind a frontend app to a backend service and store the relationship for API URL wiring.</p>
-                                        </div>
-                                    </div>
-                                    <div class="panel-body">
-                                        <form method="post">
-                                            <input type="hidden" name="action" value="workspace_link">
-                                            <?= current_view_input('projects') ?>
-                                            <div class="form-grid">
-                                                <label>
-                                                    Frontend project
-                                                    <select name="frontend_project">
-                                                        <option value="">Select frontend</option>
-                                                        <?php foreach ($projects as $projectName => $projectMeta): ?>
-                                                            <?php if (in_array($projectMeta['role'], ['frontend', 'fullstack'], true)): ?>
-                                                                <option value="<?= h($projectName) ?>"><?= h($projectName . ' (' . $projectMeta['type'] . ')') ?></option>
-                                                            <?php endif; ?>
-                                                        <?php endforeach; ?>
-                                                    </select>
-                                                </label>
-                                                <label>
-                                                    Backend project
-                                                    <select name="backend_project">
-                                                        <option value="">Select backend</option>
-                                                        <?php foreach ($projects as $projectName => $projectMeta): ?>
-                                                            <?php if (in_array($projectMeta['role'], ['backend', 'service', 'fullstack'], true)): ?>
-                                                                <option value="<?= h($projectName) ?>"><?= h($projectName . ' (' . $projectMeta['type'] . ')') ?></option>
-                                                            <?php endif; ?>
-                                                        <?php endforeach; ?>
-                                                    </select>
-                                                </label>
-                                            </div>
-                                            <label>
-                                                Workspace ID
-                                                <input type="text" name="workspace_id" placeholder="e.g. client-suite">
-                                            </label>
-                                            <button class="button-primary" type="submit">Save Workspace Relation</button>
-                                        </form>
-                                    </div>
-                                </article>
-                            </section>
 
                             <div class="projects-list compact" id="managedProjectsList">
                                 <?php foreach ($projects as $pname => $project): ?>
                                     <?php
                                     $ppath = (string)$project['path'];
                                     $isLaravel = ($project['type'] ?? '') === 'laravel';
-                                    $projectType = (string)($project['type'] ?? 'laravel');
-                                    $projectRole = (string)($project['role'] ?? 'fullstack');
                                     $projectStatus = (string)($project['status'] ?? 'ready');
                                     $projectDomain = (string)($project['domain'] ?? ($pname . '.test'));
-                                    $projectExposure = (string)($project['exposure_mode'] ?? 'local');
-                                    $workspaceId = (string)($project['workspace_id'] ?? '');
                                     $projEnv = $isLaravel ? read_project_env($ppath . '/.env') : ['DB_CONNECTION' => '', 'DB_HOST' => '', 'DB_PORT' => '', 'DB_DATABASE' => '', 'DB_USERNAME' => '', 'DB_PASSWORD' => ''];
                                     $projectCrons = read_project_crons($ppath);
-                                    $projectTone = $projectStatus === 'running' ? 'ok' : ($projectStatus === 'stopped' ? 'warn' : 'info');
+                                    $projectTone = match($projectStatus) {
+                                        'running' => 'ok',
+                                        'stopped' => 'warn',
+                                        'creating' => 'info',
+                                        'failed' => 'error',
+                                        default => 'info'
+                                    };
                                     ?>
                                     <article
                                         class="project-card git-card"
-                                        data-project-search="<?= h(strtolower($pname . ' ' . $ppath . ' ' . $projectDomain . ' ' . $projectType . ' ' . $projectRole . ' ' . $workspaceId . ' ' . (string)($project['public_url'] ?? ''))) ?>"
-                                        data-project-type="<?= h($projectType) ?>"
-                                        data-project-status="<?= h($projectStatus) ?>"
-                                        data-project-exposure="<?= h($projectExposure) ?>"
+                                        data-project-search="<?= h(strtolower($pname . ' ' . $ppath . ' ' . $projectDomain)) ?>"
                                     >
                                         <div class="project-head">
                                             <div>
@@ -3367,9 +3572,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                     <a href="http://<?= rawurlencode($projectDomain) ?>" target="_blank" rel="noreferrer"><?= h($pname) ?></a>
                                                 </div>
                                                 <div class="project-meta"><?= h($ppath) ?></div>
-                                                <span class="badge tone-brand"><?= h($projectType) ?></span>
-                                                <span class="badge"><?= h($projectRole) ?></span>
-                                                <span class="badge <?= $projectStatus === 'running' ? 'tone-ok' : 'tone-warn' ?>"><?= h($projectStatus) ?></span>
+                                                <span class="badge tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
                                             </div>
                                             <div class="project-actions">
                                                 <?php if ($isLaravel): ?>
@@ -3378,19 +3581,6 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                         <input type="hidden" name="project_name" value="<?= h($pname) ?>">
                                                         <?= current_view_input('projects') ?>
                                                         <button class="button-secondary" type="submit">Repair</button>
-                                                    </form>
-                                                <?php else: ?>
-                                                    <form method="post">
-                                                        <input type="hidden" name="action" value="<?= $projectStatus === 'running' ? 'stop_project' : 'start_project' ?>">
-                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                        <?= current_view_input('projects') ?>
-                                                        <button class="<?= $projectStatus === 'running' ? 'button-secondary' : 'button-primary' ?>" type="submit"><?= $projectStatus === 'running' ? 'Stop' : 'Start' ?></button>
-                                                    </form>
-                                                    <form method="post">
-                                                        <input type="hidden" name="action" value="restart_project">
-                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                        <?= current_view_input('projects') ?>
-                                                        <button class="button-secondary" type="submit">Restart</button>
                                                     </form>
                                                 <?php endif; ?>
                                                 <form method="post" onsubmit="return confirm('Delete project <?= h($pname) ?>?');">
@@ -3404,70 +3594,10 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
 
                                         <div class="project-summary-grid">
                                             <div class="git-metric">
-                                                <strong>Runtime</strong>
-                                                <span><?= h((string)($project['runtime'] ?? 'php-fpm')) ?></span>
-                                            </div>
-                                            <div class="git-metric">
                                                 <strong>Domain</strong>
                                                 <span><?= h($projectDomain) ?></span>
                                             </div>
-                                            <div class="git-metric">
-                                                <strong>Exposure</strong>
-                                                <span><?= h($projectExposure) ?></span>
-                                            </div>
                                         </div>
-
-                                        <div class="git-metric-grid">
-                                            <div class="git-metric">
-                                                <strong>Workspace</strong>
-                                                <span><?= h($workspaceId !== '' ? $workspaceId : 'Not linked') ?></span>
-                                            </div>
-                                            <div class="git-metric">
-                                                <strong>Port</strong>
-                                                <span><?= h((string)($project['port'] ?: '80')) ?></span>
-                                            </div>
-                                            <div class="git-metric">
-                                                <strong>Public URL</strong>
-                                                <span><?= h((string)($project['public_url'] ?: 'Not enabled')) ?></span>
-                                            </div>
-                                        </div>
-
-                                        <div class="status-item">
-                                            <div class="status-meta">
-                                                <strong>Current state</strong>
-                                                <span><?= h('Role: ' . $projectRole . ' • Runtime: ' . (string)($project['runtime'] ?? 'php-fpm')) ?></span>
-                                            </div>
-                                            <span class="status-pill tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
-                                        </div>
-
-                                        <?php if (!$isLaravel): ?>
-                                            <form method="post" class="git-panel">
-                                                <input type="hidden" name="action" value="expose_project">
-                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
-                                                <?= current_view_input('projects') ?>
-                                                <div class="git-panel-title">
-                                                    <h3>Networking / exposure</h3>
-                                                    <p>Pick whether this project should stay local, be reachable on LAN, or expose a public tunnel/domain later.</p>
-                                                </div>
-                                                <div class="form-grid">
-                                                    <label>
-                                                        Exposure mode
-                                                        <select name="exposure_mode">
-                                                            <?php foreach (['local' => 'Local domain', 'lan' => 'LAN', 'public_tunnel' => 'Public tunnel', 'public_dns' => 'Public DNS'] as $value => $label): ?>
-                                                                <option value="<?= h($value) ?>" <?= $projectExposure === $value ? 'selected' : '' ?>><?= h($label) ?></option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                    </label>
-                                                    <label>
-                                                        Open current URL
-                                                        <input type="text" value="<?= h((string)($project['public_url'] ?: ('http://' . $projectDomain))) ?>" readonly>
-                                                    </label>
-                                                </div>
-                                                <div class="button-row">
-                                                    <button class="button-secondary" type="submit">Save Exposure</button>
-                                                </div>
-                                            </form>
-                                        <?php endif; ?>
 
                                         <?php if ($isLaravel): ?>
                                             <details>
@@ -3556,11 +3686,27 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                     <input type="hidden" name="action" value="add_cron">
                                                     <input type="hidden" name="project_path" value="<?= h($ppath) ?>">
                                                     <?= current_view_input('projects') ?>
-                                                    <label>
-                                                        Schedule
-                                                        <span class="field-note">Use five fields, for example <code>* * * * *</code>.</span>
-                                                        <input type="text" name="cron_schedule" value="* * * * *" required>
-                                                    </label>
+                                                    <div class="form-grid">
+                                                        <label>
+                                                            Schedule UI
+                                                            <select class="cron-preset-select">
+                                                                <option value="* * * * *">Every Minute</option>
+                                                                <option value="*/5 * * * *">Every 5 Minutes</option>
+                                                                <option value="*/15 * * * *">Every 15 Minutes</option>
+                                                                <option value="*/30 * * * *">Every 30 Minutes</option>
+                                                                <option value="0 * * * *">Every Hour</option>
+                                                                <option value="0 0 * * *">Daily (Midnight)</option>
+                                                                <option value="0 12 * * *">Daily (Noon)</option>
+                                                                <option value="0 0 * * 0">Weekly (Sunday)</option>
+                                                                <option value="0 0 1 * *">Monthly (1st)</option>
+                                                                <option value="custom">-- Custom Expression --</option>
+                                                            </select>
+                                                        </label>
+                                                        <label>
+                                                            Cron Expression
+                                                            <input type="text" name="cron_schedule" class="cron-raw-input" value="* * * * *" required>
+                                                        </label>
+                                                    </div>
                                                     <label>
                                                         Command
                                                         <input type="text" name="cron_command" placeholder="php artisan schedule:run >> /dev/null 2>&1" required>
@@ -3595,26 +3741,10 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     Default sites directory
                                     <input type="text" name="sites_dir" value="<?= h($settings['SITES_DIR']) ?>" required>
                                 </label>
-                                <div class="form-grid">
-                                    <label>
-                                        Laravel projects root
-                                        <input type="text" name="laravel_sites_dir" value="<?= h($settings['LARAVEL_SITES_DIR']) ?>" required>
-                                    </label>
-                                    <label>
-                                        Node frontend root
-                                        <input type="text" name="node_frontend_dir" value="<?= h($settings['NODE_FRONTEND_DIR']) ?>" required>
-                                    </label>
-                                </div>
-                                <div class="form-grid">
-                                    <label>
-                                        Node backend root
-                                        <input type="text" name="node_backend_dir" value="<?= h($settings['NODE_BACKEND_DIR']) ?>" required>
-                                    </label>
-                                    <label>
-                                        Workspaces root
-                                        <input type="text" name="workspaces_dir" value="<?= h($settings['WORKSPACES_DIR']) ?>" required>
-                                    </label>
-                                </div>
+                                <label>
+                                    Laravel projects root
+                                    <input type="text" name="laravel_sites_dir" value="<?= h($settings['LARAVEL_SITES_DIR']) ?>" required>
+                                </label>
                                 <label>
                                     Database type
                                     <select name="db_type">
@@ -3741,7 +3871,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             <div class="log-top">
                                                 <div>
                                                     <strong><?= h((string)($entry['message'] ?? 'Activity log')) ?></strong>
-                                                    <small><?= h((string)($entry['timestamp'] ?? '')) ?></small>
+                                                    <small title="<?= h(full_date($entry['timestamp'] ?? '')) ?>"><?= h(format_time($entry['timestamp'] ?? '')) ?></small>
                                                 </div>
                                                 <span class="log-pill tone-<?= h($entryTone) ?>"><?= h($entryStatus) ?></span>
                                             </div>
@@ -3810,17 +3940,13 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
 
         function resolveTheme() {
             var stored = localStorage.getItem(storageKey);
-            if (stored === "light" || stored === "dark") {
-                return stored;
-            }
+            if (stored === "light" || stored === "dark") return stored;
             return mediaQuery.matches ? "dark" : "light";
         }
 
         function applyTheme(theme) {
             root.setAttribute("data-theme", theme);
-            if (toggle) {
-                toggle.textContent = theme === "dark" ? "Dark Mode" : "Light Mode";
-            }
+            if (toggle) toggle.textContent = theme === "dark" ? "Dark Mode" : "Light Mode";
         }
 
         applyTheme(resolveTheme());
@@ -3835,9 +3961,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
 
         mediaQuery.addEventListener("change", function (event) {
             var stored = localStorage.getItem(storageKey);
-            if (stored !== "light" && stored !== "dark") {
-                applyTheme(event.matches ? "dark" : "light");
-            }
+            if (stored !== "light" && stored !== "dark") applyTheme(event.matches ? "dark" : "light");
         });
 
         if (mobileToggle) {
@@ -3846,85 +3970,236 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             });
         }
 
-        document.querySelectorAll(".git-template-button").forEach(function (button) {
-            button.addEventListener("click", function () {
-                var template = button.getAttribute("data-template") || "";
-                var targetId = button.getAttribute("data-target");
-                var input = targetId ? document.getElementById(targetId) : document.querySelector(".git-command-input");
+        // --- AJAX & UI Helpers ---
+        function showLoader() {
+            var el = document.getElementById("globalLoader");
+            if (el) el.style.display = "grid";
+        }
+        function hideLoader() {
+            var el = document.getElementById("globalLoader");
+            if (el) el.style.display = "none";
+        }
+        window.closeModal = function() {
+            var el = document.getElementById("globalModal");
+            if (el) el.style.display = "none";
+        };
+        function showModal(title, content) {
+            var modal = document.getElementById("globalModal");
+            var titleEl = document.getElementById("modalTitle");
+            var bodyEl = document.getElementById("modalBody");
+            if (modal && titleEl && bodyEl) {
+                titleEl.textContent = title;
+                bodyEl.innerHTML = content;
+                modal.style.display = "grid";
+            }
+        }
 
-                if (!input) {
-                    return;
+        function refreshCurrentView() {
+            // We fetch the current view with the same query params
+            fetch(window.location.search ? window.location.search : '?view=dashboard')
+            .then(response => response.text())
+            .then(html => {
+                var parser = new DOMParser();
+                var doc = parser.parseFromString(html, "text/html");
+                var newMain = doc.querySelector("main");
+                var currentMain = document.querySelector("main");
+                if (newMain && currentMain) {
+                    currentMain.innerHTML = newMain.innerHTML;
+                    bindDynamicActions();
                 }
+            })
+            .catch(err => console.warn("Failed to refresh view", err));
+        }
 
-                input.value = template;
-                input.focus();
-                if (template.endsWith(" ")) {
-                    input.setSelectionRange(template.length, template.length);
-                } else {
-                    input.select();
+        function bindDynamicActions() {
+            // Git template buttons
+            document.querySelectorAll(".git-template-button").forEach(function (button) {
+                button.addEventListener("click", function () {
+                    var template = button.getAttribute("data-template") || "";
+                    var targetId = button.getAttribute("data-target");
+                    var input = targetId ? document.getElementById(targetId) : document.querySelector(".git-command-input");
+                    if (!input) return;
+                    input.value = template;
+                    input.focus();
+                    if (template.endsWith(" ")) {
+                        input.setSelectionRange(template.length, template.length);
+                    } else {
+                        input.select();
+                    }
+                });
+            });
+
+            // Git & Project search/filters
+            var gitSearch = document.getElementById("gitRepoSearch");
+            var gitCards = Array.prototype.slice.call(document.querySelectorAll("#gitProjectsList .git-card"));
+            if (gitSearch && gitCards.length > 0) {
+                gitSearch.addEventListener("input", function () {
+                    var query = gitSearch.value.trim().toLowerCase();
+                    gitCards.forEach(function (card) {
+                        var haystack = (card.getAttribute("data-git-search") || "").toLowerCase();
+                        card.style.display = query === "" || haystack.indexOf(query) !== -1 ? "" : "none";
+                    });
+                });
+            }
+
+            var projectSearch = document.getElementById("projectSearch");
+            var projectTypeFilter = document.getElementById("projectTypeFilter");
+            var projectStatusFilter = document.getElementById("projectStatusFilter");
+            var projectExposureFilter = document.getElementById("projectExposureFilter");
+            var managedProjectCards = Array.prototype.slice.call(document.querySelectorAll("#managedProjectsList .git-card"));
+
+            function applyProjectFilters() {
+                if (managedProjectCards.length === 0) return;
+                var query = projectSearch ? projectSearch.value.trim().toLowerCase() : "";
+                var type = projectTypeFilter ? projectTypeFilter.value : "";
+                var status = projectStatusFilter ? projectStatusFilter.value : "";
+                var exposure = projectExposureFilter ? projectExposureFilter.value : "";
+
+                managedProjectCards.forEach(function (card) {
+                    var haystack = (card.getAttribute("data-project-search") || "").toLowerCase();
+                    var visible = (query === "" || haystack.indexOf(query) !== -1) &&
+                                  (type === "" || card.getAttribute("data-project-type") === type) &&
+                                  (status === "" || card.getAttribute("data-project-status") === status) &&
+                                  (exposure === "" || card.getAttribute("data-project-exposure") === exposure);
+                    card.style.display = visible ? "" : "none";
+                });
+            }
+
+            [projectSearch, projectTypeFilter, projectStatusFilter, projectExposureFilter].forEach(function (node) {
+                if (node) {
+                    node.addEventListener("input", applyProjectFilters);
+                    node.addEventListener("change", applyProjectFilters);
                 }
             });
-        });
 
-        var gitSearch = document.getElementById("gitRepoSearch");
-        var gitCards = Array.prototype.slice.call(document.querySelectorAll("#gitProjectsList .git-card"));
-        if (gitSearch && gitCards.length > 0) {
-            gitSearch.addEventListener("input", function () {
-                var query = gitSearch.value.trim().toLowerCase();
-                gitCards.forEach(function (card) {
-                    var haystack = (card.getAttribute("data-git-search") || "").toLowerCase();
-                    card.style.display = query === "" || haystack.indexOf(query) !== -1 ? "" : "none";
+            // Form interception
+            document.querySelectorAll("form").forEach(function(form) {
+                if (form.method.toLowerCase() !== 'post') return;
+                
+                // Add a listener to intercept the submit event
+                form.onsubmit = function(e) {
+                    // Skip forms with data-no-ajax
+                    if (form.hasAttribute('data-no-ajax')) return true;
+                    
+                    e.preventDefault();
+                    showLoader();
+                    
+                    var formData = new FormData(form);
+                    formData.append("is_ajax", "1");
+
+                    var action = formData.get("action");
+                    var privilegedActions = ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop'];
+                    
+                    if (privilegedActions.indexOf(action) !== -1 && !window.sudoActive && !formData.get("sudo_pass")) {
+                         var p = prompt("This action requires sudo privileges. Please enter your password:");
+                         if (p === null) {
+                             hideLoader();
+                             return false;
+                         }
+                         formData.set("sudo_pass", p);
+                    }
+                    
+                    fetch(window.location.href, {
+                        method: "POST",
+                        body: formData,
+                        headers: { "X-Requested-With": "XMLHttpRequest" }
+                    })
+                    .then(response => response.json())
+                    .then(data => {
+                        hideLoader();
+                        var cleanAction = data.action ? data.action.replace(/_/g, ' ') : 'Operation';
+                        var content = '<div class="alert tone-' + (data.status === 'error' ? 'error' : 'ok') + '" style="margin-bottom: 20px;">' +
+                                      '<strong>' + data.message + '</strong></div>';
+                        if (data.commandLog) {
+                            content += '<h4>Command Output:</h4><pre class="code-block" style="margin-top: 10px; max-height: 350px; overflow: auto; background: var(--surface-strong); border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-size: 0.85rem;">' + 
+                                       data.commandLog + '</pre>';
+                        }
+                        showModal(cleanAction.charAt(0).toUpperCase() + cleanAction.slice(1), content);
+                        refreshCurrentView();
+                    })
+                    .catch(err => {
+                        hideLoader();
+                        console.error(err);
+                        showModal("Error", "A network error occurred or the session expired. Please try again.");
+                    });
+
+                    return false;
+                };
+            });
+
+            // Auto-stage on checkbox click
+            document.querySelectorAll(".git-auto-stage-cb").forEach(function (cb) {
+                cb.addEventListener("change", function () {
+                    var isChecked = cb.checked;
+                    var file = cb.value;
+                    var form = cb.closest("form");
+                    var projectPath = form.querySelector('[name="project_path"]').value;
+                    var projectName = form.querySelector('[name="project_name"]').value;
+                    
+                    var formData = new FormData();
+                    formData.append("action", isChecked ? "git_add" : "git_unstage");
+                    formData.append("project_path", projectPath);
+                    formData.append("project_name", projectName);
+                    formData.append("git_files[]", file);
+                    formData.append("is_ajax", "1");
+                    
+                    showLoader();
+                    
+                    fetch(window.location.href, {
+                        method: "POST",
+                        body: formData,
+                        headers: { "X-Requested-With": "XMLHttpRequest" }
+                    })
+                    .then(r => r.json())
+                    .then(data => {
+                        if (data.status === "error") {
+                            showModal("Action Failed", data.message, data.commandLog || "");
+                            cb.checked = !isChecked; // Revert
+                        } else {
+                            refreshCurrentView();
+                        }
+                    })
+                    .catch(err => {
+                        console.error(err);
+                        cb.checked = !isChecked;
+                    })
+                    .finally(hideLoader);
+                });
+            });
+
+            // Cron helper logic
+            document.querySelectorAll(".cron-preset-select").forEach(function(select) {
+                select.addEventListener("change", function() {
+                    var container = this.closest(".form-grid");
+                    var rawInput = container ? container.querySelector(".cron-raw-input") : null;
+                    if (rawInput && this.value !== "custom") {
+                        rawInput.value = this.value;
+                    }
                 });
             });
         }
 
-        var projectSearch = document.getElementById("projectSearch");
-        var projectTypeFilter = document.getElementById("projectTypeFilter");
-        var projectStatusFilter = document.getElementById("projectStatusFilter");
-        var projectExposureFilter = document.getElementById("projectExposureFilter");
-        var managedProjectCards = Array.prototype.slice.call(document.querySelectorAll("#managedProjectsList .git-card"));
-
-        function applyProjectFilters() {
-            if (managedProjectCards.length === 0) {
-                return;
-            }
-
-            var query = projectSearch ? projectSearch.value.trim().toLowerCase() : "";
-            var type = projectTypeFilter ? projectTypeFilter.value : "";
-            var status = projectStatusFilter ? projectStatusFilter.value : "";
-            var exposure = projectExposureFilter ? projectExposureFilter.value : "";
-
-            managedProjectCards.forEach(function (card) {
-                var haystack = (card.getAttribute("data-project-search") || "").toLowerCase();
-                var cardType = card.getAttribute("data-project-type") || "";
-                var cardStatus = card.getAttribute("data-project-status") || "";
-                var cardExposure = card.getAttribute("data-project-exposure") || "";
-                var visible = true;
-
-                if (query !== "" && haystack.indexOf(query) === -1) {
-                    visible = false;
-                }
-                if (type !== "" && cardType !== type) {
-                    visible = false;
-                }
-                if (status !== "" && cardStatus !== status) {
-                    visible = false;
-                }
-                if (exposure !== "" && cardExposure !== exposure) {
-                    visible = false;
-                }
-
-                card.style.display = visible ? "" : "none";
-            });
-        }
-
-        [projectSearch, projectTypeFilter, projectStatusFilter, projectExposureFilter].forEach(function (node) {
-            if (node) {
-                node.addEventListener("input", applyProjectFilters);
-                node.addEventListener("change", applyProjectFilters);
-            }
-        });
+        bindDynamicActions();
     })();
 </script>
+    <!-- Global Loader -->
+    <div id="globalLoader" class="loader-overlay">
+        <div class="spinner"></div>
+    </div>
+
+    <!-- Global Modal -->
+    <div id="globalModal" class="modal-overlay">
+        <article class="modal-card">
+            <header class="modal-header">
+                <h3 class="modal-title" id="modalTitle">Operation Result</h3>
+                <button type="button" class="modal-close-btn" onclick="closeModal()">&times;</button>
+            </header>
+            <div class="modal-body" id="modalBody"></div>
+            <footer class="modal-footer">
+                <button type="button" class="button-primary" onclick="closeModal()">Close</button>
+            </footer>
+        </article>
+    </div>
+
 </body>
 </html>

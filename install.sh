@@ -48,7 +48,6 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
-        nodejs npm
         python3 python3-gi gir1.2-gtk-3.0
         ssh-askpass
         zenity
@@ -69,7 +68,6 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
-        nodejs npm
         python python-gobject gtk3 webkit2gtk
         x11-ssh-askpass
         zenity
@@ -86,7 +84,6 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
@@ -100,7 +97,6 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
@@ -114,8 +110,6 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
-        composer
-        nodejs npm
         python3 python3-gobject gtk3 webkit2gtk3
         openssh-askpass
         zenity
@@ -191,7 +185,7 @@ EOF
 
 verify_dependencies() {
   local missing=()
-  local required_cmds=(bash sudo nginx php composer mysql python3 node npm)
+  local required_cmds=(bash sudo nginx php composer mysql python3)
   local c=""
 
   for c in "${required_cmds[@]}"; do
@@ -286,6 +280,50 @@ initialize_mariadb_if_needed() {
   fi
 }
 
+setup_mysql_root_access() {
+  # Ensure root@localhost can connect without a password from the laravel-dev user.
+  # This is a local dev tool — passwordless root on loopback is acceptable.
+  local db_service
+  db_service="$(detect_db_service)"
+
+  echo "Configuring MySQL/MariaDB root access for local development..."
+
+  # Wait up to 10 seconds for the DB socket/port to be ready
+  local waited=0
+  while ! mysqladmin ping -h 127.0.0.1 --silent 2>/dev/null; do
+    if [[ $waited -ge 10 ]]; then
+      echo "Warning: MySQL/MariaDB did not become ready in time. Skipping root setup."
+      return 0
+    fi
+    sleep 1
+    (( waited++ )) || true
+  done
+
+  # Try to connect as root without password first — already set up
+  if mysql -h 127.0.0.1 -u root -e "SELECT 1;" >/dev/null 2>&1; then
+    echo "MySQL root access (no password) is already working."
+    return 0
+  fi
+
+  # Try sudo mysql to configure root
+  if sudo mysql -e "SELECT 1;" >/dev/null 2>&1; then
+    echo "Granting root@127.0.0.1 full privileges with no password..."
+    sudo mysql <<'SQL'
+ALTER USER 'root'@'localhost' IDENTIFIED VIA mysql_native_password USING PASSWORD('') OR unix_socket;
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
+-- Also allow root@127.0.0.1 for TCP connections
+CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+SQL
+    echo "MySQL root access configured."
+    return 0
+  fi
+
+  echo "Warning: Could not configure MySQL root access automatically."
+  echo "You can set DB credentials manually in Settings after launching the app."
+}
+
 enable_runtime_services() {
   local db_service=""
   local php_fpm_service=""
@@ -299,6 +337,10 @@ enable_runtime_services() {
   enable_start_service nginx
   enable_start_service "$db_service"
   enable_start_service "$php_fpm_service"
+
+  # Give the DB a moment to finish starting before configuring access
+  sleep 2
+  setup_mysql_root_access
 }
 
 echo "Installing Laravel Dev"
