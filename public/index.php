@@ -120,7 +120,7 @@ function view_for_action(string $action): string
         'workspace_link' => 'link',
         'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh' => 'services',
         'save_settings' => 'settings',
-        'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete', 'start_project', 'stop_project', 'restart_project', 'expose_project' => 'projects',
+        'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete', 'unlink', 'start_project', 'stop_project', 'restart_project', 'expose_project' => 'projects',
         default => 'dashboard',
     };
 }
@@ -296,6 +296,12 @@ function read_registered_projects(string $home): array
             'api_base_url' => $data['API_BASE_URL'] ?? '',
             'frontend_url' => $data['FRONTEND_URL'] ?? '',
             'package_manager' => $data['PACKAGE_MANAGER'] ?? '',
+            // Queue Worker settings
+            'queue_worker_queues' => $data['QUEUE_WORKER_QUEUES'] ?? 'default',
+            'queue_worker_numprocs' => $data['QUEUE_WORKER_NUMPROCS'] ?? '1',
+            'queue_worker_sleep' => $data['QUEUE_WORKER_SLEEP'] ?? '3',
+            'queue_worker_tries' => $data['QUEUE_WORKER_TRIES'] ?? '3',
+            'queue_worker_timeout' => $data['QUEUE_WORKER_TIMEOUT'] ?? '90',
         ];
     }
 
@@ -336,6 +342,112 @@ function discover_legacy_laravel_projects(string $sitesDir): array
 function project_runtime_status(array $project, string $home): string
 {
     return $project['status'] ?? 'ready';
+}
+
+function supervisor_is_installed(): bool
+{
+    return command_exists('supervisord') && command_exists('supervisorctl');
+}
+
+function command_exists(string $cmd): bool
+{
+    return shell_exec('command -v ' . escapeshellarg($cmd) . ' 2>/dev/null') !== null;
+}
+
+function get_supervisor_config_file(string $projectName): string
+{
+    return '/etc/supervisor/conf.d/laravel-dev-' . $projectName . '.conf';
+}
+
+function get_supervisor_log_file(string $projectName): string
+{
+    $home = getenv('HOME') ?: ($_SERVER['HOME'] ?? '');
+    return $home . '/.local/log/laravel-dev/laravel-dev-' . $projectName . '.log';
+}
+
+function supervisor_is_running(): bool
+{
+    // Check if supervisor socket exists or if we can ping supervisorctl
+    $socketPaths = ['/var/run/supervisor.sock', '/var/run/supervisord.sock', '/tmp/supervisor.sock'];
+    foreach ($socketPaths as $socket) {
+        if (file_exists($socket)) {
+            return true;
+        }
+    }
+    // Try to ping supervisorctl
+    $result = run_cmd('sudo supervisorctl avail 2>&1');
+    return $result['code'] === 0 && !str_contains($result['output'], 'sock no such file');
+}
+
+function supervisor_worker_status(string $projectName): array
+{
+    $status = [
+        'installed' => false,
+        'daemon_running' => false,
+        'configured' => false,
+        'running' => false,
+        'status' => 'unknown',
+        'log_exists' => false,
+        'log_size' => 0,
+    ];
+
+    if (!supervisor_is_installed()) {
+        $status['status'] = 'not_installed';
+        return $status;
+    }
+
+    $status['installed'] = true;
+
+    // Check if supervisor daemon is running
+    if (!supervisor_is_running()) {
+        $status['status'] = 'daemon_stopped';
+        return $status;
+    }
+
+    $status['daemon_running'] = true;
+    $configFile = get_supervisor_config_file($projectName);
+
+    if (!file_exists($configFile)) {
+        $status['status'] = 'no_config';
+        return $status;
+    }
+
+    $status['configured'] = true;
+
+    // Check worker status via supervisorctl
+    $result = run_cmd('sudo supervisorctl status laravel-dev-' . escapeshellarg($projectName) . ' 2>&1');
+    $output = $result['output'];
+
+    if (str_contains($output, 'RUNNING')) {
+        $status['running'] = true;
+        $status['status'] = 'running';
+    } elseif (str_contains($output, 'STOPPED') || str_contains($output, 'FATAL')) {
+        $status['status'] = 'stopped';
+    } elseif (str_contains($output, 'STARTING')) {
+        $status['status'] = 'starting';
+    } else {
+        $status['status'] = 'unknown';
+    }
+
+    // Check log file
+    $logFile = get_supervisor_log_file($projectName);
+    if (file_exists($logFile)) {
+        $status['log_exists'] = true;
+        $status['log_size'] = filesize($logFile);
+    }
+
+    return $status;
+}
+
+function read_supervisor_worker_log(string $projectName, int $lines = 50): string
+{
+    $logFile = get_supervisor_log_file($projectName);
+    if (!file_exists($logFile)) {
+        return 'Log file not found.';
+    }
+
+    $result = run_cmd('tail -n ' . (int)$lines . ' ' . escapeshellarg($logFile));
+    return $result['output'] ?: 'Empty log file.';
 }
 
 function run_cmd(string $command): array
@@ -660,9 +772,36 @@ function update_project_env_keys(string $envFile, array $updates): bool
     return file_put_contents($envFile, $content) !== false;
 }
 
+function detect_ides(): array
+{
+    $candidates = [
+        ['name' => 'VS Code', 'binary' => 'code', 'icon' => 'devicon-vscode-plain colored'],
+        ['name' => 'Cursor', 'binary' => 'cursor', 'icon' => 'devicon-vscode-plain colored'],
+        ['name' => 'Windsurf', 'binary' => 'windsurf', 'icon' => 'devicon-vscode-plain colored'],
+        ['name' => 'Antigravity', 'binary' => 'antigravity', 'icon' => 'devicon-google-plain colored'],
+        ['name' => 'PHPStorm', 'binary' => 'phpstorm', 'icon' => 'devicon-phpstorm-plain colored'],
+        ['name' => 'Sublime', 'binary' => 'subl', 'icon' => 'devicon-sublimetext-plain colored'],
+        ['name' => 'Atom', 'binary' => 'atom', 'icon' => 'devicon-atom-original colored'],
+        ['name' => 'Vim', 'binary' => 'vim', 'icon' => 'devicon-vim-plain colored'],
+        ['name' => 'Nano', 'binary' => 'nano', 'icon' => 'devicon-bash-plain'],
+    ];
+
+    $found = [];
+    foreach ($candidates as $ide) {
+        $out = [];
+        $code = 1;
+        exec('which ' . escapeshellarg($ide['binary']) . ' 2>/dev/null', $out, $code);
+        if ($code === 0) {
+            $found[] = $ide;
+        }
+    }
+    return $found;
+}
+
 function detect_optional_services(): array
 {
     $candidates = [
+        ['name' => 'Redis', 'binary' => 'redis-server', 'unit' => 'redis-server'],
         ['name' => 'Mailpit', 'binary' => 'mailpit', 'unit' => 'mailpit'],
         ['name' => 'Meilisearch', 'binary' => 'meilisearch', 'unit' => 'meilisearch'],
         ['name' => 'MinIO', 'binary' => 'minio', 'unit' => 'minio'],
@@ -674,7 +813,12 @@ function detect_optional_services(): array
         $code = 1;
         exec('which ' . escapeshellarg($svc['binary']) . ' 2>/dev/null', $out, $code);
         if ($code === 0) {
+            $svc['installed'] = true;
             $svc['status'] = service_status($svc['unit']);
+            $found[] = $svc;
+        } elseif ($svc['name'] === 'Redis') {
+            $svc['installed'] = false;
+            $svc['status'] = 'not installed';
             $found[] = $svc;
         }
     }
@@ -995,7 +1139,7 @@ $currentView = normalize_view($_GET['view'] ?? 'dashboard');
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = trim((string)($_POST['action'] ?? ''));
     $currentView = normalize_view($_POST['return_view'] ?? view_for_action($action));
-    $needsSudo = in_array($action, ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh'], true);
+    $needsSudo = in_array($action, ['create', 'delete', 'unlink', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh', 'install_redis', 'supervisor_start', 'supervisor_stop', 'supervisor_restart', 'supervisor_config'], true);
 
     $sudoPass = $_POST['sudo_pass'] ?? '';
     if ($needsSudo && $sudoPass !== '') {
@@ -1019,8 +1163,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $phpVersion = trim($_POST['php_version'] ?? $defaultPhpVersion);
         $actionTarget = $name;
 
-        if (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
-            $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
+        if (!preg_match('/^[a-z0-9][a-z0-9.-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase letters, numbers, dash, and period only.';
         } elseif (!in_array($phpVersion, $availablePhpVersions, true)) {
             $error = 'Invalid PHP version.';
         } else {
@@ -1038,7 +1182,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($error === '' && $action === 'delete') {
         $name = trim($_POST['project_name'] ?? '');
         $actionTarget = $name;
-        if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
+        if (!preg_match('/^[a-zA-Z0-9._-]+$/', $name)) {
             $error = 'Invalid project name.';
         } else {
             $result = run_sudo_cmd($cli . ' delete ' . escapeshellarg($name));
@@ -1047,6 +1191,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $message = "Project '$name' deleted.";
             } else {
                 $error = "Delete failed for '$name'.";
+            }
+        }
+    }
+
+    if ($error === '' && $action === 'unlink') {
+        $name = trim($_POST['project_name'] ?? '');
+        $actionTarget = $name;
+        if (!preg_match('/^[a-zA-Z0-9._-]+$/', $name)) {
+            $error = 'Invalid project name.';
+        } else {
+            $result = run_sudo_cmd($cli . ' unlink ' . escapeshellarg($name));
+            $commandLog = $result['output'];
+            if ($result['code'] === 0) {
+                $message = "Project '$name' unlinked from Laravel Dev (files kept on disk).";
+            } else {
+                $error = "Unlink failed for '$name'.";
             }
         }
     }
@@ -1081,18 +1241,129 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $result['code'] === 0 ? $message = 'Services stopped.' : $error = 'Failed to stop services.';
     }
 
+    if ($error === '' && str_starts_with($action, 'supervisor_')) {
+        $projectName = trim($_POST['project_name'] ?? '');
+        $actionTarget = $projectName;
+
+        if ($projectName === '' || !preg_match('/^[a-zA-Z0-9_-]+$/', $projectName)) {
+            $error = 'Invalid project name for supervisor operation.';
+        } else {
+            switch ($action) {
+                case 'supervisor_start':
+                    $result = run_sudo_cmd('sudo supervisorctl start laravel-dev-' . escapeshellarg($projectName) . ':*');
+                    $commandLog = $result['output'];
+                    if ($result['code'] === 0) {
+                        $message = "Queue worker started for '$projectName'.";
+                    } else {
+                        $error = "Failed to start queue worker for '$projectName'.";
+                    }
+                    break;
+
+                case 'supervisor_stop':
+                    $result = run_sudo_cmd('sudo supervisorctl stop laravel-dev-' . escapeshellarg($projectName) . ':*');
+                    $commandLog = $result['output'];
+                    if ($result['code'] === 0) {
+                        $message = "Queue worker stopped for '$projectName'.";
+                    } else {
+                        $error = "Failed to stop queue worker for '$projectName'.";
+                    }
+                    break;
+
+                case 'supervisor_restart':
+                    $result = run_sudo_cmd('sudo supervisorctl restart laravel-dev-' . escapeshellarg($projectName) . ':*');
+                    $commandLog = $result['output'];
+                    if ($result['code'] === 0) {
+                        $message = "Queue worker restarted for '$projectName'.";
+                    } else {
+                        $error = "Failed to restart queue worker for '$projectName'.";
+                    }
+                    break;
+
+                case 'supervisor_config':
+                    $queues = trim($_POST['supervisor_queues'] ?? 'default');
+                    $numprocs = (int)($_POST['supervisor_numprocs'] ?? 1);
+                    $sleep = (int)($_POST['supervisor_sleep'] ?? 3);
+                    $tries = (int)($_POST['supervisor_tries'] ?? 3);
+                    $timeout = (int)($_POST['supervisor_timeout'] ?? 90);
+
+                    // Update project registry with new settings
+                    $registryDir = project_registry_dir($home);
+                    $projectFile = $registryDir . '/' . $projectName . '.env';
+                    $configLines = [
+                        'QUEUE_WORKER_QUEUES="' . str_replace('"', '\\"', $queues) . '"',
+                        'QUEUE_WORKER_NUMPROCS=' . $numprocs,
+                        'QUEUE_WORKER_SLEEP=' . $sleep,
+                        'QUEUE_WORKER_TRIES=' . $tries,
+                        'QUEUE_WORKER_TIMEOUT=' . $timeout,
+                    ];
+
+                    // Read existing content and update
+                    $existingContent = file_exists($projectFile) ? file_get_contents($projectFile) : '';
+                    foreach ($configLines as $line) {
+                        $key = explode('=', $line)[0];
+                        $existingContent = preg_replace('/^' . preg_quote($key, '/') . '=.*$/m', '', $existingContent);
+                        $existingContent .= "\n" . $line;
+                    }
+                    file_put_contents($projectFile, trim($existingContent));
+
+                    // Recreate supervisor config with new settings
+                    $projectPath = '';
+                    $allProjects = read_registered_projects($home);
+                    $sitesDir = $settings['LARAVEL_SITES_DIR'] ?? ($home . '/Sites');
+                    foreach (discover_legacy_laravel_projects($sitesDir) as $pName => $pData) {
+                        if (!isset($allProjects[$pName])) {
+                            $allProjects[$pName] = $pData;
+                        }
+                    }
+                    foreach ($allProjects as $p) {
+                        if ($p['name'] === $projectName) {
+                            $projectPath = $p['path'];
+                            break;
+                        }
+                    }
+
+                    if ($projectPath !== '') {
+                        // Detect PHP binary
+                        $phpVersion = '8.4';
+                        if (preg_match('/php(\d+\.\d+)/', $existingContent, $m) || preg_match('/php(\d+\.\d+)/', file_get_contents($projectFile), $m)) {
+                            $phpVersion = $m[1];
+                        }
+
+                        $bashCmd = "source {$baseDir}/core/SupervisorManager.sh && " .
+                                   "create_supervisor_config " . escapeshellarg($projectName) . " " .
+                                   escapeshellarg($projectPath) . " " . escapeshellarg("php{$phpVersion}");
+
+                        $result = run_sudo_cmd($bashCmd);
+                        $commandLog = $result['output'];
+
+                        // Reload supervisor
+                        if ($result['code'] === 0) {
+                            run_sudo_cmd('sudo supervisorctl reread && sudo supervisorctl update');
+                            $message = "Queue worker configuration updated for '$projectName'.";
+                        } else {
+                            $error = "Failed to update queue worker configuration for '$projectName'.";
+                        }
+                    } else {
+                        $error = "Project path not found for '$projectName'.";
+                    }
+                    break;
+            }
+        }
+    }
+
     if ($error === '' && $action === 'link') {
         $name = trim($_POST['project_name'] ?? '');
         $path = trim($_POST['project_path'] ?? '');
         $phpVersion = trim($_POST['php_version'] ?? $defaultPhpVersion);
+        $customDomain = trim($_POST['custom_domain'] ?? '');
         $actionTarget = $name !== '' ? $name : $path;
 
         if ($name === '' || $path === '') {
             $error = 'Project name and path are required.';
-        } elseif (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
-            $error = 'Invalid project name. Use lowercase, numbers, dash only.';
+        } elseif (!preg_match('/^[a-z0-9][a-z0-9.-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase, numbers, dash, and period only.';
         } else {
-            $cmd = $baseEnv . $cli . ' link ' . escapeshellarg($name) . ' ' . escapeshellarg($path) . ' ' . escapeshellarg($phpVersion);
+            $cmd = $baseEnv . $cli . ' link ' . escapeshellarg($name) . ' ' . escapeshellarg($path) . ' ' . escapeshellarg($phpVersion) . ' ' . escapeshellarg($customDomain);
             $result = run_cmd($cmd);
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
@@ -1108,12 +1379,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $repoUrl = trim($_POST['repository_url'] ?? '');
         $phpVersion = trim($_POST['php_version'] ?? $defaultPhpVersion);
         $gitToken = (string)($_POST['git_token'] ?? '');
+        $customDomain = trim($_POST['custom_domain'] ?? '');
         $actionTarget = $name !== '' ? $name : $repoUrl;
 
         if (!git_is_available()) {
             $error = 'Git is not installed on this system.';
-        } elseif (!preg_match('/^[a-z0-9][a-z0-9-]*$/', $name)) {
-            $error = 'Invalid project name. Use lowercase letters, numbers, and dash only.';
+        } elseif (!preg_match('/^[a-z0-9][a-z0-9.-]*$/', $name)) {
+            $error = 'Invalid project name. Use lowercase letters, numbers, dash, and period only.';
         } elseif ($repoUrl === '') {
             $error = 'Repository URL is required.';
         } elseif (!preg_match('/^(https?:\/\/|ssh:\/\/|git@).+$/', $repoUrl)) {
@@ -1126,6 +1398,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($gitToken !== '') {
                 $cmdParts[] = escapeshellarg($gitToken);
                 $secretsToRedact[] = $gitToken;
+            }
+
+            if ($customDomain !== '') {
+                $cmdParts[] = escapeshellarg($customDomain);
             }
 
             $result = run_cmd(implode(' ', $cmdParts));
@@ -1182,10 +1458,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error === '' && $action === 'configure_domain') {
+        $name = trim($_POST['project_name'] ?? '');
+        $newDomain = trim($_POST['custom_domain'] ?? '');
+        $actionTarget = $name;
+
+        if (!preg_match('/^[a-zA-Z0-9._-]+$/', $name)) {
+            $error = 'Invalid project name.';
+        } elseif ($newDomain !== '' && !preg_match('/^[a-z0-9][a-z0-9.-]*$/', $newDomain)) {
+            $error = 'Invalid domain format. Use lowercase letters, numbers, dash, and period only.';
+        } else {
+            // Update project registry
+            $registryDir = project_registry_dir($home);
+            $projectFile = $registryDir . '/' . $name . '.env';
+            if (file_exists($projectFile)) {
+                $content = file_get_contents($projectFile);
+                $domain = $newDomain !== '' ? $newDomain : ($name . '.test');
+                // Update DOMAIN line
+                if (preg_match('/^DOMAIN=/m', $content)) {
+                    $content = preg_replace('/^DOMAIN=.*$/m', 'DOMAIN="' . $domain . '"', $content);
+                } else {
+                    $content .= "\nDOMAIN=\"" . $domain . "\"";
+                }
+                file_put_contents($projectFile, $content);
+
+                // Rebuild nginx config with new domain (repair will detect PHP version automatically)
+                $cmd = $baseEnv . $cli . ' repair ' . escapeshellarg($name) . ' 2>&1';
+                $result = run_sudo_cmd($cmd);
+                $commandLog = $result['output'];
+
+                if ($result['code'] === 0) {
+                    $message = "Domain updated for '$name' to '$domain'.";
+                } else {
+                    $error = "Failed to update domain for '$name'.";
+                }
+            } else {
+                $error = "Project '$name' not found in registry.";
+            }
+        }
+    }
+
     if ($error === '' && $action === 'configure_db') {
         $name = trim($_POST['project_name'] ?? '');
         $actionTarget = $name;
-        if (!preg_match('/^[a-zA-Z0-9_-]+$/', $name)) {
+        if (!preg_match('/^[a-zA-Z0-9._-]+$/', $name)) {
             $error = 'Invalid project name.';
         } else {
             $projectDir = $knownProjects[$name]['path'] ?? (is_dir($sitesDir . '/' . $name) ? $sitesDir . '/' . $name : '');
@@ -1290,6 +1606,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $error = 'Failed to add cron job. Check that crontab is available.';
             }
+        }
+    }
+
+    if ($error === '' && $action === 'open_ide') {
+        $path = trim($_POST['project_path'] ?? '');
+        $ide = trim($_POST['ide_binary'] ?? 'code');
+        if ($path === '' || !is_dir($path)) {
+            $error = 'Invalid project path.';
+        } else {
+            // Run in background and detach
+            $cmd = escapeshellarg($ide) . ' ' . escapeshellarg($path) . ' > /dev/null 2>&1 &';
+            exec($cmd);
+            $message = "Attempted to open project in " . h($ide) . ".";
+        }
+    }
+
+    if ($error === '' && $action === 'install_redis') {
+        $actionTarget = 'redis';
+        $cmd = 'if command -v apt-get >/dev/null; then apt-get update && apt-get install redis-server -y; ' .
+               'elif command -v dnf >/dev/null; then dnf install redis -y; ' .
+               'elif command -v pacman >/dev/null; then pacman -S redis --noconfirm; ' .
+               'else echo "Package manager not supported. Please install redis-server manually."; exit 1; fi';
+        $result = run_sudo_cmd($cmd);
+        $commandLog = $result['output'];
+        if ($result['code'] === 0) {
+            $message = 'Redis installed successfully.';
+        } else {
+            $error = 'Failed to install Redis. ' . $result['output'];
         }
     }
 
@@ -1505,6 +1849,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $result['code'] === 0 ? $message = 'Workspace relation saved.' : $error = 'Failed to save workspace relation.';
         }
     }
+
+    // Handle AJAX-only supervisor_logs action
+    if ($error === '' && $action === 'supervisor_logs') {
+        $projectName = trim($_POST['project_name'] ?? '');
+        if ($projectName !== '' && preg_match('/^[a-zA-Z0-9_-]+$/', $projectName)) {
+            $logs = read_supervisor_worker_log($projectName, 100);
+            header('Content-Type: application/json');
+            echo json_encode([
+                'status' => 'success',
+                'logs' => $logs,
+                'action' => $action,
+                'target' => $projectName
+            ]);
+            exit;
+        } else {
+            header('Content-Type: application/json');
+            echo json_encode([
+                'status' => 'error',
+                'message' => 'Invalid project name.',
+                'logs' => '',
+                'action' => $action
+            ]);
+            exit;
+        }
+    }
+
     if ($action !== '') {
         $status = $error !== '' ? 'error' : 'success';
         $summary = $error !== '' ? $error : ($message !== '' ? $message : 'Action completed.');
@@ -1560,6 +1930,7 @@ foreach ($phpFpmServices as $service) {
 }
 
 $optionalServices = detect_optional_services();
+$availableIdes = detect_ides();
 $activityLogs = read_activity_logs($activityLogFile, 60);
 $latestActivity = $activityLogs[0] ?? null;
 $sudoStatus = sudo_session_status();
@@ -3078,7 +3449,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 <div class="form-grid">
                                     <label>
                                         Project name
-                                        <span class="field-note">This becomes <code>name.test</code>.</span>
+                                        <span class="field-note">This becomes <code>name.test</code> if domain is left empty.</span>
                                         <input type="text" name="project_name" placeholder="e.g. legacy-site" required>
                                     </label>
                                     <label>
@@ -3093,6 +3464,11 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                 <label>
                                     Full path to project root
                                     <input type="text" name="project_path" placeholder="e.g. /var/www/site" required>
+                                </label>
+                                <label>
+                                    Custom domain (optional)
+                                    <span class="field-note">Leave empty to use <code>name.test</code>. Example: <code>api.myapp.local</code></span>
+                                    <input type="text" name="custom_domain" placeholder="e.g. api.myapp.local" pattern="[a-z0-9][a-z0-9.-]*">
                                 </label>
                                 <div class="button-row">
                                     <button class="button-primary" type="submit">Link Laravel Project</button>
@@ -3126,7 +3502,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                     <div class="form-grid">
                                         <label>
                                             Project name
-                                            <span class="field-note">This becomes <code>name.test</code> if the repository is a Laravel app.</span>
+                                            <span class="field-note">This becomes <code>name.test</code> if domain is left empty.</span>
                                             <input type="text" name="project_name" placeholder="e.g. client-portal" required>
                                         </label>
                                         <label>
@@ -3138,6 +3514,11 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             </select>
                                         </label>
                                     </div>
+                                    <label>
+                                        Custom domain (optional)
+                                        <span class="field-note">Leave empty to use <code>name.test</code>. Example: <code>api.myapp.local</code></span>
+                                        <input type="text" name="custom_domain" placeholder="e.g. api.myapp.local" pattern="[a-z0-9][a-z0-9.-]*">
+                                    </label>
                                     <label>
                                         Repository URL
                                         <span class="field-note">Examples: <code>https://github.com/org/repo.git</code> or <code>git@github.com:org/repo.git</code>.</span>
@@ -3501,17 +3882,25 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             </div>
                                             <div class="button-row">
                                                 <span class="status-pill tone-<?= h($svcTone === 'bad' ? 'error' : ($svcTone === 'warn' ? 'warn' : 'ok')) ?>"><?= h($svc['status']) ?></span>
-                                                <form method="post">
-                                                    <input type="hidden" name="service_unit" value="<?= h($svc['unit']) ?>">
-                                                    <?= current_view_input('services') ?>
-                                                    <?php if ($svc['status'] === 'active'): ?>
-                                                        <input type="hidden" name="action" value="optional_service_stop">
-                                                        <button class="button-secondary" type="submit">Stop</button>
-                                                    <?php else: ?>
-                                                        <input type="hidden" name="action" value="optional_service_start">
-                                                        <button class="button-primary" type="submit">Start</button>
-                                                    <?php endif; ?>
-                                                </form>
+                                                <?php if ($svc['installed']): ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="service_unit" value="<?= h($svc['unit']) ?>">
+                                                        <?= current_view_input('services') ?>
+                                                        <?php if ($svc['status'] === 'active'): ?>
+                                                            <input type="hidden" name="action" value="optional_service_stop">
+                                                            <button class="button-secondary" type="submit">Stop</button>
+                                                        <?php else: ?>
+                                                            <input type="hidden" name="action" value="optional_service_start">
+                                                            <button class="button-primary" type="submit">Start</button>
+                                                        <?php endif; ?>
+                                                    </form>
+                                                <?php elseif ($svc['name'] === 'Redis'): ?>
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="install_redis">
+                                                        <?= current_view_input('services') ?>
+                                                        <button class="button-primary" type="submit">Install Redis</button>
+                                                    </form>
+                                                <?php endif; ?>
                                             </div>
                                         </div>
                                     <?php endforeach; ?>
@@ -3575,19 +3964,36 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                 <span class="badge tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
                                             </div>
                                             <div class="project-actions">
+                                                <?php foreach ($availableIdes as $ide): ?>
+                                                    <form method="post" style="display:inline-block;">
+                                                        <input type="hidden" name="action" value="open_ide">
+                                                        <input type="hidden" name="project_path" value="<?= h($ppath) ?>">
+                                                        <input type="hidden" name="ide_binary" value="<?= h($ide['binary']) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <button class="button-secondary" type="submit" title="Open in <?= h($ide['name']) ?>">
+                                                            <i class="<?= h($ide['icon']) ?>"></i>
+                                                        </button>
+                                                    </form>
+                                                <?php endforeach; ?>
                                                 <?php if ($isLaravel): ?>
                                                     <form method="post">
                                                         <input type="hidden" name="action" value="repair">
                                                         <input type="hidden" name="project_name" value="<?= h($pname) ?>">
                                                         <?= current_view_input('projects') ?>
-                                                        <button class="button-secondary" type="submit">Repair</button>
+                                                        <button class="button-secondary" type="submit" title="Repair project configuration">Repair</button>
                                                     </form>
                                                 <?php endif; ?>
-                                                <form method="post" onsubmit="return confirm('Delete project <?= h($pname) ?>?');">
+                                                <form method="post" onsubmit="return confirm('🚫 Unlink project: <?= h($pname) ?>\n\nThis will remove the project from the dashboard and delete its Nginx config, but KEEP all project files on disk.\n\nThe project folder at:\n<?= h($ppath) ?>\n\nwill remain untouched.\n\nAre you sure?');">
+                                                    <input type="hidden" name="action" value="unlink">
+                                                    <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                    <?= current_view_input('projects') ?>
+                                                    <button class="button-secondary" type="submit" title="Remove from dashboard (keep files)" style="border-color: var(--color-warn); color: var(--color-warn);">Unlink</button>
+                                                </form>
+                                                <form method="post" onsubmit="return confirm('⚠️ DELETE project: <?= h($pname) ?>\n\nThis will PERMANENTLY DELETE the project and all its files from:\n<?= h($ppath) ?>\n\nAre you sure?');">
                                                     <input type="hidden" name="action" value="delete">
                                                     <input type="hidden" name="project_name" value="<?= h($pname) ?>">
                                                     <?= current_view_input('projects') ?>
-                                                    <button class="button-danger" type="submit">Delete</button>
+                                                    <button class="button-danger" type="submit" title="Permanently delete project">Delete</button>
                                                 </form>
                                             </div>
                                         </div>
@@ -3600,6 +4006,26 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                         </div>
 
                                         <?php if ($isLaravel): ?>
+                                            <details>
+                                                <summary>Domain configuration</summary>
+                                                <div class="details-body">
+                                                    <form method="post">
+                                                        <input type="hidden" name="action" value="configure_domain">
+                                                        <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                        <?= current_view_input('projects') ?>
+                                                        <label>
+                                                            Custom Domain
+                                                            <span class="field-note">Leave empty to use <code><?= h($pname) ?>.test</code>. Example: <code>api.myapp.local</code></span>
+                                                            <input type="text" name="custom_domain" value="<?= h($projectDomain) ?>" placeholder="e.g. api.myapp.local" pattern="[a-z0-9][a-z0-9.-]*">
+                                                        </label>
+                                                        <div class="button-row">
+                                                            <button class="button-primary" type="submit">Update Domain</button>
+                                                        </div>
+                                                    </form>
+                                                    <p class="helper-text">Changes will update the Nginx config and /etc/hosts automatically.</p>
+                                                </div>
+                                            </details>
+
                                             <details>
                                                 <summary>Database configuration</summary>
                                                 <div class="details-body">
@@ -3659,6 +4085,126 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                         <button class="button-secondary" type="submit">Apply Global DB Settings</button>
                                                     </form>
                                                     <p class="helper-text">This copies the Settings tab database defaults into the project's <code>.env</code>.</p>
+                                                </div>
+                                            </details>
+                                        <?php endif; ?>
+
+                                        <?php if ($isLaravel): ?>
+                                            <?php
+                                            $supervisorStatus = supervisor_worker_status($pname);
+                                            $supervisorTone = match ($supervisorStatus['status']) {
+                                                'running' => 'ok',
+                                                'starting' => 'info',
+                                                'stopped' => 'warn',
+                                                'daemon_stopped' => 'error',
+                                                'no_config' => 'muted',
+                                                'not_installed' => 'muted',
+                                                default => 'warn'
+                                            };
+                                            $supervisorLabel = match ($supervisorStatus['status']) {
+                                                'running' => 'Running',
+                                                'starting' => 'Starting...',
+                                                'stopped' => 'Stopped',
+                                                'daemon_stopped' => 'Daemon Stopped',
+                                                'no_config' => 'Not Configured',
+                                                'not_installed' => 'Supervisor Not Installed',
+                                                default => 'Unknown'
+                                            };
+                                            ?>
+                                            <details>
+                                                <summary>Queue Worker <span class="badge tone-<?= h($supervisorTone) ?>"><?= h($supervisorLabel) ?></span></summary>
+                                                <div class="details-body">
+                                                    <?php if (!$supervisorStatus['installed']): ?>
+                                                        <div class="alert tone-warn" style="margin-bottom: 16px;">
+                                                            <strong>Supervisor is not installed.</strong> Install it to enable automatic queue workers.
+                                                        </div>
+                                                    <?php elseif ($supervisorStatus['status'] === 'daemon_stopped'): ?>
+                                                        <div class="alert tone-error" style="margin-bottom: 16px;">
+                                                            <strong>Supervisor service is not running.</strong><br>
+                                                            Run this command in terminal to start it:<br>
+                                                            <code style="background: var(--surface-strong); padding: 4px 8px; border-radius: 4px; display: inline-block; margin-top: 8px;">sudo systemctl start supervisor</code>
+                                                        </div>
+                                                    <?php elseif (!$supervisorStatus['configured']): ?>
+                                                        <div class="alert tone-info" style="margin-bottom: 16px;">
+                                                            <strong>No queue worker configured.</strong> Run "Repair" on this project to create the worker.
+                                                        </div>
+                                                    <?php else: ?>
+                                                        <div class="service-list" style="margin-bottom: 16px;">
+                                                            <div class="service-item">
+                                                                <div class="service-meta">
+                                                                    <strong>Status</strong>
+                                                                    <span><?= h($supervisorLabel) ?></span>
+                                                                </div>
+                                                                <div class="button-row">
+                                                                    <span class="status-pill tone-<?= h($supervisorTone) ?>"><?= h($supervisorStatus['status']) ?></span>
+                                                                    <?php if ($supervisorStatus['log_exists']): ?>
+                                                                        <span class="helper-text">Log: <?= h(number_format($supervisorStatus['log_size'] / 1024, 1)) ?> KB</span>
+                                                                    <?php endif; ?>
+                                                                </div>
+                                                            </div>
+                                                        </div>
+
+                                                        <div class="button-row" style="margin-bottom: 20px;">
+                                                            <form method="post" style="display: inline-block;">
+                                                                <input type="hidden" name="action" value="supervisor_start">
+                                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                                <?= current_view_input('projects') ?>
+                                                                <button class="button-primary" type="submit" <?= $supervisorStatus['running'] ? 'disabled' : '' ?>>Start</button>
+                                                            </form>
+                                                            <form method="post" style="display: inline-block;">
+                                                                <input type="hidden" name="action" value="supervisor_stop">
+                                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                                <?= current_view_input('projects') ?>
+                                                                <button class="button-secondary" type="submit" <?= !$supervisorStatus['running'] ? 'disabled' : '' ?>>Stop</button>
+                                                            </form>
+                                                            <form method="post" style="display: inline-block;">
+                                                                <input type="hidden" name="action" value="supervisor_restart">
+                                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                                <?= current_view_input('projects') ?>
+                                                                <button class="button-secondary" type="submit">Restart</button>
+                                                            </form>
+                                                            <?php if ($supervisorStatus['log_exists']): ?>
+                                                                <button class="button-secondary" type="button" onclick="showWorkerLogs('<?= h($pname) ?>')">View Logs</button>
+                                                            <?php endif; ?>
+                                                        </div>
+
+                                                        <hr style="border: none; border-top: 1px solid var(--border); margin: 20px 0;">
+
+                                                        <form method="post">
+                                                            <input type="hidden" name="action" value="supervisor_config">
+                                                            <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                            <?= current_view_input('projects') ?>
+                                                            <h4 style="margin-bottom: 12px;">Worker Configuration</h4>
+                                                            <div class="form-grid">
+                                                                <label>
+                                                                    Queues (comma-separated)
+                                                                    <input type="text" name="supervisor_queues" value="<?= h($project['queue_worker_queues'] ?? 'default') ?>" placeholder="default,emails,notifications">
+                                                                </label>
+                                                                <label>
+                                                                    Worker Processes
+                                                                    <input type="number" name="supervisor_numprocs" value="<?= h($project['queue_worker_numprocs'] ?? '1') ?>" min="1" max="10">
+                                                                </label>
+                                                            </div>
+                                                            <div class="form-grid">
+                                                                <label>
+                                                                    Sleep (seconds)
+                                                                    <input type="number" name="supervisor_sleep" value="<?= h($project['queue_worker_sleep'] ?? '3') ?>" min="1" max="60">
+                                                                </label>
+                                                                <label>
+                                                                    Max Tries
+                                                                    <input type="number" name="supervisor_tries" value="<?= h($project['queue_worker_tries'] ?? '3') ?>" min="1" max="10">
+                                                                </label>
+                                                                <label>
+                                                                    Timeout (seconds)
+                                                                    <input type="number" name="supervisor_timeout" value="<?= h($project['queue_worker_timeout'] ?? '90') ?>" min="30" max="3600">
+                                                                </label>
+                                                            </div>
+                                                            <div class="button-row">
+                                                                <button class="button-primary" type="submit">Update Configuration</button>
+                                                            </div>
+                                                            <p class="helper-text">Changes will recreate the Supervisor config and reload the worker.</p>
+                                                        </form>
+                                                    <?php endif; ?>
                                                 </div>
                                             </details>
                                         <?php endif; ?>
@@ -3994,6 +4540,35 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
             }
         }
 
+        // Show queue worker logs in a modal
+        window.showWorkerLogs = function(projectName) {
+            showLoader();
+            var formData = new FormData();
+            formData.append("action", "supervisor_logs");
+            formData.append("project_name", projectName);
+            formData.append("is_ajax", "1");
+
+            fetch(window.location.href, {
+                method: "POST",
+                body: formData,
+                headers: { "X-Requested-With": "XMLHttpRequest" }
+            })
+            .then(response => response.json())
+            .then(data => {
+                hideLoader();
+                var content = '<h4>Worker Logs: ' + projectName + '</h4>' +
+                              '<pre class="code-block" style="max-height: 400px; overflow: auto; background: var(--surface-strong); border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-size: 0.8rem; font-family: ui-monospace, monospace;">' +
+                              (data.logs || 'No logs available.').replace(/</g, '&lt;').replace(/>/g, '&gt;') +
+                              '</pre>';
+                showModal("Queue Worker Logs", content);
+            })
+            .catch(err => {
+                hideLoader();
+                console.error(err);
+                showModal("Error", "Failed to load worker logs.");
+            });
+        };
+
         function refreshCurrentView() {
             // We fetch the current view with the same query params
             fetch(window.location.search ? window.location.search : '?view=dashboard')
@@ -4088,8 +4663,8 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                     formData.append("is_ajax", "1");
 
                     var action = formData.get("action");
-                    var privilegedActions = ['create', 'delete', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop'];
-                    
+                    var privilegedActions = ['create', 'delete', 'unlink', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'supervisor_start', 'supervisor_stop', 'supervisor_restart', 'supervisor_config'];
+
                     if (privilegedActions.indexOf(action) !== -1 && !window.sudoActive && !formData.get("sudo_pass")) {
                          var p = prompt("This action requires sudo privileges. Please enter your password:");
                          if (p === null) {

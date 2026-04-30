@@ -194,13 +194,24 @@ ensure_domain_mapping() {
 create_nginx() {
   local name="$1"
   local php_version="$2"
+  local custom_path="${3:-}"
+  local custom_domain="${4:-}"
+  local domain="${custom_domain:-${name}.test}"
   local socket
   local config
   local project_root
+  local project_dir
+
+  # Read project path from registry if available and no custom path provided
+  if [[ -z "$custom_path" ]] && declare -F get_project_field >/dev/null 2>&1; then
+    project_dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$SITES_DIR/$name")"
+  else
+    project_dir="${custom_path:-$SITES_DIR/$name}"
+  fi
 
   socket="$(get_php_socket "$php_version")"
   config="$(get_nginx_config_path "$name")"
-  project_root="${3:-$SITES_DIR/$name}/public"
+  project_root="$project_dir/public"
 
   ensure_nginx_include_exists
   sudo_cmd mkdir -p "$(dirname "$config")"
@@ -228,11 +239,12 @@ create_nginx() {
   # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
   sudo_cmd sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
   sudo_cmd sed -i "s#PHP_SOCKET#$socket#g" "$config"
+  sudo_cmd sed -i "s/PROJECT_DOMAIN/$domain/g" "$config"
   sudo_cmd sed -i "s/PROJECT/$name/g" "$config"
   # Backward compatibility with old template placeholder.
   sudo_cmd sed -i "s#HOME_PATH#$HOME#g" "$config"
 
-  if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
+  if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT_DOMAIN|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
     echo "Error: unresolved placeholders detected in nginx config: $config"
     exit 1
   fi
@@ -263,7 +275,7 @@ create_nginx() {
     ensure_nginx_include_exists
   fi
 
-  ensure_domain_mapping "$name" "${name}.test"
+  ensure_domain_mapping "$name" "$domain"
 
   sudo_cmd nginx -t
   if ! nginx_loads_path "$config"; then

@@ -114,6 +114,7 @@ clone_project_repo() {
   local repo_url="$2"
   local php_version="$3"
   local token="${4:-}"
+  local custom_domain="${5:-}"
   local dir="$SITES_DIR/$name"
   local output=""
 
@@ -140,7 +141,7 @@ clone_project_repo() {
 
   if [[ -f "$dir/artisan" || -f "$dir/public/index.php" ]]; then
     echo "Laravel-style project detected. Linking it into Laravel Dev..."
-    link_project "$name" "$dir" "$php_version"
+    link_project "$name" "$dir" "$php_version" "$custom_domain"
   else
     echo "Clone completed, but Laravel entry files were not detected."
     echo "The repository was downloaded only and was not linked into Nginx automatically."

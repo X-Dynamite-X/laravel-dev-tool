@@ -180,8 +180,10 @@ resolve_php_binary() {
 create_project() {
   local name="$1"
   local php_version="$2"
+  local custom_domain="${3:-}"
   local dir="$LARAVEL_SITES_DIR/$name"
   local php_bin=""
+  local domain="${custom_domain:-${name}.test}"
 
   if [[ -d "$dir" ]]; then
     echo "Error: Project directory already exists: $dir"
@@ -211,13 +213,22 @@ create_project() {
       "APP_ROLE" "fullstack" \
       "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
       "PROJECT_PATH" "$dir" \
-      "DOMAIN" "${name}.test" \
+      "DOMAIN" "$domain" \
       "PORT" "80" \
       "RUN_COMMAND" "" \
       "INSTALL_COMMAND" "composer create-project laravel/laravel" \
       "EXPOSURE_MODE" "local" \
       "STATUS" "ready" \
       "PUBLIC_URL" ""
+  fi
+
+  # Setup Supervisor queue worker
+  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+    if supervisor_is_installed || ensure_supervisor_installed; then
+      create_supervisor_config "$name" "$dir" "$php_bin"
+      reload_supervisor
+      start_supervisor_worker "$name" || true
+    fi
   fi
 }
 
@@ -252,6 +263,14 @@ delete_project() {
     mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
   fi
 
+  # Remove Supervisor queue worker
+  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+    if supervisor_is_installed; then
+      remove_supervisor_config "$name"
+      reload_supervisor
+    fi
+  fi
+
   sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart || true
 
   if declare -F delete_project_record >/dev/null 2>&1; then
@@ -265,6 +284,11 @@ repair_project() {
   local name="$1"
   local dir="${2:-$SITES_DIR/$name}"
 
+  # Read actual project path from registry if available
+  if declare -F get_project_field >/dev/null 2>&1; then
+    dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
+  fi
+
   if [[ ! -d "$dir" ]]; then
     echo "Error: project not found: $dir"
     exit 1
@@ -273,6 +297,60 @@ repair_project() {
   configure_project_env "$dir" "$name"
   fix_project_permissions "$dir"
   echo "Repaired runtime permissions for: $name"
+}
+
+# Unlink/deregister a project from Laravel Dev without deleting the project files
+unlink_project() {
+  local name="$1"
+  local dir="${2:-$SITES_DIR/$name}"
+  local project_type=""
+  local runtime=""
+
+  if declare -F get_project_field >/dev/null 2>&1; then
+    project_type="$(get_project_field "$name" "PROJECT_TYPE" 2>/dev/null || true)"
+    runtime="$(get_project_field "$name" "RUNTIME" 2>/dev/null || true)"
+    dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
+  fi
+
+  echo "Unlinking project '$name' from Laravel Dev (keeping files at $dir)..."
+
+  # Remove Nginx config
+  if declare -F remove_nginx_site >/dev/null 2>&1; then
+    remove_nginx_site "$name"
+  else
+    sudo_cmd rm -f "/etc/nginx/sites-enabled/$name" "/etc/nginx/sites-enabled/$name.conf" 2>/dev/null || true
+    sudo_cmd rm -f "/etc/nginx/sites-available/$name" "/etc/nginx/sites-available/$name.conf" 2>/dev/null || true
+    sudo_cmd rm -f "/etc/nginx/conf.d/${name}.conf" 2>/dev/null || true
+  fi
+
+  # Remove domain from hosts file
+  local domain="${name}.test"
+  if declare -F get_project_field >/dev/null 2>&1; then
+    domain="$(get_project_field "$name" "DOMAIN" 2>/dev/null || echo "${name}.test")"
+  fi
+  if [[ -f /etc/hosts ]]; then
+    sudo_cmd sed -i "/^127\.0\.0\.1[[:space:]]\+${domain//./\.}$/d" /etc/hosts 2>/dev/null || true
+    # Also remove wildcard subdomains
+    sudo_cmd sed -i "/^127\.0\.0\.1[[:space:]]\+\*.${domain//./\.}$/d" /etc/hosts 2>/dev/null || true
+  fi
+
+  # Remove Supervisor queue worker config
+  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+    if supervisor_is_installed; then
+      remove_supervisor_config "$name"
+      reload_supervisor
+    fi
+  fi
+
+  # Restart nginx
+  sudo_cmd systemctl restart nginx 2>/dev/null || sudo_cmd service nginx restart 2>/dev/null || true
+
+  # Delete project registry record (keep files)
+  if declare -F delete_project_record >/dev/null 2>&1; then
+    delete_project_record "$name"
+  fi
+
+  echo "Project '$name' unlinked successfully. Files remain at: $dir"
 }
 
 # Apply the current global DB settings (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD,
@@ -294,6 +372,8 @@ link_project() {
   local name="$1"
   local path="$2"
   local php_version="${3:-}"
+  local custom_domain="${4:-}"
+  local domain="${custom_domain:-${name}.test}"
 
   if [[ ! -d "$path" ]]; then
     echo "Error: Path does not exist: $path"
@@ -308,7 +388,7 @@ link_project() {
     php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || echo "8.4")"
   fi
 
-  echo "Linking existing project '$name' from '$path'..."
+  echo "Linking existing project '$name' from '$path' with domain '$domain'..."
 
   # Create database if missing
   if declare -F create_database >/dev/null 2>&1; then
@@ -316,11 +396,24 @@ link_project() {
   fi
 
   # Setup Nginx
-  create_nginx "$name" "$php_version" "$path"
+  create_nginx "$name" "$php_version" "$path" "$domain"
 
   # Configure .env and permissions
   configure_project_env "$path" "$name"
   fix_project_permissions "$path"
+
+  # Setup Supervisor queue worker
+  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+    local link_php_bin=""
+    link_php_bin="$(resolve_php_binary "$php_version")"
+    if [[ -n "$link_php_bin" ]]; then
+      if supervisor_is_installed || ensure_supervisor_installed; then
+        create_supervisor_config "$name" "$path" "$link_php_bin"
+        reload_supervisor
+        start_supervisor_worker "$name" || true
+      fi
+    fi
+  fi
 
   if declare -F write_project_record >/dev/null 2>&1; then
     write_project_record "$name" \
@@ -329,7 +422,7 @@ link_project() {
       "APP_ROLE" "fullstack" \
       "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
       "PROJECT_PATH" "$path" \
-      "DOMAIN" "${name}.test" \
+      "DOMAIN" "$domain" \
       "PORT" "80" \
       "RUN_COMMAND" "" \
       "INSTALL_COMMAND" "composer install" \
