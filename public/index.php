@@ -118,7 +118,7 @@ function view_for_action(string $action): string
         'git_clone', 'git_fetch', 'git_pull', 'git_push', 'git_run', 'git_commit' => 'git',
         'link' => 'link',
         'workspace_link' => 'link',
-        'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh' => 'services',
+        'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh', 'supervisor_service_toggle' => 'services',
         'save_settings' => 'settings',
         'configure_db', 'apply_global_db', 'add_cron', 'remove_cron', 'repair', 'delete', 'unlink', 'start_project', 'stop_project', 'restart_project', 'expose_project' => 'projects',
         default => 'dashboard',
@@ -1139,7 +1139,7 @@ $currentView = normalize_view($_GET['view'] ?? 'dashboard');
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = trim((string)($_POST['action'] ?? ''));
     $currentView = normalize_view($_POST['return_view'] ?? view_for_action($action));
-    $needsSudo = in_array($action, ['create', 'delete', 'unlink', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh', 'install_redis', 'supervisor_start', 'supervisor_stop', 'supervisor_restart', 'supervisor_config'], true);
+    $needsSudo = in_array($action, ['create', 'delete', 'unlink', 'repair', 'services_start', 'services_stop', 'optional_service_start', 'optional_service_stop', 'sudo_refresh', 'install_redis', 'supervisor_start', 'supervisor_stop', 'supervisor_restart', 'supervisor_config', 'supervisor_service_toggle'], true);
 
     $sudoPass = $_POST['sudo_pass'] ?? '';
     if ($needsSudo && $sudoPass !== '') {
@@ -1221,6 +1221,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
                 $message = "Project '$name' repaired.";
+
+                // Ensure supervisor config is created/updated for the project
+                $projectPath = $knownProjects[$name]['path'] ?? (is_dir($sitesDir . '/' . $name) ? $sitesDir . '/' . $name : '');
+                $commandLog .= "\nDebug: Project path = {$projectPath}";
+                $commandLog .= "\nDebug: Supervisor installed = " . (supervisor_is_installed() ? 'yes' : 'no');
+                $commandLog .= "\nDebug: Artisan exists = " . (file_exists($projectPath . '/artisan') ? 'yes' : 'no');
+
+                if (supervisor_is_installed() && $projectPath !== '' && file_exists($projectPath . '/artisan')) {
+                    // Detect PHP version from nginx config or use default
+                    $phpVersion = $defaultPhpVersion;
+                    $nginxConf = @file_get_contents('/etc/nginx/sites-available/' . $name);
+                    if ($nginxConf && preg_match('/php(\d+\.\d+)-fpm/', $nginxConf, $m)) {
+                        $phpVersion = $m[1];
+                    }
+
+                    $bashCmd = "bash -c '. {$baseDir}/core/AuthManager.sh && . {$baseDir}/core/SupervisorManager.sh && create_supervisor_config " .
+                               escapeshellarg($name) . " " . escapeshellarg($projectPath) . " " . escapeshellarg("php{$phpVersion}") . "' 2>&1";
+                    $commandLog .= "\nDebug: Bash command = {$bashCmd}";
+                    $svResult = run_sudo_cmd($bashCmd);
+                    $commandLog .= "\nDebug: Supervisor result code = {$svResult['code']}, output = {$svResult['output']}";
+                    if ($svResult['code'] === 0) {
+                        run_sudo_cmd('sudo supervisorctl reread && sudo supervisorctl update');
+                        $message .= " Queue worker configured.";
+                    } else {
+                        $error = "Failed to configure queue worker: " . $svResult['output'];
+                    }
+                } else {
+                    if (!supervisor_is_installed()) {
+                        $commandLog .= "\nDebug: Supervisor not installed on system";
+                    } elseif ($projectPath === '') {
+                        $commandLog .= "\nDebug: Project path not found";
+                    } elseif (!file_exists($projectPath . '/artisan')) {
+                        $commandLog .= "\nDebug: artisan file not found at {$projectPath}/artisan";
+                    }
+                }
             } else {
                 $error = "Repair failed for '$name'.";
             }
@@ -1239,6 +1274,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $result = run_sudo_cmd($cli . ' stop');
         $commandLog = $result['output'];
         $result['code'] === 0 ? $message = 'Services stopped.' : $error = 'Failed to stop services.';
+    }
+
+    if ($error === '' && $action === 'supervisor_service_toggle') {
+        $actionTarget = 'supervisor-daemon';
+        $svStatus = service_status('supervisor');
+        if ($svStatus === 'active') {
+            $result = run_sudo_cmd('systemctl stop supervisor');
+            $result['code'] === 0 ? $message = 'Supervisor service stopped.' : $error = 'Failed to stop supervisor: ' . $result['output'];
+        } else {
+            $result = run_sudo_cmd('systemctl start supervisor');
+            $result['code'] === 0 ? $message = 'Supervisor service started.' : $error = 'Failed to start supervisor: ' . $result['output'];
+        }
+        $commandLog = $result['output'];
     }
 
     if ($error === '' && str_starts_with($action, 'supervisor_')) {
@@ -1329,9 +1377,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $phpVersion = $m[1];
                         }
 
-                        $bashCmd = "source {$baseDir}/core/SupervisorManager.sh && " .
-                                   "create_supervisor_config " . escapeshellarg($projectName) . " " .
-                                   escapeshellarg($projectPath) . " " . escapeshellarg("php{$phpVersion}");
+                        $bashCmd = "bash -c '. {$baseDir}/core/AuthManager.sh && . {$baseDir}/core/SupervisorManager.sh && create_supervisor_config " .
+                                   escapeshellarg($projectName) . " " . escapeshellarg($projectPath) . " " . escapeshellarg("php{$phpVersion}") . "' 2>&1";
 
                         $result = run_sudo_cmd($bashCmd);
                         $commandLog = $result['output'];
@@ -1368,6 +1415,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $commandLog = $result['output'];
             if ($result['code'] === 0) {
                 $message = "Project '$name' linked successfully from $path.";
+
+                // Ensure supervisor config is created for the linked project
+                if (supervisor_is_installed() && file_exists($path . '/artisan')) {
+                    $bashCmd = "bash -c '. {$baseDir}/core/AuthManager.sh && . {$baseDir}/core/SupervisorManager.sh && create_supervisor_config " .
+                               escapeshellarg($name) . " " . escapeshellarg($path) . " " . escapeshellarg("php{$phpVersion}") . "' 2>&1";
+                    $svResult = run_sudo_cmd($bashCmd);
+                    if ($svResult['code'] === 0) {
+                        run_sudo_cmd('sudo supervisorctl reread && sudo supervisorctl update');
+                        $message .= " Queue worker configured.";
+                    }
+                }
             } else {
                 $error = "Linking failed for '$name'.";
             }
@@ -1408,6 +1466,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $commandLog = redact_sensitive_text(sanitize_git_text($result['output']), $secretsToRedact);
             if ($result['code'] === 0) {
                 $message = "Repository cloned into '$name' successfully.";
+
+                // Ensure supervisor config is created for the cloned project
+                $clonedPath = $sitesDir . '/' . $name;
+                if (supervisor_is_installed() && file_exists($clonedPath . '/artisan')) {
+                    $bashCmd = "bash -c '. {$baseDir}/core/AuthManager.sh && . {$baseDir}/core/SupervisorManager.sh && create_supervisor_config " .
+                               escapeshellarg($name) . " " . escapeshellarg($clonedPath) . " " . escapeshellarg("php{$phpVersion}") . "' 2>&1";
+                    $svResult = run_sudo_cmd($bashCmd);
+                    if ($svResult['code'] === 0) {
+                        run_sudo_cmd('sudo supervisorctl reread && sudo supervisorctl update');
+                        $message .= " Queue worker configured.";
+                    }
+                }
             } else {
                 $error = "Clone failed for '$name'.";
             }
@@ -1565,8 +1635,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($unitErr !== '') {
                 $error = $unitErr;
             } else {
+                // Special handling for Redis to fix common issues
+                if ($unit === 'redis-server') {
+                    $commandLog .= "\n[Redis] Preparing system for Redis...";
+                    // Fix memory overcommit setting
+                    $memResult = run_sudo_cmd('sysctl vm.overcommit_memory=1');
+                    $commandLog .= "\n[Redis] Memory overcommit: " . ($memResult['code'] === 0 ? 'OK' : 'Failed');
+                    // Fix Redis directory permissions
+                    run_sudo_cmd('mkdir -p /var/lib/redis');
+                    run_sudo_cmd('chown redis:redis /var/lib/redis 2>/dev/null || true');
+                    run_sudo_cmd('chmod 755 /var/lib/redis 2>/dev/null || true');
+                    // Fix log directory permissions (critical!)
+                    run_sudo_cmd('mkdir -p /var/log/redis');
+                    run_sudo_cmd('chown redis:redis /var/log/redis 2>/dev/null || true');
+                    run_sudo_cmd('chmod 755 /var/log/redis 2>/dev/null || true');
+                    // Fix log file - must be in /var/log/redis/ to match systemd ReadWritePaths
+                    run_sudo_cmd('touch /var/log/redis/redis-server.log 2>/dev/null || true');
+                    run_sudo_cmd('chown redis:redis /var/log/redis/redis-server.log 2>/dev/null || true');
+                    run_sudo_cmd('chmod 644 /var/log/redis/redis-server.log 2>/dev/null || true');
+                    // Update Redis config to use correct log path
+                    run_sudo_cmd('sed -i "s|^logfile .*|logfile /var/log/redis/redis-server.log|" /etc/redis/redis.conf');
+                    $commandLog .= "\n[Redis] Updated log path in config";
+                    // Fix config file permissions
+                    run_sudo_cmd('chmod 644 /etc/redis/redis.conf 2>/dev/null || true');
+                    run_sudo_cmd('chown redis:redis /etc/redis/redis.conf 2>/dev/null || true');
+                    // Reset failed state
+                    run_sudo_cmd('systemctl reset-failed redis-server 2>/dev/null || true');
+                    $commandLog .= "\n[Redis] Permissions fixed, starting service...";
+                }
                 $result = run_sudo_cmd('systemctl start ' . escapeshellarg($unit));
-                $commandLog = $result['output'];
+                $commandLog .= "\n" . $result['output'];
                 $result['code'] === 0
                     ? $message = "Service '$unit' started."
                     : $error = "Failed to start '$unit': " . $result['output'];
@@ -1920,9 +2018,11 @@ ksort($projects);
 
 
 $mysqlUnit = service_status('mysql') !== 'unknown' ? 'mysql' : 'mariadb';
+$supervisorStatus = supervisor_is_installed() ? service_status('supervisor') : 'not_installed';
 $services = [
     'nginx' => service_status('nginx'),
     $mysqlUnit => service_status($mysqlUnit),
+    'supervisor' => $supervisorStatus,
 ];
 
 foreach ($phpFpmServices as $service) {
@@ -3808,7 +3908,18 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             <strong><?= h($svcName) ?></strong>
                                             <span><?= h(status_label($svcStatus)) ?></span>
                                         </div>
-                                        <span class="status-pill tone-<?= h($svcTone === 'bad' ? 'error' : ($svcTone === 'warn' ? 'warn' : 'ok')) ?>"><?= h($svcStatus) ?></span>
+                                        <div class="button-row" style="gap: 8px;">
+                                            <span class="status-pill tone-<?= h($svcTone === 'bad' ? 'error' : ($svcTone === 'warn' ? 'warn' : 'ok')) ?>"><?= h($svcStatus) ?></span>
+                                            <?php if ($svcName === 'supervisor' && $svcStatus !== 'not_installed' && $svcStatus !== 'unknown'): ?>
+                                                <form method="post" style="display: inline-block; margin: 0;">
+                                                    <input type="hidden" name="action" value="supervisor_service_toggle">
+                                                    <?= current_view_input('services') ?>
+                                                    <button type="submit" class="button-secondary" style="padding: 4px 12px; font-size: 12px;">
+                                                        <?= $svcStatus === 'active' ? 'Stop' : 'Start' ?>
+                                                    </button>
+                                                </form>
+                                            <?php endif; ?>
+                                        </div>
                                     </div>
                                 <?php endforeach; ?>
                             </div>
@@ -3951,6 +4062,31 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                         default => 'info'
                                     };
                                     ?>
+                                    <?php
+                                    $supervisorStatus = $isLaravel ? supervisor_worker_status($pname) : null;
+                                    $supervisorTone = '';
+                                    $supervisorLabel = '';
+                                    if ($isLaravel && $supervisorStatus) {
+                                        $supervisorTone = match ($supervisorStatus['status']) {
+                                            'running' => 'ok',
+                                            'starting' => 'info',
+                                            'stopped' => 'warn',
+                                            'daemon_stopped' => 'error',
+                                            'no_config' => 'muted',
+                                            'not_installed' => 'muted',
+                                            default => 'warn'
+                                        };
+                                        $supervisorLabel = match ($supervisorStatus['status']) {
+                                            'running' => 'Worker Running',
+                                            'starting' => 'Worker Starting...',
+                                            'stopped' => 'Worker Stopped',
+                                            'daemon_stopped' => 'Supervisor Down',
+                                            'no_config' => 'Worker Not Configured',
+                                            'not_installed' => 'Supervisor Not Installed',
+                                            default => 'Worker Unknown'
+                                        };
+                                    }
+                                    ?>
                                     <article
                                         class="project-card git-card"
                                         data-project-search="<?= h(strtolower($pname . ' ' . $ppath . ' ' . $projectDomain)) ?>"
@@ -3961,7 +4097,25 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                                     <a href="http://<?= rawurlencode($projectDomain) ?>" target="_blank" rel="noreferrer"><?= h($pname) ?></a>
                                                 </div>
                                                 <div class="project-meta"><?= h($ppath) ?></div>
-                                                <span class="badge tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
+                                                <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px;">
+                                                    <span class="badge tone-<?= h($projectTone) ?>"><?= h($projectStatus) ?></span>
+                                                    <?php if ($isLaravel && $supervisorStatus): ?>
+                                                        <span class="badge tone-<?= h($supervisorTone) ?>" title="Queue Worker Status: <?= h($supervisorStatus['status']) ?>">
+                                                            <i class="devicon-supervisor-plain" style="font-size: 10px; margin-right: 4px;"></i>
+                                                            <?= h($supervisorLabel) ?>
+                                                        </span>
+                                                        <?php if ($supervisorStatus['configured']): ?>
+                                                            <form method="post" style="display: inline-block; margin: 0;">
+                                                                <input type="hidden" name="action" value="<?= $supervisorStatus['running'] ? 'supervisor_stop' : 'supervisor_start' ?>">
+                                                                <input type="hidden" name="project_name" value="<?= h($pname) ?>">
+                                                                <?= current_view_input('projects') ?>
+                                                                <button type="submit" class="badge tone-<?= $supervisorStatus['running'] ? 'warn' : 'ok' ?>" style="cursor: pointer; border: none; font-size: 11px; padding: 2px 8px;">
+                                                                    <?= $supervisorStatus['running'] ? '⏹ Stop' : '▶ Start' ?>
+                                                                </button>
+                                                            </form>
+                                                        <?php endif; ?>
+                                                    <?php endif; ?>
+                                                </div>
                                             </div>
                                             <div class="project-actions">
                                                 <?php foreach ($availableIdes as $ide): ?>
@@ -4089,28 +4243,7 @@ $lastActionTone = is_array($latestActivity) ? (($latestActivity['status'] ?? 'in
                                             </details>
                                         <?php endif; ?>
 
-                                        <?php if ($isLaravel): ?>
-                                            <?php
-                                            $supervisorStatus = supervisor_worker_status($pname);
-                                            $supervisorTone = match ($supervisorStatus['status']) {
-                                                'running' => 'ok',
-                                                'starting' => 'info',
-                                                'stopped' => 'warn',
-                                                'daemon_stopped' => 'error',
-                                                'no_config' => 'muted',
-                                                'not_installed' => 'muted',
-                                                default => 'warn'
-                                            };
-                                            $supervisorLabel = match ($supervisorStatus['status']) {
-                                                'running' => 'Running',
-                                                'starting' => 'Starting...',
-                                                'stopped' => 'Stopped',
-                                                'daemon_stopped' => 'Daemon Stopped',
-                                                'no_config' => 'Not Configured',
-                                                'not_installed' => 'Supervisor Not Installed',
-                                                default => 'Unknown'
-                                            };
-                                            ?>
+                                        <?php if ($isLaravel && $supervisorStatus): ?>
                                             <details>
                                                 <summary>Queue Worker <span class="badge tone-<?= h($supervisorTone) ?>"><?= h($supervisorLabel) ?></span></summary>
                                                 <div class="details-body">
