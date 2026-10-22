@@ -228,10 +228,12 @@ def nginx_sites():
             php = re.search(r"php(\d+\.\d+)-fpm\.sock", text)
             names = re.search(r"^\s*server_name\s+([^;]+);", text, re.M)
             root = re.search(r"^\s*root\s+([^;]+);", text, re.M)
+            ssl = bool(re.search(r"^\s*listen\s+[^;]*443\s+ssl", text, re.M))
             info = {
                 "php": php.group(1) if php else "",
                 "domain": names.group(1).split()[0].lower() if names else "",
                 "root": root.group(1).strip() if root else "",
+                "ssl": ssl,
             }
             index["file"][conf.name.removesuffix(".conf")] = info
             if info["domain"]:
@@ -277,7 +279,7 @@ def list_sites():
         conf = nginx_lookup(nginx, name, domain, path) or {}
         raw_type = record.get("PROJECT_TYPE") or "laravel"
         kind = raw_type if raw_type in ("laravel", *apps.APP_TYPES) else "node"  # e.g. nest, express
-        site = site_entry(name, path, domain, True, workers, conf.get("php", ""), kind)
+        site = site_entry(name, path, domain, True, workers, conf.get("php", ""), kind, bool(conf.get("ssl")))
         site["type_label"] = apps.TYPE_LABELS.get(raw_type, raw_type.capitalize())
         if site["type"] != "laravel":
             site.update(app_state(name, path, site["type"], record))
@@ -293,14 +295,15 @@ def list_sites():
             # A Laravel folder nginx already serves (set up by an older version) counts as linked.
             conf = nginx_lookup(nginx, child.name, f"{child.name.lower()}.test", str(child)) if kind == "laravel" else None
             domain = conf["domain"] if conf and conf["domain"] else f"{child.name.lower()}.test"
-            sites.append(site_entry(child.name, str(child), domain, bool(conf), workers, (conf or {}).get("php", ""), kind))
+            sites.append(site_entry(child.name, str(child), domain, bool(conf), workers, (conf or {}).get("php", ""), kind, bool((conf or {}).get("ssl"))))
 
     sites.sort(key=lambda site: (not site["linked"], site["name"].lower()))
     return sites
 
 
-def site_entry(name, path, domain, linked, workers, php="", kind="laravel"):
+def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=False):
     exists = Path(path).is_dir()
+    scheme = "https" if ssl else "http"
     return {
         "type": kind,
         "type_label": apps.TYPE_LABELS.get(kind, kind.capitalize()),
@@ -308,7 +311,8 @@ def site_entry(name, path, domain, linked, workers, php="", kind="laravel"):
         "path": path,
         "display_path": path.replace(str(HOME), "~", 1),
         "domain": domain,
-        "url": f"http://{domain}",
+        "url": f"{scheme}://{domain}",
+        "ssl": ssl,
         "linked": linked,
         "exists": exists,
         "php": php,
@@ -636,7 +640,7 @@ def build_action(action, p):
             raise ValueError("manage.py is only for Django projects")
         return f"{' '.join(argv)} · {site['name']}", ["bash", "-c", apps.NODE_PRELUDE + 'exec "$@"', "ld", *argv], path, site["name"]
 
-    if action in ("repair", "unlink", "delete", "diagnose", "worker-setup"):
+    if action in ("repair", "secure", "unlink", "delete", "diagnose", "worker-setup"):
         name = require(NAME_RE, p.get("name"), "site name")
         if action in ("unlink", "delete"):
             site = next((s for s in list_sites() if s["name"] == name), None)

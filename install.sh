@@ -55,6 +55,9 @@ install_dependencies() {
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_pkgs[@]}"
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this apt repository."
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this apt repository."
+      # Local HTTPS (trusted *.test certificates).
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mkcert libnss3-tools openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert/libnss3-tools unavailable; HTTPS will use self-signed certificates."
       if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.1
       elif apt-cache show gir1.2-webkit2-4.0 >/dev/null 2>&1; then
@@ -82,6 +85,8 @@ install_dependencies() {
       sudo pacman -S --noconfirm --needed "${pacman_pkgs[@]}"
       sudo pacman -S --noconfirm --needed phpmyadmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this pacman repository."
       sudo pacman -S --noconfirm --needed cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this pacman repository."
+      sudo pacman -S --noconfirm --needed mkcert nss openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert unavailable; HTTPS will use self-signed certificates."
       if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
         sudo ln -sf "$(command -v python)" /usr/local/bin/python3
       fi
@@ -98,6 +103,8 @@ install_dependencies() {
       sudo dnf install -y "${dnf_pkgs[@]}" || sudo dnf install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
       sudo dnf install -y phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this dnf repository."
       sudo dnf install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this dnf repository."
+      sudo dnf install -y mkcert nss-tools openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert unavailable; HTTPS will use self-signed certificates."
       ;;
     yum)
       local yum_pkgs=(
@@ -111,6 +118,8 @@ install_dependencies() {
       sudo yum install -y "${yum_pkgs[@]}" || sudo yum install -y bash sudo nginx mariadb-server php php-cli php-fpm composer python3
       sudo yum install -y phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this yum repository."
       sudo yum install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this yum repository."
+      sudo yum install -y mkcert nss-tools openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert unavailable; HTTPS will use self-signed certificates."
       ;;
     zypper)
       local zypper_pkgs=(
@@ -125,6 +134,8 @@ install_dependencies() {
       sudo zypper --non-interactive install --no-recommends "${zypper_pkgs[@]}" || sudo zypper --non-interactive install nginx mariadb php8 php8-fpm composer python3
       sudo zypper --non-interactive install phpMyAdmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this zypper repository."
       sudo zypper --non-interactive install cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this zypper repository."
+      sudo zypper --non-interactive install mkcert mozilla-nss-tools openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert unavailable; HTTPS will use self-signed certificates."
       ;;
   esac
 }

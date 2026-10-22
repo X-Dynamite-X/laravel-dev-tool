@@ -9,6 +9,7 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   refresh: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   play: '<path d="m7 4 13 8-13 8z"/>',
   stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -445,6 +446,8 @@ function overviewTab(site) {
       <h3>${icon("wrench")}Maintenance</h3>
       <div class="row-item"><div><b>Repair</b><small>Rewrite Nginx config, fix permissions and .env.</small></div>
         <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
+      <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
+        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
       <div class="row-item"><div><b>Diagnose</b><small>Check folder, Nginx, hosts entry and HTTP response.</small></div>
         <button class="btn sm" data-action="diagnose">${icon("pulse")}Diagnose</button></div>
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files and database stay.</small></div>
@@ -526,6 +529,8 @@ function appOverviewTab(site) {
       <h3>${icon("wrench")}Maintenance</h3>
       <div class="row-item"><div><b>Repair</b><small>Rewrite the nginx proxy and the .test domain.</small></div>
         <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
+      <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
+        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files stay.</small></div>
         <button class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
       <div class="row-item"><div><b>Delete</b><small>Removes the folder and config. Cannot be undone.</small></div>

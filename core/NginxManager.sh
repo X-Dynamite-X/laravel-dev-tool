@@ -153,12 +153,131 @@ detect_project_php_version() {
     return 0
   fi
 
-  if command -v php >/dev/null 2>&1; then
-    php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;'
+  default_php_version
+}
+
+SSL_CERT_DIR="/etc/nginx/ssl/laravel-dev"
+SSL_CERT_FILE=""
+SSL_KEY_FILE=""
+
+desktop_user() {
+  echo "${SUDO_USER:-${USER:-$(id -un)}}"
+}
+
+desktop_user_home() {
+  local user home_dir=""
+  user="$(desktop_user)"
+  home_dir="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+  echo "${home_dir:-$HOME}"
+}
+
+run_as_desktop_user() {
+  local user home_dir
+  user="$(desktop_user)"
+  home_dir="$(desktop_user_home)"
+  if [[ "$(id -u)" -eq 0 && "$user" != "root" ]]; then
+    sudo -u "$user" env HOME="$home_dir" "$@"
+  else
+    env HOME="$home_dir" "$@"
+  fi
+}
+
+ensure_local_ca_trusted() {
+  local force="${1:-0}"
+  if ! command -v mkcert >/dev/null 2>&1; then
     return 0
   fi
 
-  default_php_version
+  local ca_root=""
+  ca_root="$(run_as_desktop_user mkcert -CAROOT 2>/dev/null || true)"
+  if [[ -z "$ca_root" ]]; then
+    return 0
+  fi
+
+  # Install into browser NSS stores (Chrome/Brave/Firefox) as the desktop user
+  # without invoking mkcert's internal sudo prompt.
+  if [[ "$force" == "1" || ! -f "$ca_root/rootCA.pem" || ! -f "$ca_root/.laravel-dev-nss" ]]; then
+    if run_as_desktop_user env TRUST_STORES=nss mkcert -install >/dev/null 2>&1; then
+      run_as_desktop_user touch "$ca_root/.laravel-dev-nss" 2>/dev/null || true
+    fi
+  fi
+
+  # Ensure rootCA.pem exists even if NSS tools were not present.
+  if [[ ! -f "$ca_root/rootCA.pem" ]]; then
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    chmod 755 "$tmp_dir"
+    run_as_desktop_user mkcert -cert-file "$tmp_dir/c.pem" -key-file "$tmp_dir/k.pem" localhost >/dev/null 2>&1 || true
+    rm -rf "$tmp_dir"
+  fi
+
+  [[ -f "$ca_root/rootCA.pem" ]] || return 0
+
+  # Install into the system CA store via sudo_cmd (supports GUI askpass).
+  if command -v update-ca-certificates >/dev/null 2>&1 && [[ -d /usr/local/share/ca-certificates ]]; then
+    local sys_crt="/usr/local/share/ca-certificates/laravel-dev-mkcert-rootCA.crt"
+    if [[ "$force" == "1" ]] || ! cmp -s "$ca_root/rootCA.pem" "$sys_crt" 2>/dev/null; then
+      sudo_cmd cp "$ca_root/rootCA.pem" "$sys_crt"
+      sudo_cmd chmod 644 "$sys_crt"
+      sudo_cmd update-ca-certificates >/dev/null 2>&1 || true
+    fi
+  elif command -v trust >/dev/null 2>&1 && [[ -d /etc/ca-certificates/trust-source/anchors ]]; then
+    local arch_crt="/etc/ca-certificates/trust-source/anchors/laravel-dev-mkcert-rootCA.crt"
+    if [[ "$force" == "1" ]] || ! cmp -s "$ca_root/rootCA.pem" "$arch_crt" 2>/dev/null; then
+      sudo_cmd cp "$ca_root/rootCA.pem" "$arch_crt"
+      sudo_cmd chmod 644 "$arch_crt"
+      sudo_cmd trust extract-compat >/dev/null 2>&1 || true
+    fi
+  elif command -v update-ca-trust >/dev/null 2>&1 && [[ -d /etc/pki/ca-trust/source/anchors ]]; then
+    local rhel_crt="/etc/pki/ca-trust/source/anchors/laravel-dev-mkcert-rootCA.pem"
+    if [[ "$force" == "1" ]] || ! cmp -s "$ca_root/rootCA.pem" "$rhel_crt" 2>/dev/null; then
+      sudo_cmd cp "$ca_root/rootCA.pem" "$rhel_crt"
+      sudo_cmd chmod 644 "$rhel_crt"
+      sudo_cmd update-ca-trust extract >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+ensure_domain_ssl() {
+  local domain="$1"
+  local force="${2:-0}"
+  SSL_CERT_FILE="$SSL_CERT_DIR/${domain}.pem"
+  SSL_KEY_FILE="$SSL_CERT_DIR/${domain}-key.pem"
+
+  # Trust the CA once (no-op when already trusted); forcing a certificate
+  # renewal shouldn't re-run the whole system trust-store update.
+  ensure_local_ca_trusted 0
+
+  if [[ "$force" != "1" && -s "$SSL_CERT_FILE" && -s "$SSL_KEY_FILE" ]]; then
+    return 0
+  fi
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  chmod 755 "$tmp_dir"
+
+  if command -v mkcert >/dev/null 2>&1; then
+    run_as_desktop_user mkcert \
+      -cert-file "$tmp_dir/cert.pem" \
+      -key-file "$tmp_dir/key.pem" \
+      "$domain" "*.$domain" localhost 127.0.0.1 ::1 >/dev/null 2>&1 || true
+  fi
+
+  if [[ ! -s "$tmp_dir/cert.pem" || ! -s "$tmp_dir/key.pem" ]]; then
+    openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
+      -subj "/CN=${domain}" \
+      -addext "subjectAltName=DNS:${domain},DNS:*.${domain},DNS:localhost,IP:127.0.0.1" \
+      -keyout "$tmp_dir/key.pem" \
+      -out "$tmp_dir/cert.pem" >/dev/null 2>&1
+  fi
+
+  sudo_cmd mkdir -p "$SSL_CERT_DIR"
+  sudo_cmd cp "$tmp_dir/cert.pem" "$SSL_CERT_FILE"
+  sudo_cmd cp "$tmp_dir/key.pem" "$SSL_KEY_FILE"
+  sudo_cmd chmod 644 "$SSL_CERT_FILE"
+  sudo_cmd chmod 600 "$SSL_KEY_FILE"
+  rm -rf "$tmp_dir"
+  echo "SSL: https://$domain ready"
 }
 
 ensure_domain_mapping() {
@@ -271,6 +390,10 @@ activate_nginx_site() {
   local config="$2"
   local domain="$3"
 
+  ensure_domain_ssl "$domain" "${FORCE_SSL_RENEW:-0}"
+  sudo_cmd sed -i "s#SSL_CERT#$SSL_CERT_FILE#g" "$config"
+  sudo_cmd sed -i "s#SSL_KEY#$SSL_KEY_FILE#g" "$config"
+
   # ── Symlink: sites-available → sites-enabled ──────────────────────────
   # When the sites-available/sites-enabled layout is present (Debian/Ubuntu),
   # ensure sites-enabled exists and the symlink is always created/updated.
@@ -305,6 +428,33 @@ activate_nginx_site() {
     || sudo_cmd systemctl restart nginx 2>/dev/null \
     || sudo_cmd service nginx reload 2>/dev/null \
     || sudo_cmd service nginx restart
+}
+
+secure_project() {
+  local name="$1"
+  local project_type=""
+  if declare -F get_project_field >/dev/null 2>&1; then
+    project_type="$(get_project_field "$name" "PROJECT_TYPE" 2>/dev/null || true)"
+  fi
+
+  FORCE_SSL_RENEW=1
+  if [[ -n "$project_type" && "$project_type" != "laravel" ]]; then
+    repair_app "$name"
+  else
+    local php_version
+    php_version="$(detect_project_php_version "$name")"
+    create_nginx "$name" "$php_version"
+  fi
+  FORCE_SSL_RENEW=0
+}
+
+secure_all_projects() {
+  ensure_local_ca_trusted 1
+  local name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    secure_project "$name" || true
+  done < <(list_registered_project_names | sort -u)
 }
 
 

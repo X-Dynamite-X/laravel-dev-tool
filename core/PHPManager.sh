@@ -68,6 +68,23 @@ list_php_fpm_services() {
 }
 
 default_php_version() {
+  local v
+  local best=""
+  # Prefer the newest PHP version that has mbstring extension installed and working
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    if command -v "php${v}" >/dev/null 2>&1; then
+      if "php${v}" -m 2>/dev/null | grep -qi 'mbstring'; then
+        best="$v"
+      fi
+    fi
+  done < <(list_available_php_versions)
+
+  if [[ -n "$best" ]]; then
+    echo "$best"
+    return 0
+  fi
+
   list_available_php_versions | tail -n1
 }
 

@@ -6,15 +6,73 @@ update_env_key() {
   local env_file="$1"
   local key="$2"
   local value="$3"
+  local tmp
 
-  # Remove all duplicates, then append a single canonical value.
-  sed -i "/^${key}=.*/d" "$env_file"
-  echo "${key}=${value}" >>"$env_file"
+  # Replace the first occurrence in place (keeps the file's ordering and
+  # comments), drop later duplicates, and append only when the key is missing.
+  # Values go through ENVIRON so passwords containing / & or \ stay intact.
+  tmp="$(mktemp)"
+  ENV_KEY="$key" ENV_VALUE="$value" awk '
+    BEGIN { key = ENVIRON["ENV_KEY"]; value = ENVIRON["ENV_VALUE"]; done = 0 }
+    index($0, key "=") == 1 {
+      if (!done) { print key "=" value; done = 1 }
+      next
+    }
+    { print }
+    END { if (!done) print key "=" value }
+  ' "$env_file" >"$tmp"
+  cat "$tmp" >"$env_file"
+  rm -f "$tmp"
 }
 
+# Print the current (unquoted) value of KEY from an .env file.
+get_env_key() {
+  local env_file="$1"
+  local key="$2"
+  [[ -f "$env_file" ]] || return 0
+  ENV_KEY="$key" awk '
+    BEGIN { key = ENVIRON["ENV_KEY"] }
+    index($0, key "=") == 1 {
+      v = substr($0, length(key) + 2)
+      gsub(/^["\047]|["\047]$/, "", v)
+      print v
+      exit
+    }
+  ' "$env_file"
+}
+
+project_env_domain() {
+  local name="$1"
+  local domain=""
+  if declare -F get_project_field >/dev/null 2>&1; then
+    domain="$(get_project_field "$name" "DOMAIN" 2>/dev/null || true)"
+  fi
+  echo "${domain:-${name}.test}"
+}
+
+# Database name a project should use: an existing project keeps the
+# DB_DATABASE it already has, a fresh one is named after the project.
+project_database_name() {
+  local dir="$1"
+  local name="$2"
+  local current="" connection=""
+  current="$(get_env_key "$dir/.env" "DB_DATABASE")"
+  connection="$(get_env_key "$dir/.env" "DB_CONNECTION")"
+  if [[ -n "$current" && "$connection" != "sqlite" && "$current" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "$current"
+  else
+    echo "$name"
+  fi
+}
+
+# configure_project_env DIR NAME [MODE] [DOMAIN]
+#   MODE=fresh    (new projects) – force DB name, file sessions/cache.
+#   MODE=preserve (link/repair)  – keep the project's own DB name and drivers.
 configure_project_env() {
   local dir="$1"
   local name="$2"
+  local mode="${3:-fresh}"
+  local domain="${4:-}"
   local env_file="$dir/.env"
 
   if [[ ! -f "$env_file" ]]; then
@@ -30,14 +88,26 @@ configure_project_env() {
     *)                 db_connection="${DB_TYPE:-mysql}" ;;
   esac
 
+  local db_name="$name"
+  if [[ "$mode" == "preserve" ]]; then
+    db_name="$(project_database_name "$dir" "$name")"
+  fi
+
   update_env_key "$env_file" "DB_CONNECTION" "$db_connection"
   update_env_key "$env_file" "DB_HOST" "$DB_HOST"
   update_env_key "$env_file" "DB_PORT" "${DB_PORT:-3306}"
-  update_env_key "$env_file" "DB_DATABASE" "$name"
+  update_env_key "$env_file" "DB_DATABASE" "$db_name"
   update_env_key "$env_file" "DB_USERNAME" "$DB_USER"
   update_env_key "$env_file" "DB_PASSWORD" "${DB_PASSWORD:-}"
-  update_env_key "$env_file" "SESSION_DRIVER" "file"
-  update_env_key "$env_file" "CACHE_STORE" "file"
+
+  if [[ "$mode" != "preserve" ]]; then
+    update_env_key "$env_file" "SESSION_DRIVER" "file"
+    update_env_key "$env_file" "CACHE_STORE" "file"
+  fi
+
+  # Every site is served over HTTPS now; keep generated URLs in sync so
+  # assets/redirects don't fall back to http:// (mixed content).
+  update_env_key "$env_file" "APP_URL" "https://${domain:-$(project_env_domain "$name")}"
 }
 
 detect_nginx_user() {
@@ -308,7 +378,7 @@ repair_project() {
     exit 1
   fi
 
-  configure_project_env "$dir" "$name"
+  configure_project_env "$dir" "$name" preserve
   fix_project_permissions "$dir"
   echo "Repaired runtime permissions for: $name"
 }
@@ -378,7 +448,7 @@ update_project_db() {
     exit 1
   fi
 
-  configure_project_env "$dir" "$name"
+  configure_project_env "$dir" "$name" preserve
   echo "Database configuration updated for: $name"
 }
 
@@ -399,21 +469,21 @@ link_project() {
   fi
 
   if [[ -z "$php_version" ]]; then
-    php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || echo "8.4")"
+    php_version="$(default_php_version)"
   fi
 
   echo "Linking existing project '$name' from '$path' with domain '$domain'..."
 
-  # Create database if missing
+  # Create database if missing (keep the project's own DB name if it has one)
   if declare -F create_database >/dev/null 2>&1; then
-    create_database "$name"
+    create_database "$(project_database_name "$path" "$name")"
   fi
 
   # Setup Nginx
   create_nginx "$name" "$php_version" "$path" "$domain"
 
   # Configure .env and permissions
-  configure_project_env "$path" "$name"
+  configure_project_env "$path" "$name" preserve "$domain"
   fix_project_permissions "$path"
 
   # Setup Supervisor queue worker

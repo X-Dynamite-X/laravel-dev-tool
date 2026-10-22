@@ -51,6 +51,7 @@ Usage:
   laravel-dev detect <path>
   laravel-dev delete <project>
   laravel-dev repair <project>
+  laravel-dev secure [project]
   laravel-dev expose <project> <local|lan|public_tunnel|public_dns>
   laravel-dev git-clone <project> <repository-url> [php-version] [token] [domain] [port]
   laravel-dev git-fetch <project-or-path>
@@ -193,6 +194,16 @@ case "$COMMAND" in
     REPAIR_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
     validate_php_version "$REPAIR_PHP_VERSION"
     create_nginx "$PROJECT" "$REPAIR_PHP_VERSION"
+    ;;
+
+  secure)
+    require_system_access
+    if [[ -n "$PROJECT" ]]; then
+      validate_project_name "$PROJECT"
+      secure_project "$PROJECT"
+    else
+      secure_all_projects
+    fi
     ;;
 
   expose)
