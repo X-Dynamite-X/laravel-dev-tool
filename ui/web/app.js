@@ -43,6 +43,7 @@ const ICONS = {
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
   rename: '<path d="M17 22h-1a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h1M7 22h1a4 4 0 0 0 4-4v-1M7 2h1a4 4 0 0 1 4 4v1"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+  mail: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
   grid: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>',
   env: '<path d="M4 7h16M4 12h10M4 17h7"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/>',
 };
@@ -747,7 +748,7 @@ function closeActivity() {
 }
 
 /* ── services ───────────────────────────────────────────────────────────── */
-const SERVICE_ICONS = { Nginx: "globe", Database: "database", Redis: "zap", Supervisor: "layers" };
+const SERVICE_ICONS = { Nginx: "globe", Database: "database", Redis: "zap", Supervisor: "layers", Mailpit: "mail" };
 
 async function refreshServices() {
   try {
@@ -802,6 +803,9 @@ function renderServices() {
             ? `<button class="btn sm" data-service="restart" data-unit="${esc(s.unit)}">${icon("refresh")}Restart</button>
                <button class="btn sm" data-service="stop" data-unit="${esc(s.unit)}">${icon("stop")}Stop</button>`
             : `<button class="btn sm primary" data-service="start" data-unit="${esc(s.unit)}">${icon("play")}Start</button>`}
+          ${s.label === "Mailpit" && active
+            ? `<button class="btn sm ghost" data-open-url="http://localhost:8025" style="margin-left:auto" title="Open Mailpit Web UI">${icon("browser")}Open UI (:8025)</button>`
+            : ""}
         </div>
       </div>`;
   }).join("") || `<p class="muted">No supported services found. Install nginx, MySQL/MariaDB and PHP-FPM, or rerun install.sh.</p>`;
@@ -1066,6 +1070,12 @@ document.addEventListener("click", async (e) => {
 
   const open = t.closest("[data-open]");
   if (open) { e.stopPropagation(); return openOn(open.dataset.open, siteFromEvent(open)); }
+
+  const openUrl = t.closest("[data-open-url]");
+  if (openUrl) {
+    e.stopPropagation();
+    return LD.call("open", { target: "url", url: openUrl.dataset.openUrl });
+  }
 
   const openDb = t.closest("[data-open-db]");
   if (openDb) {

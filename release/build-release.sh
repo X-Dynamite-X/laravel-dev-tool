@@ -107,10 +107,11 @@ chmod +x "$INSTALLER"
 cp "$INSTALLER" "$ROOT_INSTALLER"
 chmod +x "$ROOT_INSTALLER"
 
-# macOS / Windows: a zip with just the desktop app (no Linux CLI): unzip and
-# run start-macos.command or start-windows.bat.
+# macOS / Windows: the desktop app (no Linux CLI) as a zip, embedded in a
+# self-contained installer per OS, like the Linux one above.
 DESKTOP_ZIP="$DIST_DIR/${PKG_DIR_NAME}-desktop.zip"
 ( cd "$ROOT_DIR" && python3 - "$DESKTOP_ZIP" "$PKG_DIR_NAME" <<'PY'
+import io
 import os
 import sys
 import zipfile
@@ -126,22 +127,56 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
                 info = zipfile.ZipInfo.from_file(path, os.path.join(prefix, path))
                 with open(path, "rb") as handle:
                     archive.writestr(info, handle.read(), zipfile.ZIP_DEFLATED)
-    for name in ("VERSION", "requirements.txt", "start-windows.bat", "start-macos.command", "README.USER.md"):
+    for name in ("VERSION", "requirements.txt", "README.USER.md"):
         archive.write(name, os.path.join(prefix, name))
+    # Shortcut icon (Windows) and app bundle icon (macOS), when Pillow is available.
+    try:
+        from PIL import Image
+    except ImportError:
+        print("Pillow not found: the Windows / macOS installers will use the default icon.")
+    else:
+        image = Image.open("assets/laravel-dev.png").convert("RGBA")
+        for ext, options in (("ico", {"sizes": [(s, s) for s in (16, 24, 32, 48, 64, 128, 256)]}), ("icns", {})):
+            buffer = io.BytesIO()
+            image.save(buffer, format=ext.upper(), **options)
+            archive.writestr(os.path.join(prefix, "assets", f"laravel-dev.{ext}"), buffer.getvalue())
 PY
 )
+DESKTOP_SHA="$(sha256sum "$DESKTOP_ZIP" | awk '{print $1}')"
+
+build_desktop_installer() {
+  local template="$1" output="$2"
+  sed \
+    -e "s#__VERSION__#$VERSION#g" \
+    -e "s#__CHECKSUM__#$DESKTOP_SHA#g" \
+    -e "s#__PKG_DIR_NAME__#$PKG_DIR_NAME#g" \
+    "$template" > "$output"
+  base64 -w 0 "$DESKTOP_ZIP" >> "$output"
+  echo >> "$output"
+}
+
+WINDOWS_INSTALLER="$DIST_DIR/${PKG_DIR_NAME}-installer-windows.cmd"
+MACOS_INSTALLER="$DIST_DIR/${PKG_DIR_NAME}-installer-macos.command"
+build_desktop_installer "$ROOT_DIR/release/installer-windows.cmd" "$WINDOWS_INSTALLER"
+sed -i 's/$/\r/' "$WINDOWS_INSTALLER"  # cmd.exe wants CRLF line endings
+build_desktop_installer "$ROOT_DIR/release/installer-macos.command" "$MACOS_INSTALLER"
+chmod +x "$MACOS_INSTALLER"
 
 mkdir -p "$PUBLIC_RELEASE_DIR"
-cp "$DESKTOP_ZIP" "$PUBLIC_RELEASE_DIR/laravel-dev-desktop.zip"
+rm -f "$PUBLIC_RELEASE_DIR/laravel-dev-desktop.zip"
+cp "$WINDOWS_INSTALLER" "$PUBLIC_RELEASE_DIR/laravel-dev-installer-windows.cmd"
+cp "$MACOS_INSTALLER" "$PUBLIC_RELEASE_DIR/laravel-dev-installer-macos.command"
 cp "$INSTALLER" "$PUBLIC_RELEASE_DIR/laravel-dev-installer.sh"
 cp "$INSTALLER" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}-installer.sh"
 cp "$TARBALL" "$PUBLIC_RELEASE_DIR/laravel-dev-tool.tar.gz"
 cp "$SHA_FILE" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}.tar.gz.sha256"
+cp "$ROOT_DIR/README.USER.md" "$PUBLIC_RELEASE_DIR/INSTALL.md"
 
 echo "Built: $TARBALL"
 echo "Built: $SHA_FILE"
 echo "Built: $INSTALLER"
-echo "Built: $DESKTOP_ZIP (macOS / Windows)"
+echo "Built: $WINDOWS_INSTALLER"
+echo "Built: $MACOS_INSTALLER"
 echo "Built: $ROOT_INSTALLER"
 echo "Synced public release assets into: $PUBLIC_RELEASE_DIR"
 echo "Run installer:"

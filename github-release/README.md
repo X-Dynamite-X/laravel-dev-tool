@@ -7,7 +7,11 @@ It does not contain the full source code repository.
 ## Included Files
 
 - `laravel-dev-installer.sh`
-  Main installer file. This is the default file users should download.
+  Linux installer. This is the default file Linux users should download.
+- `laravel-dev-installer-windows.cmd`
+  Windows installer (double-click). Installs for the current user, no admin rights.
+- `laravel-dev-installer-macos.command`
+  macOS installer (`bash laravel-dev-installer-macos.command`). Installs `~/Applications/Laravel Dev.app`.
 - `laravel-dev-1.0.1-installer.sh`
   Versioned installer copy for archive or tagged release usage.
 - `laravel-dev-tool.tar.gz`
@@ -19,14 +23,27 @@ It does not contain the full source code repository.
 
 ## Recommended Download For Users
 
-Download and run:
+Linux — download and run:
 
 ```bash
 chmod +x laravel-dev-installer.sh
 ./laravel-dev-installer.sh
 ```
 
-## What The Installer Does
+Windows — download `laravel-dev-installer-windows.cmd` and double-click it
+(SmartScreen: **More info → Run anyway**).
+
+macOS — download `laravel-dev-installer-macos.command`, then in Terminal:
+
+```bash
+bash laravel-dev-installer-macos.command
+```
+
+The Windows and macOS installers need Python 3.10+ (they offer to install it with winget / Homebrew),
+keep the app in its own Python environment, and update an existing install when run again.
+See `INSTALL.md` for details.
+
+## What The Linux Installer Does
 
 The installer will try to:
 

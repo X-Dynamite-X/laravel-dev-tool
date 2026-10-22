@@ -345,6 +345,31 @@ SQL
   echo "You can set DB credentials manually in Settings after launching the app."
 }
 
+setup_mailpit() {
+  if ! command -v mailpit >/dev/null 2>&1; then
+    echo "Installing Mailpit (local email testing)..."
+    bash < <(curl -sL https://raw.githubusercontent.com/axllent/mailpit/develop/install.sh) >/dev/null 2>&1 || true
+  fi
+
+  if command -v mailpit >/dev/null 2>&1 && [[ ! -f /etc/systemd/system/mailpit.service ]]; then
+    sudo tee /etc/systemd/system/mailpit.service >/dev/null <<'EOF'
+[Unit]
+Description=Mailpit - local mail catcher
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mailpit
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
 enable_runtime_services() {
   local db_service=""
   local php_fpm_service=""
@@ -358,6 +383,8 @@ enable_runtime_services() {
   enable_start_service nginx
   enable_start_service "$db_service"
   enable_start_service "$php_fpm_service"
+  setup_mailpit
+  enable_start_service mailpit
 
   # Give the DB a moment to finish starting before configuring access
   sleep 2

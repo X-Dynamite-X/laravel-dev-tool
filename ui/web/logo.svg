@@ -1,24 +1,86 @@
 <svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="bg" x1="64" y1="56" x2="444" y2="456" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#D86A33"/>
-      <stop offset="1" stop-color="#157A77"/>
+    <!-- Background Canvas: Deep Obsidian Zinc -->
+    <linearGradient id="bg" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1B20"/>
+      <stop offset="40%" stop-color="#101114"/>
+      <stop offset="100%" stop-color="#07080A"/>
     </linearGradient>
-    <linearGradient id="accent" x1="156" y1="138" x2="356" y2="358" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFF3DB"/>
-      <stop offset="1" stop-color="#DDFDF7"/>
+
+    <!-- Outer Squircle Rim: Chamfered Glass Reflection -->
+    <linearGradient id="rim" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="25%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="60%" stop-color="#000000" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#FF3A14" stop-opacity="0.45"/>
     </linearGradient>
+
+    <!-- Ambient Core Glow -->
+    <radialGradient id="ambient-flare" cx="256" cy="256" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F53003" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#F53003" stop-opacity="0.16"/>
+      <stop offset="80%" stop-color="#F53003" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#F53003" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Laravel Fire Gradient: Radiant, Saturated, Dynamic -->
+    <linearGradient id="laravel-fire" x1="140" y1="130" x2="380" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6F47"/>
+      <stop offset="25%" stop-color="#FF3811"/>
+      <stop offset="65%" stop-color="#F53003"/>
+      <stop offset="100%" stop-color="#B81200"/>
+    </linearGradient>
+
+    <!-- Top Cap Bevel Highlight -->
+    <linearGradient id="top-bevel" x1="140" y1="130" x2="220" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFA890"/>
+      <stop offset="60%" stop-color="#FF5A36"/>
+      <stop offset="100%" stop-color="#F53003"/>
+    </linearGradient>
+
+    <!-- Developer Chevron Radiant White -->
+    <linearGradient id="chevron-white" x1="240" y1="150" x2="380" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFDDD4"/>
+    </linearGradient>
+
+    <!-- Soft Ambient Glow Filters -->
+    <filter id="mark-glow" x="60" y="60" width="392" height="392" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#000000" flood-opacity="0.80"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#F53003" flood-opacity="0.40"/>
+    </filter>
+
+    <filter id="chevron-filter" x="220" y="130" width="180" height="180" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.55"/>
+      <feDropShadow dx="0" dy="0" stdDeviation="18" flood-color="#FF5A36" flood-opacity="0.35"/>
+    </filter>
   </defs>
-  <rect x="36" y="36" width="440" height="440" rx="128" fill="#101820"/>
-  <rect x="52" y="52" width="408" height="408" rx="112" fill="url(#bg)"/>
-  <path d="M164 134H252C314.96 134 366 185.04 366 248V248C366 310.96 314.96 362 252 362H164V134Z" fill="#12202F" fill-opacity="0.22"/>
-  <path d="M164 134V378H216V302H252C312.751 302 362 252.751 362 192C362 159.055 348.355 129.297 326.396 108H164V134Z" fill="#0F1723" fill-opacity="0.28"/>
-  <path d="M164 126H252C324.902 126 384 185.098 384 258C384 330.902 324.902 390 252 390H164V126Z" fill="#0D1722" fill-opacity="0.16"/>
-  <path d="M172 142H252C316.065 142 368 193.935 368 258C368 322.065 316.065 374 252 374H172V142Z" fill="#11202D" fill-opacity="0.38"/>
-  <path d="M188 162H252C305.019 162 348 204.981 348 258C348 311.019 305.019 354 252 354H188V162Z" fill="#132637"/>
-  <path d="M220 198H252C285.137 198 312 224.863 312 258C312 291.137 285.137 318 252 318H220V198Z" fill="url(#accent)"/>
-  <path d="M136 144H188V366H136V144Z" fill="#FFF5E8"/>
-  <path d="M264 198H312V318H264V198Z" fill="#C7FFF3" fill-opacity="0.85"/>
-  <path d="M350 258L286 194L320 160L418 258L320 356L286 322L350 258Z" fill="#FFF7EC"/>
-  <circle cx="385" cy="127" r="24" fill="#FFF0D7" fill-opacity="0.72"/>
+
+  <!-- Squircle Canvas Frame -->
+  <rect x="32" y="32" width="448" height="448" rx="112" fill="url(#bg)"/>
+  <rect x="32" y="32" width="448" height="448" rx="112" stroke="url(#rim)" stroke-width="2.5"/>
+
+  <!-- Radial Core Atmosphere -->
+  <circle cx="256" cy="256" r="220" fill="url(#ambient-flare)"/>
+
+  <!-- Iconic Sculpted Laravel "L" Emblem -->
+  <g filter="url(#mark-glow)">
+    <!-- Main "L" Geometry -->
+    <path d="M144 148C144 134.745 154.745 124 168 124H212C225.255 124 236 134.745 236 148V292H344C357.255 292 368 302.745 368 316V356C368 369.255 357.255 380 344 380H168C154.745 380 144 369.255 144 356V148Z" fill="url(#laravel-fire)"/>
+
+    <!-- Top Cap Bevel Highlight -->
+    <path d="M144 148C144 134.745 154.745 124 168 124H212C225.255 124 236 134.745 236 148V170H144V148Z" fill="url(#top-bevel)" fill-opacity="0.95"/>
+
+    <!-- Subtle Diagonal Crease / Fold -->
+    <path d="M236 292L144 380" stroke="#000000" stroke-width="4" stroke-opacity="0.22"/>
+  </g>
+
+  <!-- Forward-Looking Developer Chevron '>' -->
+  <g filter="url(#chevron-filter)">
+    <path d="M266 156C271.8 156 277.3 158.4 281.2 162.5L350.2 235.5C358.1 243.9 358.1 257.1 350.2 265.5L281.2 338.5C273.2 346.9 260.1 346.6 252.0 338.2C243.9 329.8 244.1 316.2 252.6 307.8L310.8 250.5L252.6 193.2C244.1 184.8 243.9 171.2 252.0 162.8C255.9 158.7 261.2 156 266 156Z" fill="url(#chevron-white)"/>
+
+    <!-- Terminal Prompt Cursor Line '_' (Dynamic Dev Identity) -->
+    <rect x="332" y="328" width="40" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.95"/>
+  </g>
 </svg>

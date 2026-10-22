@@ -4,20 +4,33 @@ This guide is for users who download the release installer.
 
 ## 1) Download
 - Linux: `laravel-dev-installer.sh`
-- macOS / Windows: `laravel-dev-desktop.zip`
+- Windows: `laravel-dev-installer-windows.cmd`
+- macOS: `laravel-dev-installer-macos.command`
 
-### macOS and Windows
-1. Install Python 3.10+ (python.org; on Windows tick "Add python.exe to PATH").
-2. Unzip `laravel-dev-desktop.zip`.
-3. Double-click `start-macos.command` (macOS) or `start-windows.bat` (Windows). The first start
-   installs the Python packages from `requirements.txt` (pywebview, PyMySQL, psycopg).
+Each installer is a single file with the app inside (checked with SHA-256). Run it again later to update.
+Both need Python 3.10+; if it is missing the installer offers to install it (winget on Windows,
+Homebrew on macOS) or opens python.org.
+
+### Windows
+Double-click `laravel-dev-installer-windows.cmd`. If SmartScreen says "Windows protected your PC",
+click **More info → Run anyway**. Laravel Dev is installed for your user only
+(`%LOCALAPPDATA%\Programs\LaravelDev`, no admin rights), with a Start menu and desktop shortcut.
+Uninstall from **Settings → Apps → Installed apps**.
+
+### macOS
+Open Terminal in the download folder and run:
+```bash
+bash laravel-dev-installer-macos.command
+```
+It installs **Laravel Dev.app** in `~/Applications` (Launchpad and Spotlight find it), without sudo.
+Uninstall: `bash ~/Library/Application\ Support/LaravelDev/install/uninstall.command`.
 
 On macOS and Windows Laravel Dev changes nothing on your system: every site runs its own server on
 a `localhost` port (Laravel through `php artisan serve`, Next/Nuxt through their dev server, Django
 through `manage.py runserver`). PHP, Composer, Node, Python and Git are used from your PATH — the
 **Tools** page shows what was found. Remote servers need an SSH key (or ssh-agent) on Windows.
 
-## 2) Install
+## 2) Install (Linux)
 Open terminal in download folder and run:
 ```bash
 chmod +x laravel-dev-installer.sh

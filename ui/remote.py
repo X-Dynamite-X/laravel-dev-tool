@@ -136,6 +136,7 @@ class Remote:
         self.mux = not IS_WINDOWS
         self.askpass = str(Path(ui_dir) / "ssh-askpass.sh")
         self.emit = emit
+        self.adhoc_servers = {}  # server id -> server dict (e.g. dedicated database ssh tunnels)
         self.sudo_passwords = {}  # server id -> password, memory only
         self.connected = {}  # server id -> time of the last good connection (no-mux mode)
         self.forwards = {}  # (server id, host, port) -> local port of an SSH tunnel
@@ -157,7 +158,14 @@ class Remote:
         self.file.write_text(json.dumps(servers, indent=2), encoding="utf-8")
         private_file(self.file)
 
+    def register_adhoc(self, server):
+        with self.lock:
+            self.adhoc_servers[server["id"]] = server
+
     def get(self, server_id):
+        with self.lock:
+            if server_id in self.adhoc_servers:
+                return self.adhoc_servers[server_id]
         for server in self.servers():
             if server["id"] == server_id:
                 return server
@@ -206,10 +214,12 @@ class Remote:
         return [h for h in hosts if h not in known]
 
     # ── ssh plumbing ────────────────────────────────────────
-    def env(self):
+    def env(self, extra=None):
         env = dict(os.environ)
         if not IS_WINDOWS:
             env.update({"SSH_ASKPASS": self.askpass, "SSH_ASKPASS_REQUIRE": "force"})
+        if extra:
+            env.update(extra)
         return env
 
     def ssh_argv(self, server, tty=False, master=False):
@@ -246,11 +256,16 @@ class Remote:
         server = self.get(server_id)
         if self.check(server_id):
             return True
+        extra = {}
+        if server.get("password"):
+            extra["SSH_PASSWORD"] = server["password"]
+        if server.get("passphrase"):
+            extra["SSH_PASSPHRASE"] = server["passphrase"]
         argv = self.ssh_argv(server, master=True) if self.mux else self.ssh_argv(server) + ["true"]
         with open(os.devnull, "wb") as devnull, tempfile.TemporaryFile() as err:
             try:
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=devnull, stderr=err,
-                                     timeout=180, env=self.env(), creationflags=NO_WINDOW)
+                                     timeout=30, env=self.env(extra), creationflags=NO_WINDOW)
             except subprocess.TimeoutExpired as exc:
                 raise RemoteError("Timed out while connecting.") from exc
             err.seek(0)
@@ -341,8 +356,13 @@ class Remote:
         else:
             argv = self.ssh_argv(server)
             argv[-2:-2] = ["-N", "-L", spec, "-o", "ExitOnForwardFailure=yes"]
+            extra = {}
+            if server.get("password"):
+                extra["SSH_PASSWORD"] = server["password"]
+            if server.get("passphrase"):
+                extra["SSH_PASSPHRASE"] = server["passphrase"]
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, env=self.env(), creationflags=NO_WINDOW)
+                                    stderr=subprocess.DEVNULL, env=self.env(extra), creationflags=NO_WINDOW)
             with self.lock:
                 self.tunnels[key] = proc
         deadline = time.time() + 15
@@ -353,6 +373,37 @@ class Remote:
         with self.lock:
             self.forwards[key] = local
         return local
+
+    def test_connection(self, server):
+        """Test SSH connection and authentication. Returns latency in ms or raises RemoteError."""
+        server_obj = server if isinstance(server, dict) else self.get(server)
+        started = time.time()
+        extra = {}
+        if server_obj.get("password"):
+            extra["SSH_PASSWORD"] = server_obj["password"]
+        if server_obj.get("passphrase"):
+            extra["SSH_PASSPHRASE"] = server_obj["passphrase"]
+        argv = ["ssh", "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ServerAliveInterval=15", "-o", "BatchMode=no"]
+        if server_obj.get("port"):
+            argv += ["-p", str(server_obj["port"])]
+        if server_obj.get("user"):
+            argv += ["-l", server_obj["user"]]
+        if server_obj.get("key"):
+            argv += ["-i", server_obj["key"], "-o", "IdentitiesOnly=yes"]
+        argv += ["--", server_obj["host"], "echo", "__SSH_TEST_OK__"]
+        with tempfile.TemporaryFile() as err:
+            try:
+                res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                     timeout=15, env=self.env(extra), creationflags=NO_WINDOW)
+            except subprocess.TimeoutExpired as exc:
+                raise RemoteError(f"Connection to SSH host '{server_obj['host']}' timed out.") from exc
+            err.seek(0)
+            message = err.read().decode("utf-8", "replace").strip()
+        if res.returncode != 0:
+            clean_msg = message.split("\n")[-1] if message else "Authentication failed"
+            raise RemoteError(f"SSH authentication failed: {clean_msg}")
+        return {"ok": True, "ms": round((time.time() - started) * 1000)}
 
     # ── queries ─────────────────────────────────────────────
     def list(self):

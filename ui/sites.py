@@ -41,7 +41,7 @@ NEW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 REPO_RE = re.compile(r"^(https?://|ssh://|git@)\S+$")
-UNIT_RE = re.compile(r"^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|php[0-9.]*-fpm)$")
+UNIT_RE = re.compile(r"^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|mailpit|php[0-9.]*-fpm)$")
 PLACEMENTS = ("keep", "move", "copy", "symlink")
 
 SERVICES = [
@@ -49,6 +49,7 @@ SERVICES = [
     (("mysql", "mariadb"), "Database", "MySQL / MariaDB"),
     (("redis-server", "redis"), "Redis", "Cache & queues"),
     (("supervisor", "supervisord"), "Supervisor", "Queue workers"),
+    (("mailpit",), "Mailpit", "Email testing (SMTP :1025, Web UI :8025)"),
 ]
 TOOLS = [  # what portable mode needs on PATH
     ("php", "PHP", ("-r", "echo PHP_VERSION;")), ("composer", "Composer", ("--version",)),
@@ -122,6 +123,9 @@ def app_command(hidden=True):
     """How to start this app again (used for launch-at-login)."""
     if MANAGED:
         return [CLI, "app", *(["--hidden"] if hidden else [])]
+    launcher = os.environ.get("LARAVEL_DEV_LAUNCHER")  # set by the macOS app bundle
+    if launcher and os.path.isfile(launcher):
+        return [launcher, *(["--hidden"] if hidden else [])]
     python = sys.executable
     if IS_WINDOWS and python.lower().endswith("python.exe"):
         python = python[:-10] + "pythonw.exe"  # no console window

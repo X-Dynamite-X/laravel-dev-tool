@@ -5,6 +5,22 @@
 PROMPT="${1:-Password:}"
 TITLE="Laravel Dev - SSH"
 
+# If password or passphrase was provided by the application environment, return it immediately:
+if [[ -n "$SSH_PASSPHRASE" && ("$PROMPT" == *"passphrase"* || "$PROMPT" == *"Passphrase"*) ]]; then
+  echo "$SSH_PASSPHRASE"
+  exit 0
+fi
+
+if [[ -n "$SSH_PASSWORD" ]]; then
+  echo "$SSH_PASSWORD"
+  exit 0
+fi
+
+if [[ -n "$SSH_PASSPHRASE" ]]; then
+  echo "$SSH_PASSPHRASE"
+  exit 0
+fi
+
 # macOS: native dialogs through AppleScript.
 if [[ "$(uname)" == "Darwin" ]]; then
   ESCAPED="${PROMPT//\\/\\\\}"

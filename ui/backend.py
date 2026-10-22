@@ -429,6 +429,9 @@ class Backend:
     def api_db_test(self, p):
         return self.db.test(p)
 
+    def api_db_test_ssh(self, p):
+        return self.db.test_ssh(p)
+
     def api_db_close(self, p):
         return self.db.close_connection(p.get("id", ""))
 
@@ -440,6 +443,9 @@ class Backend:
 
     def api_db_structure(self, p):
         return self.db.structure(p.get("conn", ""), p.get("database") or "", p.get("table") or "")
+
+    def api_db_hologram(self, p):
+        return self.db.hologram(p.get("conn", ""), p.get("database") or "")
 
     def api_db_rows(self, p):
         return self.db.rows(p.get("conn", ""), p.get("database") or "", p.get("table") or "", page=p.get("page", 1),

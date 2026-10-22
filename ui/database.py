@@ -471,8 +471,10 @@ class DatabaseManager:
     def list(self):
         out = []
         for spec in self.all_specs():
-            item = {k: v for k, v in spec.items() if k != "password" and not k.startswith("_")}
+            item = {k: v for k, v in spec.items() if k not in ("password", "ssh_password", "ssh_passphrase") and not k.startswith("_")}
             item["has_password"] = bool(spec.get("password"))
+            item["has_ssh_password"] = bool(spec.get("ssh_password"))
+            item["has_ssh_passphrase"] = bool(spec.get("ssh_passphrase"))
             item["label"] = DRIVER_LABELS.get(spec["driver"], spec["driver"])
             item["open"] = any(key[0] == spec["id"] for key in self.pool)
             out.append(item)
@@ -496,12 +498,57 @@ class DatabaseManager:
             if not port.isdigit() or not 0 < int(port) < 65536:
                 raise DBError("Port must be a number between 1 and 65535")
             spec.update({"host": (p.get("host") or "127.0.0.1").strip(), "port": port,
-                         "user": (p.get("user") or "").strip(), "database": (p.get("database") or "").strip(),
-                         "server": p.get("server") or ""})
+                         "user": (p.get("user") or "").strip(), "database": (p.get("database") or "").strip()})
             password = p.get("password")
             if password is None and p.get("id"):  # unchanged: keep the stored one
                 password = next((s.get("password", "") for s in self.saved() if s["id"] == p["id"]), "")
             spec["password"] = password or ""
+
+            # Dedicated SSH configuration (Navicat style: custom SSH settings or saved server)
+            use_ssh = bool(p.get("use_ssh") or p.get("ssh_host") or p.get("server"))
+            spec["use_ssh"] = use_ssh
+            if use_ssh:
+                ssh_mode = p.get("ssh_mode") or ("server" if p.get("server") and not p.get("ssh_host") else "custom")
+                spec["ssh_mode"] = ssh_mode
+                if ssh_mode == "server":
+                    spec["server"] = p.get("server") or ""
+                    spec["ssh_host"] = ""
+                    spec["ssh_port"] = ""
+                    spec["ssh_user"] = ""
+                    spec["ssh_auth"] = ""
+                    spec["ssh_password"] = ""
+                    spec["ssh_key"] = ""
+                    spec["ssh_passphrase"] = ""
+                else:
+                    spec["server"] = ""
+                    spec["ssh_host"] = (p.get("ssh_host") or "").strip()
+                    ssh_port = str(p.get("ssh_port") or 22).strip()
+                    if ssh_port and not ssh_port.isdigit():
+                        raise DBError("SSH port must be a valid number")
+                    spec["ssh_port"] = ssh_port or "22"
+                    spec["ssh_user"] = (p.get("ssh_user") or "").strip()
+                    spec["ssh_auth"] = p.get("ssh_auth") or "password"
+                    spec["ssh_key"] = os.path.expanduser((p.get("ssh_key") or "").strip())
+
+                    ssh_pass = p.get("ssh_password")
+                    if ssh_pass is None and p.get("id"):
+                        ssh_pass = next((s.get("ssh_password", "") for s in self.saved() if s["id"] == p["id"]), "")
+                    spec["ssh_password"] = ssh_pass or ""
+
+                    ssh_passphrase = p.get("ssh_passphrase")
+                    if ssh_passphrase is None and p.get("id"):
+                        ssh_passphrase = next((s.get("ssh_passphrase", "") for s in self.saved() if s["id"] == p["id"]), "")
+                    spec["ssh_passphrase"] = ssh_passphrase or ""
+            else:
+                spec["use_ssh"] = False
+                spec["server"] = ""
+                spec["ssh_host"] = ""
+                spec["ssh_port"] = ""
+                spec["ssh_user"] = ""
+                spec["ssh_auth"] = ""
+                spec["ssh_password"] = ""
+                spec["ssh_key"] = ""
+                spec["ssh_passphrase"] = ""
         return spec
 
     def save(self, p):
@@ -510,23 +557,74 @@ class DatabaseManager:
         items.sort(key=lambda s: s["name"].lower())
         self._write(items)
         self.close_connection(spec["id"])
-        return {k: v for k, v in spec.items() if k != "password"}
+        if self.remote:
+            try:
+                self.remote.disconnect(f"dbssh_{spec['id']}")
+            except Exception:
+                pass
+        return {k: v for k, v in spec.items() if k not in ("password", "ssh_password", "ssh_passphrase")}
 
     def remove(self, conn_id):
         self.close_connection(conn_id)
+        if self.remote:
+            try:
+                self.remote.disconnect(f"dbssh_{conn_id}")
+            except Exception:
+                pass
         self._write([s for s in self.saved() if s["id"] != conn_id])
         self.ephemeral.pop(conn_id, None)
         return True
 
+    def test_ssh(self, p):
+        if self.remote is None:
+            raise DBError("SSH is not available in this environment")
+        if p.get("ssh_mode") == "server" and p.get("server"):
+            return self.remote.test_connection(p["server"])
+        ssh_host = (p.get("ssh_host") or "").strip()
+        if not ssh_host:
+            raise DBError("Enter an SSH host or IP address")
+        server = {
+            "id": "adhoc_test",
+            "host": ssh_host,
+            "port": str(p.get("ssh_port") or 22).strip(),
+            "user": (p.get("ssh_user") or "").strip(),
+            "key": os.path.expanduser((p.get("ssh_key") or "").strip()),
+            "password": p.get("ssh_password") or "",
+            "passphrase": p.get("ssh_passphrase") or "",
+        }
+        return self.remote.test_connection(server)
+
     def test(self, p):
         spec = self.spec(p["id"]) if p.get("id") and p.get("existing") else self.clean_spec(p)
         started = time.time()
-        session = Session(self._resolve(spec), spec.get("database") or "")
+        ssh_info = None
+        use_ssh = spec.get("use_ssh") or bool(spec.get("ssh_host")) or bool(spec.get("server"))
+        if use_ssh and spec.get("driver") != "sqlite":
+            ssh_started = time.time()
+            try:
+                resolved = self._resolve(spec)
+                ssh_ms = round((time.time() - ssh_started) * 1000)
+                ssh_host = spec.get("ssh_host") or spec.get("server")
+                ssh_info = {"ok": True, "ms": ssh_ms, "host": ssh_host}
+            except Exception as exc:
+                raise DBError(f"SSH Tunnel Failed: {exc}") from exc
+        else:
+            resolved = self._resolve(spec)
+
+        session = Session(resolved, spec.get("database") or "")
         try:
             version = self._version(session)
+        except Exception as exc:
+            if ssh_info:
+                raise DBError(f"SSH Tunnel connected ({ssh_info['ms']}ms), but Database connection failed: {exc}") from exc
+            raise
         finally:
             session.close()
-        return {"ok": True, "version": version, "ms": round((time.time() - started) * 1000)}
+        total_ms = round((time.time() - started) * 1000)
+        res = {"ok": True, "version": version, "ms": total_ms}
+        if ssh_info:
+            res["ssh"] = ssh_info
+        return res
 
     def add_ephemeral(self, spec):
         spec = dict(spec)
@@ -537,12 +635,37 @@ class DatabaseManager:
     # pool
     def _resolve(self, spec):
         """Point a spec that goes through an SSH server at the local end of a tunnel."""
-        if spec["driver"] == "sqlite" or not spec.get("server"):
+        if spec.get("driver") == "sqlite":
+            return spec
+        use_ssh = spec.get("use_ssh") or bool(spec.get("ssh_host")) or bool(spec.get("server"))
+        if not use_ssh:
             return spec
         if self.remote is None:
             raise DBError("SSH tunnels are not available")
-        port = self.remote.forward(spec["server"], spec.get("host") or "127.0.0.1",
-                                   int(spec.get("port") or DEFAULT_PORTS[spec["driver"]]))
+
+        ssh_mode = spec.get("ssh_mode") or ("server" if spec.get("server") and not spec.get("ssh_host") else "custom")
+        if ssh_mode == "server" and spec.get("server"):
+            server_id = spec["server"]
+        elif spec.get("ssh_host"):
+            adhoc = {
+                "id": f"dbssh_{spec.get('id', 'adhoc')}",
+                "name": f"DB SSH ({spec['ssh_host']})",
+                "host": spec["ssh_host"],
+                "port": str(spec.get("ssh_port") or 22),
+                "user": spec.get("ssh_user") or "",
+                "key": spec.get("ssh_key") or "",
+                "password": spec.get("ssh_password") or "",
+                "passphrase": spec.get("ssh_passphrase") or "",
+            }
+            self.remote.register_adhoc(adhoc)
+            server_id = adhoc["id"]
+        elif spec.get("server"):
+            server_id = spec["server"]
+        else:
+            return spec
+
+        port = self.remote.forward(server_id, spec.get("host") or "127.0.0.1",
+                                   int(spec.get("port") or DEFAULT_PORTS.get(spec["driver"], 3306)))
         return dict(spec, _host="127.0.0.1", _port=port)
 
     def session(self, conn_id, database=""):
@@ -723,6 +846,170 @@ class DatabaseManager:
             row = s.one("SELECT sql FROM sqlite_master WHERE name = ?", (table,))
             ddl = (row[0] or "") if row else ""
         return {"columns": columns, "indexes": indexes, "foreign_keys": fks, "ddl": ddl}
+
+    def hologram(self, conn_id, database):
+        s = self.session(conn_id, database)
+        tables = []
+        relations = []
+
+        if s.driver in ("mysql", "mariadb"):
+            table_rows = s.all(
+                "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH, TABLE_COMMENT "
+                "FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_TYPE = 'BASE TABLE' "
+                "ORDER BY TABLE_NAME", (database,))
+            col_rows = s.all(
+                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT "
+                "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = %s "
+                "ORDER BY TABLE_NAME, ORDINAL_POSITION", (database,))
+            table_cols = {}
+            for tname, cname, ctype, nullable, default, ckey, extra, comment in col_rows:
+                table_cols.setdefault(tname, []).append({
+                    "name": cname, "type": ctype, "pk": ckey == "PRI",
+                    "nullable": nullable == "YES", "default": default,
+                    "auto": "auto_increment" in (extra or ""), "comment": comment or ""
+                })
+            fk_rows = s.all(
+                "SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, "
+                "k.CONSTRAINT_NAME, r.UPDATE_RULE, r.DELETE_RULE "
+                "FROM information_schema.KEY_COLUMN_USAGE k "
+                "JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
+                "ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME "
+                "WHERE k.TABLE_SCHEMA = %s AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+                "ORDER BY k.TABLE_NAME, k.ORDINAL_POSITION", (database,))
+            for tname, col, ref_table, ref_col, cname, on_upd, on_del in fk_rows:
+                relations.append({
+                    "id": f"{tname}_{col}_{ref_table}_{ref_col}",
+                    "source_table": tname, "source_col": col,
+                    "target_table": ref_table, "target_col": ref_col,
+                    "constraint": cname, "on_update": on_upd or "", "on_delete": on_del or "",
+                    "inferred": False
+                })
+            for tname, rows_est, size, comment in table_rows:
+                tables.append({
+                    "name": tname, "rows": rows_est, "size": size, "comment": comment or "",
+                    "columns": table_cols.get(tname, [])
+                })
+
+        elif s.driver == "pgsql":
+            schema = "public"
+            table_rows = s.all("""
+                SELECT c.relname, c.reltuples::bigint, pg_total_relation_size(c.oid),
+                       obj_description(c.oid, 'pg_class')
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p') AND n.nspname = %s
+                ORDER BY c.relname""", (schema,))
+            pks_by_table = {}
+            for tname, attname in s.all("""
+                SELECT c.relname, a.attname
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+                WHERE n.nspname = %s AND i.indisprimary""", (schema,)):
+                pks_by_table.setdefault(tname, set()).add(attname)
+            col_rows = s.all("""
+                SELECT c.table_name, c.column_name,
+                       CASE WHEN c.data_type IN ('character varying', 'character') AND c.character_maximum_length IS NOT NULL
+                            THEN c.data_type || '(' || c.character_maximum_length || ')'
+                            WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name ELSE c.data_type END,
+                       c.is_nullable, c.column_default
+                FROM information_schema.columns c
+                WHERE c.table_schema = %s
+                ORDER BY c.table_name, c.ordinal_position""", (schema,))
+            table_cols = {}
+            for tname, col, kind, nullable, default in col_rows:
+                table_cols.setdefault(tname, []).append({
+                    "name": col, "type": kind, "pk": col in pks_by_table.get(tname, set()),
+                    "nullable": nullable == "YES", "default": default,
+                    "auto": bool(default and "nextval(" in default), "comment": ""
+                })
+            fk_rows = s.all("""
+                SELECT tc.table_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col,
+                       tc.constraint_name, rc.update_rule, rc.delete_rule
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name
+                JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name
+                WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = %s""", (schema,))
+            for tname, col, ref_table, ref_col, cname, on_upd, on_del in fk_rows:
+                relations.append({
+                    "id": f"{tname}_{col}_{ref_table}_{ref_col}",
+                    "source_table": tname, "source_col": col,
+                    "target_table": ref_table, "target_col": ref_col,
+                    "constraint": cname, "on_update": on_upd or "", "on_delete": on_del or "",
+                    "inferred": False
+                })
+            for tname, rows_est, size, comment in table_rows:
+                tables.append({
+                    "name": tname, "rows": max(rows_est, 0) if rows_est is not None else None,
+                    "size": size, "comment": comment or "", "columns": table_cols.get(tname, [])
+                })
+
+        else:
+            for tname, in s.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+                cols = []
+                for _cid, col, kind, notnull, default, pk in s.all(f"PRAGMA table_info({s.q(tname)})"):
+                    cols.append({
+                        "name": col, "type": kind, "pk": bool(pk),
+                        "nullable": not notnull, "default": default,
+                        "auto": bool(pk) and (kind or "").upper() == "INTEGER",
+                        "comment": ""
+                    })
+                for row in s.all(f"PRAGMA foreign_key_list({s.q(tname)})"):
+                    relations.append({
+                        "id": f"{tname}_{row[3]}_{row[2]}_{row[4]}",
+                        "source_table": tname, "source_col": row[3],
+                        "target_table": row[2], "target_col": row[4],
+                        "constraint": f"fk_{row[0]}", "on_update": row[5] or "", "on_delete": row[6] or "",
+                        "inferred": False
+                    })
+                tables.append({
+                    "name": tname, "rows": None, "size": None, "comment": "", "columns": cols
+                })
+
+        relations += self._infer_relations(tables, relations)
+        return {"tables": tables, "relations": relations, "database": database}
+
+    @staticmethod
+    def _infer_relations(tables, explicit_relations):
+        existing = {(r["source_table"], r["source_col"]) for r in explicit_relations}
+        table_map = {t["name"].lower(): t for t in tables}
+        inferred = []
+        for t in tables:
+            tname = t["name"]
+            for col in t.get("columns", []):
+                cname = col["name"]
+                if (tname, cname) in existing:
+                    continue
+                if not cname.endswith("_id") or len(cname) <= 3:
+                    continue
+                prefix = cname[:-3].lower()
+                candidates = [
+                    prefix + "s",
+                    prefix + "es",
+                    prefix[:-1] + "ies" if prefix.endswith("y") else None,
+                    prefix
+                ]
+                matches = [c for c in candidates if c and c in table_map and c != tname.lower()]
+                if not matches:
+                    continue
+                target_table = table_map[matches[0]]["name"]
+                target_cols = [c["name"] for c in table_map[matches[0]].get("columns", [])]
+                target_col = "id" if "id" in target_cols else (f"{prefix}_id" if f"{prefix}_id" in target_cols else (target_cols[0] if target_cols else ""))
+                if target_col:
+                    inferred.append({
+                        "id": f"inf_{tname}_{cname}_{target_table}_{target_col}",
+                        "source_table": tname,
+                        "source_col": cname,
+                        "target_table": target_table,
+                        "target_col": target_col,
+                        "constraint": "inferred",
+                        "on_update": "",
+                        "on_delete": "",
+                        "inferred": True
+                    })
+        return inferred
 
     def _pg_ddl(self, s, table, columns, indexes):
         lines = []

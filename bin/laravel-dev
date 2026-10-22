@@ -436,8 +436,8 @@ case "$COMMAND" in
     SERVICE_ACTION="$ARG1"
     SERVICE_UNIT="$ARG2"
     if [[ ! "$SERVICE_ACTION" =~ ^(start|stop|restart)$ \
-          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|php[0-9.]*-fpm)$ ]]; then
-      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|phpX.Y-fpm>"
+          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|mailpit|php[0-9.]*-fpm)$ ]]; then
+      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|mailpit|phpX.Y-fpm>"
       exit 1
     fi
     require_system_access
@@ -468,6 +468,7 @@ case "$COMMAND" in
     while IFS= read -r unit; do
       [[ -n "$unit" ]] && sudo_cmd systemctl start "$unit" >/dev/null 2>&1 && break
     done < <(list_php_fpm_services)
+    sudo_cmd systemctl start mailpit >/dev/null 2>&1 || true
     ;;
 
   stop)
@@ -477,6 +478,7 @@ case "$COMMAND" in
     while IFS= read -r unit; do
       [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 && break
     done < <(list_php_fpm_services)
+    sudo_cmd systemctl stop mailpit >/dev/null 2>&1 || true
     ;;
 
   app|dashboard)
