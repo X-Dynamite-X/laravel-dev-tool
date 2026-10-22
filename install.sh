@@ -44,7 +44,7 @@ install_dependencies() {
     apt)
       sudo apt-get update
       local apt_pkgs=(
-        bash sudo curl ca-certificates git unzip acl
+        bash sudo curl ca-certificates git unzip acl openssh-client
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
@@ -62,13 +62,20 @@ install_dependencies() {
       else
         echo "Warning: WebKit GTK package not found via apt; desktop UI may not open."
       fi
+      # Next.js / Nuxt / Django support. Skip node when the user manages it (nvm, volta…).
+      command -v node >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm >/dev/null 2>&1 \
+        || echo "Warning: nodejs/npm unavailable; install Node.js to run Next.js/Nuxt apps."
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv >/dev/null 2>&1 \
+        || echo "Warning: python3-venv unavailable; needed to create Django projects."
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-ayatanaappindicator3-0.1 >/dev/null 2>&1 \
+        || echo "Warning: tray icon support (gir1.2-ayatanaappindicator3-0.1) is unavailable."
       ;;
     pacman)
       local pacman_pkgs=(
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
-        python python-gobject gtk3 webkit2gtk
+        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator
         x11-ssh-askpass
         zenity
       )
@@ -350,7 +357,10 @@ enable_runtime_services
 configure_phpmyadmin_nginx
 
 sudo mkdir -p "$INSTALL_DIR"
-sudo cp -r bin config core public ui "$INSTALL_DIR/"
+# Replace the app files wholesale so files removed upstream (e.g. the old PHP
+# dashboard in public/) don't linger from a previous install.
+sudo rm -rf "$INSTALL_DIR/public" "$INSTALL_DIR/ui"
+sudo cp -r bin config core ui assets VERSION "$INSTALL_DIR/"
 
 if [[ -f uninstall.sh ]]; then
   sudo cp uninstall.sh "$INSTALL_DIR/uninstall.sh"
@@ -380,9 +390,12 @@ fi
 sudo ln -sf "$INSTALL_DIR/bin/laravel-dev" /usr/local/bin/laravel-dev
 sudo chmod +x /usr/local/bin/laravel-dev
 sudo chmod +x "$INSTALL_DIR/bin/laravel-dev"
-sudo chmod +x "$INSTALL_DIR/ui/linux-app.py"
+sudo chmod +x "$INSTALL_DIR/ui/app.py"
 if [[ -f "$INSTALL_DIR/ui/sudo-askpass.sh" ]]; then
   sudo chmod +x "$INSTALL_DIR/ui/sudo-askpass.sh"
+fi
+if [[ -f "$INSTALL_DIR/ui/ssh-askpass.sh" ]]; then
+  sudo chmod +x "$INSTALL_DIR/ui/ssh-askpass.sh"
 fi
 if [[ -f "$INSTALL_DIR/ui/git-askpass.sh" ]]; then
   sudo chmod +x "$INSTALL_DIR/ui/git-askpass.sh"

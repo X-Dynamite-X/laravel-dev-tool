@@ -204,7 +204,7 @@ create_project() {
     exit 1
   fi
 
-  "$php_bin" "$(command -v composer)" create-project laravel/laravel "$dir"
+  "$php_bin" "$(command -v composer)" create-project --no-interaction laravel/laravel "$dir"
   fix_project_permissions "$dir"
   if declare -F write_project_record >/dev/null 2>&1; then
     write_project_record "$name" \
@@ -236,16 +236,27 @@ delete_project() {
   local name="$1"
   local dir="${2:-$LARAVEL_SITES_DIR/$name}"
   local project_type=""
-  local runtime=""
+  local domain=""
+  local registered_dir=""
 
   if declare -F get_project_field >/dev/null 2>&1; then
     project_type="$(get_project_field "$name" "PROJECT_TYPE" 2>/dev/null || true)"
-    runtime="$(get_project_field "$name" "RUNTIME" 2>/dev/null || true)"
-    dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
+    registered_dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || true)"
+    domain="$(get_project_field "$name" "DOMAIN" 2>/dev/null || true)"
+  fi
+  dir="${registered_dir:-$dir}"
+  domain="${domain:-${name}.test}"
+
+  # Refuse to wipe obviously wrong targets (empty/corrupt registry entries).
+  local resolved_dir=""
+  resolved_dir="$(realpath -m "$dir" 2>/dev/null || printf '%s' "$dir")"
+  if [[ -z "$resolved_dir" || "$resolved_dir" == "/" || "$resolved_dir" == "$(realpath -m "$HOME")" \
+        || "$resolved_dir" == "$(realpath -m "$LARAVEL_SITES_DIR")" ]]; then
+    echo "Error: refusing to delete unsafe project path: '$dir'"
+    exit 1
   fi
 
-
-  rm -rf "$dir"
+  rm -rf "$resolved_dir"
 
   if declare -F remove_nginx_site >/dev/null 2>&1; then
     remove_nginx_site "$name"
@@ -256,11 +267,12 @@ delete_project() {
   fi
 
   if [[ -f /etc/hosts ]]; then
-    sudo_cmd sed -i "/^127\\.0\\.0\\.1[[:space:]]\\+$name\\.test$/d" /etc/hosts || true
+    sudo_cmd sed -i "/^127\\.0\\.0\\.1[[:space:]]\\+${domain//./\\.}$/d" /etc/hosts || true
   fi
 
   if [[ "$project_type" == "laravel" || "$project_type" == "" ]]; then
-    mysql -h "$DB_HOST" -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$name\`;" || true
+    MYSQL_PWD="${DB_PASSWORD:-}" mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USER" \
+      -e "DROP DATABASE IF EXISTS \`$name\`;" || true
   fi
 
   # Remove Supervisor queue worker
@@ -283,11 +295,13 @@ delete_project() {
 repair_project() {
   local name="$1"
   local dir="${2:-$SITES_DIR/$name}"
+  local registered_dir=""
 
   # Read actual project path from registry if available
   if declare -F get_project_field >/dev/null 2>&1; then
-    dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$dir")"
+    registered_dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || true)"
   fi
+  dir="${registered_dir:-$dir}"
 
   if [[ ! -d "$dir" ]]; then
     echo "Error: project not found: $dir"

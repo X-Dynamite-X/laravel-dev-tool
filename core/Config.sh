@@ -10,10 +10,6 @@ load_config() {
   DB_USER="root"
   DB_PASSWORD=""
   DB_TYPE="mysql"
-  WEB_PORT="4040"
-  WEB_BIND_HOST="0.0.0.0"
-  WEB_PUBLIC_HOST="127.0.0.1"
-  WEB_PUBLIC_SCHEME="http"
 
   # System-level defaults (installed with the app).
   local config_file="$BASE_DIR/config/config.env"
@@ -33,7 +29,4 @@ load_config() {
   # Backward compatibility for older config that only knows SITES_DIR.
   LARAVEL_SITES_DIR="${LARAVEL_SITES_DIR:-$SITES_DIR}"
   SITES_DIR="$LARAVEL_SITES_DIR"
-  WEB_BIND_HOST="${WEB_BIND_HOST:-0.0.0.0}"
-  WEB_PUBLIC_HOST="${WEB_PUBLIC_HOST:-127.0.0.1}"
-  WEB_PUBLIC_SCHEME="${WEB_PUBLIC_SCHEME:-http}"
 }

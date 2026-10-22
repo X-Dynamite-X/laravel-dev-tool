@@ -135,13 +135,20 @@ require_system_access() {
   fi
 
   askpass_bin="$(find_sudo_askpass_helper)"
-  if [[ -n "$askpass_bin" && -n "${DISPLAY:-}" ]]; then
+  if [[ -n "$askpass_bin" && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
     SUDO_MODE="askpass"
     SUDO_ASKPASS_BIN="$askpass_bin"
     if sudo_cmd -v 2>/dev/null; then
       record_sudo_session 600
       return 0
     fi
+  fi
+
+  # The desktop app runs commands on a pseudo-terminal nobody types into, so a
+  # cancelled GUI prompt must fail instead of waiting on a tty password prompt.
+  if [[ "${LARAVEL_DEV_GUI:-}" == "1" ]]; then
+    echo "Error: authentication was cancelled."
+    exit 1
   fi
 
   if [[ -t 0 ]]; then

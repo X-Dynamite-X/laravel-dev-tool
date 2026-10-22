@@ -35,18 +35,24 @@ source "$BASE_DIR/core/PHPManager.sh"
 source "$BASE_DIR/core/GitManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/SupervisorManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/AppManager.sh"
 
 load_config
 
 usage() {
   cat <<USAGE
 Usage:
-  laravel-dev create <project> <php-version>
-  laravel-dev link <project> <path> [php-version]
+  laravel-dev create <project> <php-version> [domain]
+  laravel-dev link <project> <path> [php-version] [domain]
+  laravel-dev unlink <project>
+  laravel-dev link-app <project> <path> [next|nuxt|vite|node|django] [port] [domain]
+  laravel-dev create-app <next|nuxt|django> <project> [port] [domain]
+  laravel-dev detect <path>
   laravel-dev delete <project>
   laravel-dev repair <project>
   laravel-dev expose <project> <local|lan|public_tunnel|public_dns>
-  laravel-dev git-clone <project> <repository-url> [php-version] [token]
+  laravel-dev git-clone <project> <repository-url> [php-version] [token] [domain] [port]
   laravel-dev git-fetch <project-or-path>
   laravel-dev git-pull <project-or-path>
   laravel-dev git-push <project-or-path>
@@ -56,12 +62,14 @@ Usage:
   laravel-dev auth-sudo-status
   laravel-dev configure-db <project> [path]
   laravel-dev diagnose <project>
+  laravel-dev worker-setup <project> [php-version]
+  laravel-dev worker <start|stop|restart> <project>
+  laravel-dev service <start|stop|restart> <unit>
   laravel-dev list
   laravel-dev php-versions
   laravel-dev php-fpm-services
   laravel-dev start
   laravel-dev stop
-  laravel-dev dashboard
   laravel-dev app
 USAGE
 }
@@ -94,32 +102,15 @@ validate_php_version() {
   exit 1
 }
 
-open_dashboard() {
-  local port="${WEB_PORT:-4040}"
-  local bind_host="${WEB_BIND_HOST:-0.0.0.0}"
-  local public_host="${WEB_PUBLIC_HOST:-127.0.0.1}"
-  local public_scheme="${WEB_PUBLIC_SCHEME:-http}"
-  local url="${public_scheme}://${public_host}:$port"
-
-  if command -v xdg-open >/dev/null 2>&1; then
-    (sleep 1 && xdg-open "$url" >/dev/null 2>&1) &
-  fi
-
-  php -S "${bind_host}:$port" -t "$BASE_DIR/public"
-}
-
 open_desktop_app() {
-  export WEB_PORT="${WEB_PORT:-4040}"
-  export WEB_BIND_HOST="${WEB_BIND_HOST:-0.0.0.0}"
-  export WEB_PUBLIC_HOST="${WEB_PUBLIC_HOST:-127.0.0.1}"
-  export WEB_PUBLIC_SCHEME="${WEB_PUBLIC_SCHEME:-http}"
-  export WEB_APP_HOST="${WEB_APP_HOST:-127.0.0.1}"
-  python3 "$BASE_DIR/ui/linux-app.py"
+  export LARAVEL_DEV_BASE_DIR="$BASE_DIR"
+  exec python3 "$BASE_DIR/ui/app.py" "$@"
 }
 
 case "$COMMAND" in
   create)
-    CUSTOM_DOMAIN="${3:-}"
+    # $3 is the PHP version; the optional custom domain is the 4th argument.
+    CUSTOM_DOMAIN="${ARG3:-}"
     if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
       usage
       exit 1
@@ -192,6 +183,11 @@ case "$COMMAND" in
     fi
     validate_project_name "$PROJECT"
     require_system_access
+    REPAIR_TYPE="$(get_project_field "$PROJECT" "PROJECT_TYPE" 2>/dev/null || true)"
+    if [[ -n "$REPAIR_TYPE" && "$REPAIR_TYPE" != "laravel" ]]; then
+      repair_app "$PROJECT"
+      exit 0
+    fi
     repair_project "$PROJECT"
 
     REPAIR_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
@@ -204,6 +200,10 @@ case "$COMMAND" in
       echo "Usage: laravel-dev expose <project> <local|lan|public_tunnel|public_dns>"
       exit 1
     fi
+    if ! declare -F expose_project >/dev/null 2>&1; then
+      echo "Error: 'expose' is not implemented yet in this version."
+      exit 1
+    fi
     expose_project "$PROJECT" "$PHP_VERSION"
     ;;
 
@@ -212,7 +212,8 @@ case "$COMMAND" in
     GIT_REPOSITORY_URL="${ARG2:-}"
     GIT_PHP_VERSION="${ARG3:-$(default_php_version)}"
     GIT_TOKEN="${ARG4:-}"
-    GIT_DOMAIN="${ARG5:-}"
+    GIT_DOMAIN="${6:-}"
+    GIT_PORT="${7:-}"
 
     if [[ -z "$PROJECT" || -z "$GIT_REPOSITORY_URL" ]]; then
       echo "Usage: laravel-dev git-clone <project> <repository-url> [php-version] [token] [domain]"
@@ -223,7 +224,7 @@ case "$COMMAND" in
     validate_domain_project_name "$PROJECT"
     validate_php_version "$GIT_PHP_VERSION"
     require_system_access
-    clone_project_repo "$PROJECT" "$GIT_REPOSITORY_URL" "$GIT_PHP_VERSION" "$GIT_TOKEN" "$GIT_DOMAIN"
+    clone_project_repo "$PROJECT" "$GIT_REPOSITORY_URL" "$GIT_PHP_VERSION" "$GIT_TOKEN" "$GIT_DOMAIN" "$GIT_PORT"
     ;;
 
   git-fetch)
@@ -314,6 +315,95 @@ case "$COMMAND" in
     diagnose_project "$PROJECT"
     ;;
 
+  worker-setup)
+    if [[ -z "$PROJECT" ]]; then
+      echo "Usage: laravel-dev worker-setup <project> [php-version]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    WORKER_PATH="$(get_project_field "$PROJECT" "PROJECT_PATH" 2>/dev/null || true)"
+    WORKER_PATH="${WORKER_PATH:-$SITES_DIR/$PROJECT}"
+    WORKER_PHP_VERSION="${PHP_VERSION:-$(detect_project_php_version "$PROJECT")}"
+    WORKER_PHP_BIN="$(resolve_php_binary "$WORKER_PHP_VERSION")"
+    if [[ -z "$WORKER_PHP_BIN" ]]; then
+      echo "Error: PHP $WORKER_PHP_VERSION binary not found."
+      exit 1
+    fi
+    require_system_access
+    if ! supervisor_is_installed && ! ensure_supervisor_installed; then
+      exit 1
+    fi
+    create_supervisor_config "$PROJECT" "$WORKER_PATH" "$WORKER_PHP_BIN"
+    reload_supervisor
+    start_supervisor_worker "$PROJECT" || true
+    ;;
+
+  link-app)
+    APP_PATH="${3:-}"
+    if [[ -z "$PROJECT" || -z "$APP_PATH" ]]; then
+      echo "Usage: laravel-dev link-app <project> <path> [type] [port] [domain]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    validate_domain_project_name "$PROJECT"
+    require_system_access
+    link_app "$PROJECT" "$APP_PATH" "${4:-}" "${5:-}" "${6:-}"
+    ;;
+
+  create-app)
+    APP_TYPE="$ARG1"
+    APP_NAME="$ARG2"
+    if [[ -z "$APP_TYPE" || -z "$APP_NAME" ]]; then
+      echo "Usage: laravel-dev create-app <next|nuxt|django> <project> [port] [domain]"
+      exit 1
+    fi
+    validate_project_name "$APP_NAME"
+    validate_domain_project_name "$APP_NAME"
+    require_system_access
+    create_app "$APP_TYPE" "$APP_NAME" "${4:-}" "${5:-}"
+    ;;
+
+  detect)
+    if [[ -z "$ARG1" || ! -d "$ARG1" ]]; then
+      echo "Usage: laravel-dev detect <path>"
+      exit 1
+    fi
+    detect_project_type "$ARG1"
+    ;;
+
+  worker)
+    WORKER_ACTION="$ARG1"
+    WORKER_PROJECT="$ARG2"
+    if [[ ! "$WORKER_ACTION" =~ ^(start|stop|restart)$ || -z "$WORKER_PROJECT" ]]; then
+      echo "Usage: laravel-dev worker <start|stop|restart> <project>"
+      exit 1
+    fi
+    validate_project_name "$WORKER_PROJECT"
+    if ! supervisor_is_installed; then
+      echo "Error: supervisor is not installed. Run: laravel-dev worker-setup $WORKER_PROJECT"
+      exit 1
+    fi
+    if [[ ! -f "$(get_supervisor_config_file "$WORKER_PROJECT")" ]]; then
+      echo "Error: no queue worker configured for '$WORKER_PROJECT'. Run: laravel-dev worker-setup $WORKER_PROJECT"
+      exit 1
+    fi
+    require_system_access
+    sudo_cmd supervisorctl "$WORKER_ACTION" "laravel-dev-${WORKER_PROJECT}:*"
+    ;;
+
+  service)
+    SERVICE_ACTION="$ARG1"
+    SERVICE_UNIT="$ARG2"
+    if [[ ! "$SERVICE_ACTION" =~ ^(start|stop|restart)$ \
+          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|php[0-9.]*-fpm)$ ]]; then
+      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|phpX.Y-fpm>"
+      exit 1
+    fi
+    require_system_access
+    sudo_cmd systemctl "$SERVICE_ACTION" "$SERVICE_UNIT"
+    echo "$SERVICE_UNIT: $(systemctl is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+    ;;
+
   list)
     if list_registered_project_names | grep -q . 2>/dev/null; then
       list_registered_project_names | sort -u
@@ -348,12 +438,9 @@ case "$COMMAND" in
     done < <(list_php_fpm_services)
     ;;
 
-  dashboard)
-    open_dashboard
-    ;;
-
-  app)
-    open_desktop_app
+  app|dashboard)
+    shift
+    open_desktop_app "$@"
     ;;
 
   *)

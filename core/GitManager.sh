@@ -115,7 +115,9 @@ clone_project_repo() {
   local php_version="$3"
   local token="${4:-}"
   local custom_domain="${5:-}"
+  local port="${6:-}"
   local dir="$SITES_DIR/$name"
+  local type=""
   local output=""
 
   ensure_git_available
@@ -139,11 +141,16 @@ clone_project_repo() {
 
   [[ -n "$output" ]] && printf '%s\n' "$output"
 
-  if [[ -f "$dir/artisan" || -f "$dir/public/index.php" ]]; then
+  type="$(detect_project_type "$dir")"
+  if [[ "$type" == "laravel" || ( -z "$type" && -f "$dir/public/index.php" ) ]]; then
     echo "Laravel-style project detected. Linking it into Laravel Dev..."
     link_project "$name" "$dir" "$php_version" "$custom_domain"
+  elif [[ -n "$type" ]]; then
+    echo "Detected a $type app. Linking it into Laravel Dev..."
+    link_app "$name" "$dir" "$type" "$port" "$custom_domain"
+    echo "Install its dependencies from the app (or run them yourself), then press Start."
   else
-    echo "Clone completed, but Laravel entry files were not detected."
+    echo "Clone completed, but no supported project type was detected."
     echo "The repository was downloaded only and was not linked into Nginx automatically."
   fi
 }

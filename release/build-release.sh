@@ -28,7 +28,6 @@ cp -r \
   "$ROOT_DIR/bin" \
   "$ROOT_DIR/config" \
   "$ROOT_DIR/core" \
-  "$ROOT_DIR/public" \
   "$ROOT_DIR/ui" \
   "$ROOT_DIR/assets" \
   "$ROOT_DIR/install.sh" \

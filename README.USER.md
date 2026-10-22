@@ -30,6 +30,7 @@ If your distro/package names differ, install these manually:
 - `php`, `php-fpm`, `php-mysql`
 - `composer`
 - `python3`, `python3-gi`, `gtk3`, `webkit2gtk`
+- optional, for the tray icon: `gir1.2-ayatanaappindicator3-0.1` (or `libayatana-appindicator`)
 
 ## 3) Start App
 Run:
@@ -38,15 +39,15 @@ laravel-dev app
 ```
 Or open from app menu: **Laravel Dev**
 
-The dashboard now listens on all interfaces by default through `0.0.0.0`.
+Closing the window keeps Laravel Dev in the tray (turn this off in Settings).
+Settings → "Launch at login" starts it quietly in the tray.
 
-If you want a specific URL or host:
-
-- Set `WEB_PUBLIC_HOST` in `~/.config/laravel-dev/config.env`
-- Optionally point a custom DNS host or reverse proxy to the machine
+Keyboard shortcuts: `Ctrl+N` add site · `Ctrl+F` search · `Ctrl+R` refresh ·
+`` Ctrl+` `` activity · `Ctrl+1/2/3` switch page · `Esc` close.
 
 ## 4) Create Project
-Inside app UI, create a project with selected PHP version.
+Click **Add site** and choose a new Laravel app, an existing folder, or a Git repository.
+Laravel folders already inside your sites directory are listed automatically with a **Link** button.
 
 CLI alternative:
 ```bash
@@ -56,15 +57,33 @@ Then open:
 - `http://myproject.test`
 
 
-## 5) Useful Commands
+### Next.js, Nuxt, Vite, Node and Django
+**Add site** → *New project* can create Laravel, Next.js, Nuxt or Django apps; *Existing folder* detects the
+type automatically. Each app gets a `.test` domain; press **Start** (▶) to run its dev server.
+The drawer lets you switch between development and production mode, edit the command (`{port}` is
+replaced with the app's port), run npm scripts or `manage.py`, and read the server output.
+Django uses the project's virtualenv (`.venv`, `venv`, or one in a parent folder).
+
+## 5) Remote Servers (SSH)
+Open **Servers** → **Add server** (or pick a host from `~/.ssh/config`). Nothing is installed on the server.
+
+- **Overview**: CPU, memory, disk, uptime, and start/stop/restart for nginx, MySQL/MariaDB, PHP-FPM, Redis, Supervisor…
+- **Sites**: Laravel, Next.js, Nuxt and Django projects found in nginx configs, pm2 processes,
+  `/var/www`, `/srv` and home folders. **Deploy** adapts to the type:
+  - Laravel: git pull → composer install --no-dev → migrate --force → optimize → queue:restart
+  - Next.js / Nuxt: git pull → npm ci (or pnpm/yarn/bun) → build → `pm2 reload` or `systemctl restart`
+  - Django: git pull → pip install -r requirements.txt → migrate → collectstatic → restart the systemd unit
+  Plus artisan / manage.py commands, maintenance mode and live logs (laravel.log, pm2 logs or journalctl).
+- **Files**: browse, upload, download (folders as .tar.gz), rename and delete. Clicking a file opens it
+  in your editor; every save is uploaded back automatically.
+- **SSH terminal** opens your terminal already connected (and in the site's folder from a site).
+
+Key-based login is recommended; password logins are asked once per connection.
+
+## 6) Useful Commands
 List projects:
 ```bash
 laravel-dev list
-```
-
-Expose a managed project:
-```bash
-laravel-dev expose my-frontend lan
 ```
 
 Repair project setup:
@@ -82,12 +101,12 @@ Stop core services:
 laravel-dev stop
 ```
 
-## 6) Uninstall
+## 7) Uninstall
 ```bash
 sudo /opt/laravel-dev/uninstall.sh
 ```
 
-## 7) If Desktop App Does Not Open
+## 8) If Desktop App Does Not Open
 Install GUI dependencies manually:
 ```bash
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1

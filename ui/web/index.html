@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Laravel Dev</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="logo.svg" alt="" class="brand-logo">
+        <div>
+          <div class="brand-name">Laravel Dev</div>
+          <div class="brand-version" id="version"></div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="sites"><span data-icon="globe"></span>Sites<span class="nav-count" id="nav-sites-count"></span></button>
+        <button class="nav-item" data-view="servers"><span data-icon="cloud"></span>Servers<span class="nav-count" id="nav-servers-count"></span></button>
+        <button class="nav-item" data-view="services"><span data-icon="server"></span>Services</button>
+        <button class="nav-item" data-view="settings"><span data-icon="settings"></span>Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-services" id="mini-services"></div>
+        <button class="activity-btn" id="activity-toggle">
+          <span data-icon="terminal"></span>Activity
+          <span class="badge" id="activity-badge" hidden></span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- Sites -->
+      <section class="view" id="view-sites">
+        <header class="view-header">
+          <div>
+            <h1>Sites</h1>
+            <p class="subtitle" id="sites-subtitle"></p>
+          </div>
+          <div class="header-actions">
+            <div class="search">
+              <span data-icon="search"></span>
+              <input id="site-search" type="search" placeholder="Search sites" autocomplete="off">
+              <kbd>Ctrl F</kbd>
+            </div>
+            <button class="btn icon-btn" id="refresh-sites" title="Refresh (Ctrl R)"><span data-icon="refresh"></span></button>
+            <button class="btn primary" id="add-site"><span data-icon="plus"></span>Add site</button>
+          </div>
+        </header>
+        <div class="view-body" id="sites-body"></div>
+      </section>
+
+      <!-- Servers -->
+      <section class="view" id="view-servers" hidden></section>
+
+      <!-- Services -->
+      <section class="view" id="view-services" hidden>
+        <header class="view-header">
+          <div>
+            <h1>Services</h1>
+            <p class="subtitle">Everything your sites need to run.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn" data-services="stop"><span data-icon="stop"></span>Stop all</button>
+            <button class="btn primary" data-services="start"><span data-icon="play"></span>Start all</button>
+          </div>
+        </header>
+        <div class="view-body">
+          <div class="service-grid" id="service-grid"></div>
+          <h2 class="section-title">PHP versions</h2>
+          <div class="php-list" id="php-list"></div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section class="view" id="view-settings" hidden>
+        <header class="view-header">
+          <div>
+            <h1>Settings</h1>
+            <p class="subtitle">Saved to ~/.config/laravel-dev</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn primary" id="save-settings"><span data-icon="check"></span>Save</button>
+          </div>
+        </header>
+        <div class="view-body">
+          <form id="settings-form" class="settings" autocomplete="off">
+            <div class="card">
+              <h3>General</h3>
+              <label class="row">
+                <span><b>Sites directory</b><small>New projects are created here. Laravel folders inside it show up automatically.</small></span>
+                <span class="input-group">
+                  <input name="LARAVEL_SITES_DIR" required>
+                  <button type="button" class="btn" data-pick="LARAVEL_SITES_DIR">Browse</button>
+                </span>
+              </label>
+              <label class="row">
+                <span><b>Default PHP</b><small>Preselected when adding a site.</small></span>
+                <select name="default_php" data-pref></select>
+              </label>
+              <label class="row">
+                <span><b>Editor</b><small>Used by "Open in editor".</small></span>
+                <select name="editor" data-pref></select>
+              </label>
+              <label class="row">
+                <span><b>Appearance</b></span>
+                <select name="theme" data-pref>
+                  <option value="system">System</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select>
+              </label>
+              <label class="row" id="tray-row">
+                <span><b>Keep running in the tray</b><small>Closing the window hides it; quit from the tray icon.</small></span>
+                <input type="checkbox" class="switch" name="close_to_tray" data-pref>
+              </label>
+              <label class="row">
+                <span><b>Launch at login</b><small>Starts quietly in the tray.</small></span>
+                <input type="checkbox" class="switch" name="autostart" data-pref>
+              </label>
+            </div>
+
+            <div class="card">
+              <h3>Database</h3>
+              <p class="muted">Written into each site's <code>.env</code> when it is created, linked or repaired.</p>
+              <div class="grid-2">
+                <label class="field"><span>Type</span>
+                  <select name="DB_TYPE">
+                    <option value="mysql">MySQL</option>
+                    <option value="mariadb">MariaDB</option>
+                    <option value="pgsql">PostgreSQL</option>
+                    <option value="sqlite">SQLite</option>
+                  </select>
+                </label>
+                <label class="field"><span>Host</span><input name="DB_HOST"></label>
+                <label class="field"><span>Port</span><input name="DB_PORT" inputmode="numeric"></label>
+                <label class="field"><span>Username</span><input name="DB_USER"></label>
+                <label class="field span-2"><span>Password</span><input name="DB_PASSWORD" type="password"></label>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Site drawer -->
+  <div class="scrim" id="drawer-scrim" hidden></div>
+  <aside class="drawer" id="site-drawer" aria-hidden="true"></aside>
+
+  <!-- Activity panel -->
+  <section class="activity" id="activity" aria-hidden="true">
+    <header class="activity-header">
+      <h3><span data-icon="terminal"></span>Activity</h3>
+      <button class="btn icon-btn ghost" id="activity-close" title="Close"><span data-icon="x"></span></button>
+    </header>
+    <div class="activity-body">
+      <ul class="task-list" id="task-list"></ul>
+      <div class="task-output">
+        <div class="task-output-header" id="task-output-header"></div>
+        <pre id="task-output"></pre>
+      </div>
+    </div>
+  </section>
+
+  <div class="modal-root" id="modal-root" hidden></div>
+  <div class="toasts" id="toasts"></div>
+
+  <script src="app.js"></script>
+  <script src="servers.js"></script>
+</body>
+</html>

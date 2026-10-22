@@ -87,6 +87,9 @@ ensure_log_directory() {
         mkdir -p "$SUPERVISOR_LOG_DIR"
         chmod 700 "$SUPERVISOR_LOG_DIR"
     fi
+    if [[ -n "${SUDO_USER:-}" && "$(id -u)" -eq 0 ]]; then
+        chown -R "$SUDO_USER": "$SUPERVISOR_LOG_DIR" 2>/dev/null || true
+    fi
 }
 
 get_queue_config() {
@@ -154,7 +157,8 @@ create_supervisor_config() {
     # Generate supervisor config
     local log_file="${SUPERVISOR_LOG_DIR}/laravel-dev-${project_name}.log"
     local current_user
-    current_user="${USER:-$(id -un)}"
+    # When invoked through sudo (e.g. from the dashboard) $USER is root.
+    current_user="${SUDO_USER:-${USER:-$(id -un)}}"
 
     sudo_cmd mkdir -p "$SUPERVISOR_CONF_DIR"
 

@@ -4,9 +4,9 @@ This guide is for the project owner/maintainer.
 
 ## 1) Project Structure
 - `bin/laravel-dev`: main CLI
-- `core/`: managers (project, registry, node, nginx, database, php, config)
-- `public/`: dashboard backend/UI
-- `ui/linux-app.py`: desktop app window (Linux GUI)
+- `core/`: managers (project, registry, nginx, database, php, git, supervisor, config)
+- `ui/app.py`: desktop app (GTK window, tray icon, task runner, JS bridge)
+- `ui/web/`: app interface (HTML/CSS/JS, no build step)
 - `assets/laravel-dev.desktop`: app launcher
 - `install.sh` / `uninstall.sh`: local install/remove
 - `release/build-release.sh`: build distributable release
@@ -51,19 +51,20 @@ Optional integrity verification assets:
 - `dist/laravel-dev-<version>.tar.gz.sha256`
 
 ## 5) Packaging Notes
-- This project is script-based (Bash/PHP/Python). Full source hiding is not realistic on Linux.
+- This project is script-based (Bash/Python). Full source hiding is not realistic on Linux.
 - Current release flow provides checksum verification to detect tampering.
 
 ## 6) Dependencies (Target Machine)
 Required:
 - `bash`, `sudo`, `php`, `composer`, `nginx`, `mysql` or `mariadb`
-- `node`, `npm`
 
 Desktop app runtime:
 - `python3`
 - `python3-gi`
 - `gir1.2-gtk-3.0`
 - `gir1.2-webkit2-4.1` (or `gir1.2-webkit2-4.0`)
+- `zenity` (password prompt)
+- `gir1.2-ayatanaappindicator3-0.1` (optional, tray icon)
 
 Optional but supported:
 

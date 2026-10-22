@@ -196,7 +196,7 @@ create_nginx() {
   local php_version="$2"
   local custom_path="${3:-}"
   local custom_domain="${4:-}"
-  local domain="${custom_domain:-${name}.test}"
+  local domain=""
   local socket
   local config
   local project_root
@@ -204,10 +204,18 @@ create_nginx() {
 
   # Read project path from registry if available and no custom path provided
   if [[ -z "$custom_path" ]] && declare -F get_project_field >/dev/null 2>&1; then
-    project_dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || printf '%s' "$SITES_DIR/$name")"
+    project_dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || true)"
   else
-    project_dir="${custom_path:-$SITES_DIR/$name}"
+    project_dir="$custom_path"
   fi
+  project_dir="${project_dir:-$SITES_DIR/$name}"
+
+  # Without an explicit domain, reuse the registered one so repair doesn't
+  # silently reset a custom domain back to <name>.test.
+  if [[ -z "$custom_domain" ]] && declare -F get_project_field >/dev/null 2>&1; then
+    custom_domain="$(get_project_field "$name" "DOMAIN" 2>/dev/null || true)"
+  fi
+  domain="${custom_domain:-${name}.test}"
 
   socket="$(get_php_socket "$php_version")"
   config="$(get_nginx_config_path "$name")"
@@ -254,6 +262,15 @@ create_nginx() {
     exit 1
   fi
 
+  activate_nginx_site "$name" "$config" "$domain"
+}
+
+# Enable a site config, map its domain in /etc/hosts and reload nginx.
+activate_nginx_site() {
+  local name="$1"
+  local config="$2"
+  local domain="$3"
+
   # ── Symlink: sites-available → sites-enabled ──────────────────────────
   # When the sites-available/sites-enabled layout is present (Debian/Ubuntu),
   # ensure sites-enabled exists and the symlink is always created/updated.
@@ -293,13 +310,18 @@ create_nginx() {
 
 diagnose_project() {
   local name="$1"
-  local domain="${name}.test"
+  local domain=""
   local config
-  local project_root
+  local project_root=""
   local project_public
 
+  if declare -F get_project_field >/dev/null 2>&1; then
+    domain="$(get_project_field "$name" "DOMAIN" 2>/dev/null || true)"
+    project_root="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || true)"
+  fi
+  domain="${domain:-${name}.test}"
+  project_root="${project_root:-$SITES_DIR/$name}"
   config="$(get_nginx_config_path "$name")"
-  project_root="$SITES_DIR/$name"
   project_public="$project_root/public"
 
   echo "Project: $name"
