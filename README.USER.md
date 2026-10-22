@@ -3,8 +3,19 @@
 This guide is for users who download the release installer.
 
 ## 1) Download
-Download file:
-- `laravel-dev-installer.sh`
+- Linux: `laravel-dev-installer.sh`
+- macOS / Windows: `laravel-dev-desktop.zip`
+
+### macOS and Windows
+1. Install Python 3.10+ (python.org; on Windows tick "Add python.exe to PATH").
+2. Unzip `laravel-dev-desktop.zip`.
+3. Double-click `start-macos.command` (macOS) or `start-windows.bat` (Windows). The first start
+   installs the Python packages from `requirements.txt` (pywebview, PyMySQL, psycopg).
+
+On macOS and Windows Laravel Dev changes nothing on your system: every site runs its own server on
+a `localhost` port (Laravel through `php artisan serve`, Next/Nuxt through their dev server, Django
+through `manage.py runserver`). PHP, Composer, Node, Python and Git are used from your PATH — the
+**Tools** page shows what was found. Remote servers need an SSH key (or ssh-agent) on Windows.
 
 ## 2) Install
 Open terminal in download folder and run:
@@ -30,6 +41,7 @@ If your distro/package names differ, install these manually:
 - `php`, `php-fpm`, `php-mysql`
 - `composer`
 - `python3`, `python3-gi`, `gtk3`, `webkit2gtk`
+- `python3-pymysql` (Database page, MySQL/MariaDB); `python3-psycopg2` for PostgreSQL
 - optional, for the tray icon: `gir1.2-ayatanaappindicator3-0.1` (or `libayatana-appindicator`)
 
 ## 3) Start App
@@ -43,11 +55,13 @@ Closing the window keeps Laravel Dev in the tray (turn this off in Settings).
 Settings → "Launch at login" starts it quietly in the tray.
 
 Keyboard shortcuts: `Ctrl+N` add site · `Ctrl+F` search · `Ctrl+R` refresh ·
-`` Ctrl+` `` activity · `Ctrl+1/2/3` switch page · `Esc` close.
+`` Ctrl+` `` activity · `Ctrl+1…5` switch page · `Esc` close.
+Database page: `Ctrl+Enter` run query · `Ctrl+S` save edits · `Ctrl+T` new query · `Ctrl+W` close tab ·
+`F5` reload rows · `Delete` delete selected rows.
 
 ## 4) Create Project
 Click **Add site** and choose a new Laravel app, an existing folder, or a Git repository.
-Laravel folders already inside your sites directory are listed automatically with a **Link** button.
+Projects already inside your **www folder** (Settings) are listed automatically with a **Link** button.
 
 CLI alternative:
 ```bash
@@ -55,6 +69,34 @@ laravel-dev create myproject 8.4
 ```
 Then open:
 - `http://myproject.test`
+
+When you link a folder from somewhere else, choose where it should live:
+- **Move** — the folder moves into the www folder (the default)
+- **Copy** — a copy goes into the www folder; the original is untouched
+- **Shortcut** — a link in the www folder points to where the project is
+- **Leave it** — serve it from where it is
+
+The www folder can be `/var/www`: Laravel Dev asks for your password when it needs sudo there.
+
+### Environment variables
+Open a site → **Environment** (also for sites on your servers). Variables are listed like on Cloudflare
+or Vercel: Text or Secret (secrets are hidden until you click the eye), add, edit, delete, paste a
+whole `.env` with **Import .env**, or add what `.env.example` has and `.env` is missing. Nothing is
+written until you press **Save**; comments and order in the file are kept, and you get buttons to apply
+the change (clear Laravel's config cache, restart the app, redeploy on a server). You can switch
+between `.env`, `.env.local`, `.env.production`, … or create a new one.
+
+### Database
+The **Database** page works like Navicat, in the same window: connections on the left (your local
+server, each project's database read from its `.env`, connections you add), and tabs on the right for
+databases, tables and SQL queries.
+- Double-click a cell to edit it, add or delete rows, then **Save** — all changes go in one transaction
+- Filter with a `WHERE` clause or search every column, sort by clicking a header, page through big tables
+- Right-click a cell: copy value / row as JSON / row as INSERT, filter by value, set NULL
+- **Structure** and **DDL** tabs, rename / empty / drop tables, create / drop databases
+- Export a table (SQL, CSV, JSON) or a whole database (SQL); import an `.sql` file
+- On a server site, **Database** opens the server's database through SSH — no port is opened on the server
+MySQL, MariaDB, PostgreSQL and SQLite are supported.
 
 
 ### Next.js, Nuxt, Vite, Node and Django

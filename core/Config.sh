@@ -20,7 +20,7 @@ load_config() {
 
   # User-level config overrides system config and is always writable by the
   # current user without requiring sudo.
-  local user_config_file="$HOME/.config/laravel-dev/config.env"
+  local user_config_file="${XDG_CONFIG_HOME:-$HOME/.config}/laravel-dev/config.env"
   if [[ -f "$user_config_file" ]]; then
     # shellcheck source=/dev/null
     source "$user_config_file"

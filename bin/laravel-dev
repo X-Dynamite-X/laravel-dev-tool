@@ -37,6 +37,8 @@ source "$BASE_DIR/core/GitManager.sh"
 source "$BASE_DIR/core/SupervisorManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/AppManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/ReverbManager.sh"
 
 load_config
 
@@ -49,6 +51,7 @@ Usage:
   laravel-dev link-app <project> <path> [next|nuxt|vite|node|django] [port] [domain]
   laravel-dev create-app <next|nuxt|django> <project> [port] [domain]
   laravel-dev detect <path>
+  laravel-dev adopt <move|copy|symlink> <path> <project>
   laravel-dev delete <project>
   laravel-dev repair <project>
   laravel-dev secure [project]
@@ -65,6 +68,7 @@ Usage:
   laravel-dev diagnose <project>
   laravel-dev worker-setup <project> [php-version]
   laravel-dev worker <start|stop|restart> <project>
+  laravel-dev reverb <start|stop|restart|status|log> <project>
   laravel-dev service <start|stop|restart> <unit>
   laravel-dev list
   laravel-dev php-versions
@@ -374,6 +378,15 @@ case "$COMMAND" in
     create_app "$APP_TYPE" "$APP_NAME" "${4:-}" "${5:-}"
     ;;
 
+  adopt)
+    if [[ ! "$ARG1" =~ ^(move|copy|symlink)$ || -z "$ARG2" || -z "$ARG3" ]]; then
+      echo "Usage: laravel-dev adopt <move|copy|symlink> <path> <project>"
+      exit 1
+    fi
+    validate_project_name "$ARG3"
+    adopt_project "$ARG1" "$ARG2" "$ARG3"
+    ;;
+
   detect)
     if [[ -z "$ARG1" || ! -d "$ARG1" ]]; then
       echo "Usage: laravel-dev detect <path>"
@@ -400,6 +413,23 @@ case "$COMMAND" in
     fi
     require_system_access
     sudo_cmd supervisorctl "$WORKER_ACTION" "laravel-dev-${WORKER_PROJECT}:*"
+    ;;
+
+  reverb)
+    REVERB_ACTION="$ARG1"
+    REVERB_PROJECT="$ARG2"
+    if [[ ! "$REVERB_ACTION" =~ ^(start|stop|restart|status|log)$ || -z "$REVERB_PROJECT" ]]; then
+      echo "Usage: laravel-dev reverb <start|stop|restart|status|log> <project>"
+      exit 1
+    fi
+    validate_project_name "$REVERB_PROJECT"
+    case "$REVERB_ACTION" in
+      start)   start_reverb "$REVERB_PROJECT" ;;
+      stop)    stop_reverb "$REVERB_PROJECT" ;;
+      restart) restart_reverb "$REVERB_PROJECT" ;;
+      status)  status_reverb "$REVERB_PROJECT" ;;
+      log)     log_reverb "$REVERB_PROJECT" ;;
+    esac
     ;;
 
   service)

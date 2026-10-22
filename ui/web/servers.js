@@ -466,16 +466,28 @@ const Servers = (() => {
           <button class="quick-action" data-rsa="browser" ${site.url ? "" : "disabled"}>${icon("browser")}Browser</button>
           <button class="quick-action" data-rsa="files">${icon("folder")}Files</button>
           <button class="quick-action" data-rsa="terminal">${icon("terminal")}SSH here</button>
-          <button class="quick-action" data-rsa="env">${icon("file")}.env</button>
-          <button class="quick-action" data-rsa="log">${icon("pulse")}Logs</button>
+          <button class="quick-action" data-rsite-tab="env">${icon("env")}Variables</button>
+          <button class="quick-action" data-rsa="database">${icon("database")}Database</button>
         </div>
         <div class="tabs">
-          ${["actions", "logs"].map((t) => `<button class="tab ${t === S.siteTab ? "active" : ""}" data-rsite-tab="${t}">${t === "actions" ? "Actions" : "Logs"}</button>`).join("")}
+          ${["actions", "env", "logs"].map((t) => `<button class="tab ${t === S.siteTab ? "active" : ""}" data-rsite-tab="${t}">${{ actions: "Actions", env: "Environment", logs: "Logs" }[t]}</button>`).join("")}
         </div>
         <div id="rsite-tab"></div>
       </div>`;
 
+    el.classList.toggle("wide", S.siteTab === "env");
     const pane = $("#rsite-tab", el);
+    if (S.siteTab === "env") {
+      const laravelSite = (site.type || "laravel") === "laravel";
+      EnvEditor.mount(pane, { server: S.current, path: site.path }, {
+        afterSave: () => [
+          ...(laravelSite ? [{ label: "Rebuild config cache", run: () => runRemote("remote-artisan", { path: site.path, php: site.php, args: "config:cache" }) }] : []),
+          ...(site.pm2 || site.unit ? [{ label: "Restart app", run: () => runRemote("remote-restart", sitePayload(site)) }] : []),
+          { label: "Deploy", run: () => runRemote("remote-deploy", sitePayload(site)) },
+        ],
+      });
+      return;
+    }
     if (S.siteTab === "logs") {
       pane.innerHTML = `
         <div class="log-toolbar"><span class="muted">${site.type === "laravel" ? "storage/logs/laravel.log" : site.pm2 ? "pm2 logs" : site.unit ? `journalctl -u ${esc(site.unit)}` : "Logs"} · refreshes every 5s</span>
@@ -692,7 +704,12 @@ const Servers = (() => {
     }
 
     // remote site drawer
-    if ((el = d("[data-rsite-tab]"))) { S.siteTab = el.dataset.rsiteTab; return renderSite(); }
+    if ((el = d("[data-rsite-tab]"))) {
+      if (S.siteTab === "env" && el.dataset.rsiteTab !== "env" && EnvEditor.dirty()
+          && !(await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true }))) return;
+      S.siteTab = el.dataset.rsiteTab;
+      return renderSite();
+    }
     if ((el = d("[data-ra]"))) return runRemote("remote-artisan", { path: S.site.path, php: S.site.php, args: el.dataset.ra });
     if ((el = d("[data-rm]"))) return runRemote("remote-manage", { ...sitePayload(S.site), args: el.dataset.rm });
     if ((el = d("[data-rsa]"))) {
@@ -702,6 +719,16 @@ const Servers = (() => {
         case "files": closeDrawer(); S.tab = "files"; render(); return loadFiles(site.path);
         case "terminal": return api("server_terminal", { id: S.current, path: site.path });
         case "env": return editFile(joinPath(site.path, ".env"));
+        case "database":
+          try {
+            toast("success", "Opening the database through SSH…");
+            const target = await LD.call("server_db", { id: S.current, path: site.path });
+            closeDrawer();
+            setView("database");
+            return Database.open(target.conn, target.database);
+          } catch (err) {
+            return toast("error", "Couldn't open the database", err.message);
+          }
         case "log": S.siteTab = "logs"; return renderSite();
         case "log-refresh": return loadLog(true);
         case "deploy": return runRemote("remote-deploy", sitePayload(site));
@@ -737,21 +764,6 @@ const Servers = (() => {
     } catch (err) {
       toast("error", "Couldn't open file", err.message);
     }
-  }
-
-  function promptModal(title, label, value) {
-    return new Promise((resolve) => {
-      openModal(`
-        <form class="modal sm" id="prompt-form">
-          <div class="modal-header"><h2>${esc(title)}</h2></div>
-          <div class="modal-body"><label class="field"><span>${esc(label)}</span><input name="value" value="${esc(value)}" spellcheck="false"></label></div>
-          <div class="modal-footer"><button type="button" class="btn" data-dismiss>Cancel</button><button type="submit" class="btn primary">OK</button></div>
-        </form>`, (root) => {
-        const form = $("#prompt-form", root);
-        $("[data-dismiss]", form).addEventListener("click", () => { closeModal(); resolve(""); });
-        form.addEventListener("submit", (e) => { e.preventDefault(); const v = form.elements.value.value.trim(); closeModal(); resolve(v); });
-      });
-    });
   }
 
   return {

@@ -1,22 +1,27 @@
 """Remote servers over SSH — nothing is installed on the server.
 
 Everything goes through the system `ssh` binary, so ~/.ssh/config aliases,
-keys, the agent and known_hosts all work as they do in a terminal. One
-multiplexed master connection per server (ControlMaster) means a password or
-passphrase is asked once and later commands start instantly. Prompts —
-including "trust this host key?" — are shown through ui/ssh-askpass.sh.
+keys, the agent and known_hosts all work as they do in a terminal. On Linux
+and macOS one multiplexed master connection per server (ControlMaster) means a
+password or passphrase is asked once and later commands start instantly.
+Prompts — including "trust this host key?" — are shown through
+ui/ssh-askpass.sh. Windows' OpenSSH has no ControlMaster, so there every
+command opens its own connection and logins must use a key or ssh-agent.
 """
 
 import json
 import os
-import tempfile
 import re
 import shlex
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
+
+from osutil import IS_WINDOWS, NO_WINDOW, private_dir, private_file
 
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -124,13 +129,20 @@ class Remote:
         self.file = Path(config_dir) / "servers.json"
         self.cache_dir = Path(config_dir) / "runtime" / "remote"
         runtime = os.environ.get("XDG_RUNTIME_DIR")
-        self.control_dir = Path(runtime) / "laravel-dev-ssh" if runtime else Path(config_dir) / "runtime" / "ssh"
+        # Unix sockets have a short path limit (104 bytes on macOS): keep it short there.
+        self.control_dir = (Path(runtime) / "laravel-dev-ssh" if runtime
+                            else Path("/tmp") / f"laravel-dev-ssh-{os.getuid()}" if hasattr(os, "getuid")
+                            else Path(config_dir) / "runtime" / "ssh")
+        self.mux = not IS_WINDOWS
         self.askpass = str(Path(ui_dir) / "ssh-askpass.sh")
         self.emit = emit
         self.sudo_passwords = {}  # server id -> password, memory only
+        self.connected = {}  # server id -> time of the last good connection (no-mux mode)
+        self.forwards = {}  # (server id, host, port) -> local port of an SSH tunnel
+        self.tunnels = {}  # same key -> ssh process (no-mux mode)
         self.watched = {}  # local path -> {server, remote, mtime}
         self.lock = threading.Lock()
-        threading.Thread(target=self._watch_loop, daemon=True).start()
+        self.watcher = None
 
     # ── storage ─────────────────────────────────────────────
     def servers(self):
@@ -143,7 +155,7 @@ class Remote:
     def _save(self, servers):
         self.file.parent.mkdir(parents=True, exist_ok=True)
         self.file.write_text(json.dumps(servers, indent=2), encoding="utf-8")
-        os.chmod(self.file, 0o600)
+        private_file(self.file)
 
     def get(self, server_id):
         for server in self.servers():
@@ -196,20 +208,26 @@ class Remote:
     # ── ssh plumbing ────────────────────────────────────────
     def env(self):
         env = dict(os.environ)
-        env.update({"SSH_ASKPASS": self.askpass, "SSH_ASKPASS_REQUIRE": "force"})
+        if not IS_WINDOWS:
+            env.update({"SSH_ASKPASS": self.askpass, "SSH_ASKPASS_REQUIRE": "force"})
         return env
 
     def ssh_argv(self, server, tty=False, master=False):
-        # Only connect() creates the shared master. Clients never become one:
-        # a backgrounded master would inherit our output pipes and hang reads.
-        self.control_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.control_dir, 0o700)
-        argv = ["ssh", "-o", f"ControlPath={self.control_dir}/%C", "-o", "ServerAliveInterval=30",
-                "-o", "ConnectTimeout=15"]
-        if master:
-            argv += ["-o", "ControlMaster=yes", "-o", "ControlPersist=15m", "-f", "-N"]
+        argv = ["ssh", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=15"]
+        if not self.mux:
+            # No GUI prompts on Windows: fail fast instead of hanging on a password
+            # prompt, and trust a server's key the first time it is seen.
+            argv += ["-o", "StrictHostKeyChecking=accept-new", *([] if tty else ["-o", "BatchMode=yes"])]
+            argv += ["-t" if tty else "-T"]
         else:
-            argv += ["-o", "ControlMaster=no", "-t" if tty else "-T"]
+            # Only connect() creates the shared master. Clients never become one:
+            # a backgrounded master would inherit our output pipes and hang reads.
+            private_dir(self.control_dir)
+            argv += ["-o", f"ControlPath={self.control_dir}/%C"]
+            if master:
+                argv += ["-o", "ControlMaster=yes", "-o", "ControlPersist=15m", "-f", "-N"]
+            else:
+                argv += ["-o", "ControlMaster=no", "-t" if tty else "-T"]
         if server.get("port"):
             argv += ["-p", server["port"]]
         if server.get("user"):
@@ -228,16 +246,20 @@ class Remote:
         server = self.get(server_id)
         if self.check(server_id):
             return True
+        argv = self.ssh_argv(server, master=True) if self.mux else self.ssh_argv(server) + ["true"]
         with open(os.devnull, "wb") as devnull, tempfile.TemporaryFile() as err:
             try:
-                res = subprocess.run(self.ssh_argv(server, master=True), stdin=subprocess.DEVNULL,
-                                     stdout=devnull, stderr=err, timeout=180, env=self.env())
+                res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=devnull, stderr=err,
+                                     timeout=180, env=self.env(), creationflags=NO_WINDOW)
             except subprocess.TimeoutExpired as exc:
                 raise RemoteError("Timed out while connecting.") from exc
             err.seek(0)
             message = err.read().decode("utf-8", "replace")
         if res.returncode != 0:
+            if not self.mux and "Permission denied" in message:
+                message += "\nOn Windows, log in with an SSH key (ssh-agent or the key file in the server settings)."
             raise RemoteError(fmt_err(255, message))
+        self.connected[server_id] = time.time()
         return True
 
     def run(self, server, script, *args, data=None, timeout=60, binary=False):
@@ -246,29 +268,91 @@ class Remote:
             res = subprocess.run(
                 self.command(server, script, *args), input=data,
                 stdin=None if data is not None else subprocess.DEVNULL,
-                capture_output=True, timeout=timeout, env=self.env(),
+                capture_output=True, timeout=timeout, env=self.env(), creationflags=NO_WINDOW,
             )
         except subprocess.TimeoutExpired as exc:
             raise RemoteError("The server took too long to answer.") from exc
         out = res.stdout if binary else res.stdout.decode("utf-8", errors="replace")
         return res.returncode, out, res.stderr.decode("utf-8", errors="replace")
 
+    def _control(self, server, op, *extra):
+        argv = self.ssh_argv(server)
+        argv[-2:-2] = ["-O", op, *extra]
+        return subprocess.run(argv, capture_output=True, env=self.env(), timeout=20)
+
     def check(self, server_id):
         server = self.get(server_id)
-        argv = self.ssh_argv(server)
-        argv.insert(-2, "-O")
-        argv.insert(-2, "check")
-        res = subprocess.run(argv, capture_output=True, env=self.env())
-        return res.returncode == 0
+        if not self.mux:
+            return time.time() - self.connected.get(server_id, 0) < 900
+        return self._control(server, "check").returncode == 0
 
     def disconnect(self, server_id):
         server = self.get(server_id)
-        argv = self.ssh_argv(server)
-        argv.insert(-2, "-O")
-        argv.insert(-2, "exit")
-        subprocess.run(argv, capture_output=True, env=self.env())
+        with self.lock:
+            keys = [k for k in self.forwards if k[0] == server_id]
+            for key in keys:
+                self.forwards.pop(key, None)
+                proc = self.tunnels.pop(key, None)
+                if proc and proc.poll() is None:
+                    proc.terminate()
+        if self.mux:
+            self._control(server, "exit")
+        self.connected.pop(server_id, None)
         self.sudo_passwords.pop(server_id, None)
         return True
+
+    def disconnect_all(self):
+        for server in self.servers():
+            if self.check(server["id"]) or any(k[0] == server["id"] for k in self.forwards):
+                try:
+                    self.disconnect(server["id"])
+                except (RemoteError, OSError, subprocess.SubprocessError):
+                    pass
+
+    # ── tunnels (databases on the server) ───────────────────
+    @staticmethod
+    def _port_open(port):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    def forward(self, server_id, host, port):
+        """Forward a free local port to host:port as seen from the server; returns the local port."""
+        if not HOST_RE.fullmatch(host or "") or not 0 < int(port) < 65536:
+            raise RemoteError("Invalid tunnel target")
+        key = (server_id, host, int(port))
+        with self.lock:
+            local = self.forwards.get(key)
+            proc = self.tunnels.get(key)
+        if local and (proc is None or proc.poll() is None) and self.check(server_id):
+            return local
+        server = self.get(server_id)
+        self.connect(server_id)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            local = sock.getsockname()[1]
+        spec = f"127.0.0.1:{local}:{host}:{port}"
+        if self.mux:
+            res = self._control(server, "forward", "-L", spec)
+            if res.returncode != 0:
+                raise RemoteError(fmt_err(res.returncode, res.stderr.decode("utf-8", "replace")))
+        else:
+            argv = self.ssh_argv(server)
+            argv[-2:-2] = ["-N", "-L", spec, "-o", "ExitOnForwardFailure=yes"]
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, env=self.env(), creationflags=NO_WINDOW)
+            with self.lock:
+                self.tunnels[key] = proc
+        deadline = time.time() + 15
+        while not self._port_open(local):
+            if time.time() > deadline:
+                raise RemoteError("The SSH tunnel to the database did not come up.")
+            time.sleep(0.15)
+        with self.lock:
+            self.forwards[key] = local
+        return local
 
     # ── queries ─────────────────────────────────────────────
     def list(self):
@@ -439,11 +523,49 @@ class Remote:
             raise RemoteError(fmt_err(code, err))
         local = self.local_copy(server_id, remote_path)
         local.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.cache_dir, 0o700)
+        private_dir(self.cache_dir)
         local.write_bytes(data)
         with self.lock:
             self.watched[str(local)] = {"server": server_id, "remote": remote_path, "mtime": local.stat().st_mtime}
+            if self.watcher is None:  # only poll for saves once something was opened
+                self.watcher = threading.Thread(target=self._watch_loop, daemon=True)
+                self.watcher.start()
         return str(local)
+
+    # ── small text files (.env editor) ──────────────────────
+    ENV_SCRIPT = r"""
+cd -- "$1" 2>/dev/null || { echo "Cannot open $1" >&2; exit 3; }
+for f in .env .env.* ; do
+  case "$f" in .env.example|.env.sample|.env.dist|*.bak|*~) continue ;; esac
+  [ -f "$f" ] && printf 'file\t%s\n' "$f"
+done
+for f in .env.example .env.sample .env.dist; do [ -f "$f" ] && { printf 'example\t%s\n' "$f"; break; }; done
+if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
+"""
+
+    def read_env(self, server_id, project, name):
+        """Returns (env file names, text or None when missing, example text or None)."""
+        server = self.get(server_id)
+        code, out, err = self.run(server, self.ENV_SCRIPT, project, name, timeout=30)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+        head, _, content = out.partition("content\n")
+        files, example = [], None
+        for line in head.splitlines():
+            kind, _, value = line.partition("\t")
+            if kind == "file":
+                files.append(value)
+            elif kind == "example":
+                _, ex, _ = self.run(server, 'cat -- "$1/$2"', project, value, timeout=30)
+                example = ex
+        return files, (content if "content\n" in out else None), example
+
+    def write_env(self, server_id, path, text):
+        # New .env files must not be world-readable; existing ones keep their mode and owner.
+        server = self.get(server_id)
+        code, _, err = self.run(server, 'umask 027; cat > "$1"', path, data=text.encode("utf-8"), timeout=60)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
 
     def upload_bytes(self, server_id, remote_path, data, overwrite=True):
         server = self.get(server_id)
@@ -461,7 +583,8 @@ class Remote:
             argv = self.command(server, 'cat -- "$1"', remote_path)
         self.connect(server_id)
         with open(local_path, "wb") as handle:
-            res = subprocess.run(argv, stdout=handle, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env())
+            res = subprocess.run(argv, stdout=handle, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env(),
+                                 creationflags=NO_WINDOW)
         if res.returncode != 0:
             os.unlink(local_path)
             raise RemoteError(fmt_err(res.returncode, res.stderr.decode("utf-8", "replace")))

@@ -1,26 +1,30 @@
 """Local non-PHP apps (Next.js, Nuxt, Vite, Node, Django).
 
-Nginx proxies <name>.test to the app's port (see core/AppManager.sh); this
-module starts and stops the app's own server. Processes run in their own
-session and outlive a crash of the desktop app; a pid file plus a check of the
-process's working directory tells us later whether it is still ours.
+On Linux nginx proxies <name>.test to the app's port (see core/AppManager.sh);
+on macOS and Windows the app is opened on its localhost port directly, and
+Laravel itself runs through `php artisan serve`. This module starts and stops
+those servers. Processes run in their own session and outlive a crash of the
+desktop app; a pid file plus a check of the process's working directory tells
+us later whether it is still ours.
 """
 
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import time
 from pathlib import Path
 
+from osutil import IS_WINDOWS, NEW_GROUP, NO_WINDOW, process_cwd, process_gone, shell_argv, terminate_tree
+
 APP_TYPES = ("next", "nuxt", "vite", "node", "django")
 TYPE_LABELS = {"laravel": "Laravel", "next": "Next.js", "nuxt": "Nuxt", "vite": "Vite", "node": "Node",
                "django": "Django", "nest": "NestJS", "express": "Express"}
 
-# {pm} = package manager, {port} = assigned port, {py} = project python.
+# {pm} = package manager, {port} = assigned port, {py} = project python, {php} = PHP binary.
 DEFAULT_COMMANDS = {
+    "laravel": {"dev": "{php} artisan serve --host=127.0.0.1 --port={port}", "prod": "{php} artisan serve --host=127.0.0.1 --port={port}"},
     "next": {"dev": "{pm} run dev{sep} -p {port}", "prod": "{pm} run start{sep} -p {port}"},
     "nuxt": {"dev": "{pm} run dev{sep} --port {port}", "prod": "node .output/server/index.mjs"},
     "vite": {"dev": "{pm} run dev{sep} --port {port} --strictPort", "prod": "{pm} run preview{sep} --port {port} --strictPort"},
@@ -77,18 +81,21 @@ def scripts(path):
     return {k: v for k, v in (pkg.get("scripts") or {}).items() if isinstance(v, str)}
 
 
+VENV_PYTHON = Path("Scripts", "python.exe") if IS_WINDOWS else Path("bin", "python")
+
+
 def venv_python(path):
     """The project's virtualenv python: inside the project or up to three folders above it."""
     current = Path(path).resolve()
     for _ in range(4):
         for name in (".venv", "venv", "env", ""):
             candidate = current / name if name else current
-            if (candidate / "pyvenv.cfg").is_file() and (candidate / "bin" / "python").exists():
-                return str(candidate / "bin" / "python")
+            if (candidate / "pyvenv.cfg").is_file() and (candidate / VENV_PYTHON).exists():
+                return str(candidate / VENV_PYTHON)
         if current.parent == current:
             break
         current = current.parent
-    return "python3"
+    return "python" if IS_WINDOWS else "python3"
 
 
 def default_command(app_type, mode, path):
@@ -99,8 +106,11 @@ def default_command(app_type, mode, path):
     return template.replace("{pm}", pm).replace("{sep}", " --" if pm == "npm" else "")
 
 
-def resolve_command(command, port, path):
-    return command.replace("{port}", str(port)).replace("{py}", venv_python(path))
+def resolve_command(command, port, path, php="php"):
+    py = venv_python(path)
+    if " " in py:
+        py = subprocess.list2cmdline([py]) if IS_WINDOWS else f"'{py}'"
+    return command.replace("{port}", str(port)).replace("{py}", py).replace("{php}", php or "php")
 
 
 def port_is_free(port):
@@ -120,41 +130,35 @@ def allocate_port(used):
     raise ValueError("No free port between 4100 and 4999")
 
 
-def process_gone(pid):
-    """True once `pid` has exited. Reaps it when it is our child, since an
-    unreaped child is a zombie that still answers kill(pid, 0)."""
-    try:
-        if os.waitpid(pid, os.WNOHANG)[0] == pid:
-            return True
-    except ChildProcessError:
-        pass  # not our child (started before the app restarted)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] == "Z"
-    except OSError:
-        return True
-
-
 class AppProcesses:
     def __init__(self, runtime_dir):
         self.dir = Path(runtime_dir) / "projects"
+        self.children = {}  # pid -> Popen for servers started by this run of the app
 
     def _files(self, name):
         self.dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.dir, 0o700)
+        if not IS_WINDOWS:
+            os.chmod(self.dir, 0o700)
         return self.dir / f"{name}.pid", self.dir / f"{name}.log"
+
+    def _gone(self, pid):
+        child = self.children.get(pid)
+        if child is not None:
+            if child.poll() is None:
+                return False
+            self.children.pop(pid, None)
+            return True
+        return process_gone(pid)
 
     def pid(self, name, path):
         pid_file, _ = self._files(name)
         try:
             pid = int(pid_file.read_text().strip())
-            if process_gone(pid):
+            if self._gone(pid):
                 raise ProcessLookupError
             # Guard against pid reuse: the process must still run inside the project.
-            if os.path.realpath(f"/proc/{pid}/cwd") != os.path.realpath(path):
+            cwd = process_cwd(pid) if pid not in self.children else ""
+            if cwd and cwd != os.path.realpath(path):
                 raise ProcessLookupError
             return pid
         except (OSError, ValueError):
@@ -164,7 +168,7 @@ class AppProcesses:
     def running(self, name, path):
         return self.pid(name, path) is not None
 
-    def start(self, name, path, command, port, app_type):
+    def start(self, name, path, command, port, app_type, php="php"):
         if self.running(name, path):
             return False
         if not port_is_free(int(port)):
@@ -176,17 +180,23 @@ class AppProcesses:
                     "FORCE_COLOR": "0", "NO_COLOR": "1"})
         if app_type == "django":
             env["PYTHONUNBUFFERED"] = "1"
-        resolved = resolve_command(command, port, path)
+        resolved = resolve_command(command, port, path, php)
         with open(log_file, "wb") as log:
             log.write(f"$ {resolved}\n".encode())
             log.flush()
-            proc = subprocess.Popen(
-                ["bash", "-c", NODE_PRELUDE + "exec " + resolved], cwd=path, env=env,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-            )
+            if IS_WINDOWS:
+                proc = subprocess.Popen(shell_argv(resolved), cwd=path, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW | NEW_GROUP)
+            else:
+                proc = subprocess.Popen(
+                    ["bash", "-c", NODE_PRELUDE + "exec " + resolved], cwd=path, env=env,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+        self.children[proc.pid] = proc
         pid_file.write_text(str(proc.pid))
         time.sleep(0.4)
         if proc.poll() is not None:
+            self.children.pop(proc.pid, None)
             pid_file.unlink(missing_ok=True)
             raise ValueError("The app exited immediately — open Logs to see why.")
         return True
@@ -195,16 +205,14 @@ class AppProcesses:
         pid = self.pid(name, path)
         if pid is None:
             return False
-        for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
-            try:
-                os.killpg(pid, sig)
-            except ProcessLookupError:
-                break
+        for force, wait in ((False, 5.0), (True, 2.0)):
+            terminate_tree(pid, force)
             deadline = time.time() + wait
-            while time.time() < deadline and not process_gone(pid):
+            while time.time() < deadline and not self._gone(pid):
                 time.sleep(0.1)
-            if process_gone(pid):
+            if self._gone(pid):
                 break
+        self.children.pop(pid, None)
         self._files(name)[0].unlink(missing_ok=True)
         return True
 

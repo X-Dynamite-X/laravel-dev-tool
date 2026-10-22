@@ -43,6 +43,8 @@ const ICONS = {
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
   rename: '<path d="M17 22h-1a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h1M7 22h1a4 4 0 0 0 4-4v-1M7 2h1a4 4 0 0 1 4 4v1"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+  grid: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>',
+  env: '<path d="M4 7h16M4 12h10M4 17h7"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/>',
 };
 
 function icon(name, cls = "") {
@@ -64,6 +66,9 @@ const TYPES = {
   django: { label: "Django", color: "#3776ab" },
 };
 const isApp = (site) => site && site.type && site.type !== "laravel";
+// Runs its own server process (start/stop): every non-Laravel app, and Laravel too on macOS/Windows.
+const runsServer = (site) => !!(site && site.process);
+const managed = () => state.mode !== "portable";
 
 function typeChip(site) {
   const meta = TYPES[site.type] || TYPES.node;
@@ -82,6 +87,8 @@ const LD = {
       const message = JSON.stringify({ id, method, params });
       if (window.webkit?.messageHandlers?.ld) {
         window.webkit.messageHandlers.ld.postMessage(message);
+      } else if (window.pywebview?.api) {
+        window.pywebview.api.post(message);
       } else {
         Demo.handle(id, method, params);
       }
@@ -97,6 +104,7 @@ const LD = {
     if (event.type === "task") onTaskEvent(event.task, event.done);
     if (event.type === "output") onTaskOutput(event.id, event.text);
     window.Servers?.onEvent(event);
+    window.Database?.onEvent(event);
   },
 };
 window.LD = LD;
@@ -117,6 +125,9 @@ const state = {
   activeTask: null,
   drawer: { name: null, tab: "overview", details: null },
   loaded: false,
+  mode: "managed",
+  platform: "linux",
+  tools: null,
 };
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
@@ -188,9 +199,10 @@ function setView(view) {
   state.view = view;
   $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $$(".view").forEach((v) => (v.hidden = v.id !== `view-${view}`));
-  if (view === "services") refreshServices();
+  if (view === "services") managed() ? refreshServices() : renderTools();
   if (view === "settings") renderSettings();
   if (view === "servers") window.Servers?.show();
+  if (view === "database") window.Database?.show();
 }
 
 /* ── sites ──────────────────────────────────────────────────────────────── */
@@ -200,7 +212,7 @@ function renderSites() {
   const unlinked = state.sites.filter((s) => !s.linked);
   $("#nav-sites-count").textContent = linked.length || "";
   const dir = (state.settings.LARAVEL_SITES_DIR || "").replace(state.home, "~");
-  $("#sites-subtitle").textContent = `${linked.length} ${linked.length === 1 ? "site" : "sites"} · served from ${dir}`;
+  $("#sites-subtitle").textContent = `${linked.length} ${linked.length === 1 ? "site" : "sites"} · www folder ${dir}`;
 
   if (!state.loaded) {
     body.innerHTML = `<div class="site-list">${'<div class="skeleton"></div>'.repeat(4)}</div>`;
@@ -212,7 +224,7 @@ function renderSites() {
       <div class="empty">
         <div class="empty-icon">${icon("sparkles")}</div>
         <h2>No sites yet</h2>
-        <p>Create a fresh Laravel app, link a project you already have, or clone one from Git. Each gets its own <b>.test</b> domain.</p>
+        <p>Create a fresh Laravel, Next.js, Nuxt or Django app, link a project you already have, or clone one from Git. ${managed() ? "Each gets its own <b>.test</b> domain." : "Each runs on its own localhost port."}</p>
         <div class="actions">
           <button class="btn primary" data-add="new">${icon("plus")}New project</button>
           <button class="btn" data-add="link">${icon("folder")}Link folder</button>
@@ -243,13 +255,20 @@ function siteRow(site) {
   if (!site.exists) chips.push(`<span class="chip warn">${icon("alert")}Folder missing</span>`);
   if (site.type !== "laravel") chips.push(typeChip(site));
   if (site.linked && site.php) chips.push(`<span class="chip php">PHP ${esc(site.php)}</span>`);
-  if (isApp(site) && site.linked) chips.push(site.running
+  if (runsServer(site) && site.linked) chips.push(site.running
     ? `<span class="chip ok" title="Running on port ${esc(site.port)}"><span class="dot on"></span>:${esc(site.port)}</span>`
     : `<span class="chip">Stopped</span>`);
   if (site.branch) chips.push(`<span class="chip branch">${icon("branch")}${esc(site.branch)}</span>`);
   if (site.worker) chips.push(`<span class="chip ok" title="Queue worker running"><span class="dot on"></span>Queue</span>`);
+  if (site.reverb?.installed) {
+    if (site.reverb.running) {
+      chips.push(`<span class="chip ok" title="Reverb WebSocket running on port ${esc(site.reverb.port)}"><span class="dot on"></span>Reverb :${esc(site.reverb.port)}</span>`);
+    } else {
+      chips.push(`<span class="chip muted" title="Reverb WebSocket stopped"><span class="dot off"></span>Reverb</span>`);
+    }
+  }
 
-  const power = isApp(site) && site.linked && site.exists
+  const power = runsServer(site) && site.linked && site.exists
     ? `<button class="btn ghost icon-btn sm ${site.running ? "" : "accent"}" data-app="${site.running ? "stop" : "start"}" title="${site.running ? "Stop" : "Start"}">${icon(site.running ? "stop" : "play")}</button>`
     : "";
   const actions = site.linked
@@ -305,10 +324,15 @@ function openDrawer(name, tab = "overview") {
   loadDrawer();
 }
 
+async function tryCloseDrawer() {
+  if (window.EnvEditor?.dirty() && !(await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true }))) return;
+  closeDrawer();
+}
+
 function closeDrawer() {
   state.drawer = { name: null, tab: "overview", details: null };
   clearInterval(logTimer);
-  $("#site-drawer").classList.remove("open");
+  $("#site-drawer").classList.remove("open", "wide");
   $("#site-drawer").setAttribute("aria-hidden", "true");
   $("#drawer-scrim").hidden = true;
   renderSites();
@@ -348,16 +372,18 @@ function renderDrawer() {
       <div class="drawer-body">
         <div class="card">
           <h3>${icon("link")}Link this project</h3>
-          <p class="muted" style="margin-top:0">This Laravel project lives in your sites folder but isn't served yet. Linking sets up Nginx, a <b>${esc(site.domain)}</b> domain, a database and the <code>.env</code> file.</p>
+          <p class="muted" style="margin-top:0">${managed()
+            ? `This project lives in your www folder but isn't served yet. Linking sets up Nginx and a <b>${esc(site.domain)}</b> domain${site.type === "laravel" ? ", a database and the <code>.env</code> file" : ""}.`
+            : "This project lives in your www folder but isn't linked yet. Linking gives it its own localhost port and a Start button."}</p>
           <button class="btn primary" data-link-site>${icon("link")}Link ${esc(site.name)}</button>
         </div>
       </div>`;
     return;
   }
 
-  const tabs = ["overview", "logs"].concat(site.git ? ["git"] : []);
+  const tabs = ["overview", "env", "logs"].concat(site.git ? ["git"] : []);
   if (!tabs.includes(state.drawer.tab)) state.drawer.tab = "overview";
-  const tabLabels = { overview: "Overview", logs: "Logs", git: "Git" };
+  const tabLabels = { overview: "Overview", env: "Environment", logs: "Logs", git: "Git" };
 
   el.innerHTML = `${header}
     <div class="drawer-body">
@@ -366,21 +392,35 @@ function renderDrawer() {
         <button class="quick-action" data-open="editor">${icon("code")}Editor</button>
         <button class="quick-action" data-open="folder">${icon("folder")}Folder</button>
         <button class="quick-action" data-open="terminal">${icon("terminal")}Terminal</button>
-        <button class="quick-action" data-open="env">${icon("file")}.env</button>
+        <button class="quick-action" data-tab="env">${icon("env")}Variables</button>
+        <button class="quick-action" data-open-db="${esc(site.name)}">${icon("database")}Database</button>
       </div>
       <div class="tabs">${tabs.map((t) => `<button class="tab ${t === state.drawer.tab ? "active" : ""}" data-tab="${t}">${tabLabels[t]}</button>`).join("")}</div>
       <div id="drawer-tab"></div>
     </div>`;
 
+  el.classList.toggle("wide", state.drawer.tab === "env");
   const pane = $("#drawer-tab", el);
   if (state.drawer.tab === "overview") pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
   if (state.drawer.tab === "git") pane.innerHTML = gitTab(site);
+  if (state.drawer.tab === "env") {
+    EnvEditor.mount(pane, { name: site.name }, {
+      afterSave: (saved) => {
+        const actions = [];
+        if (site.type === "laravel" && saved.config_cached) actions.push({ label: "Clear config cache", run: () => runAction("artisan", { name: site.name, args: "config:clear" }, { show: false }) });
+        if (runsServer(site) && site.running) actions.push({ label: "Restart server", run: () => LD.call("app_restart", { name: site.name }).then(() => toast("success", `${site.name} restarted`)).catch((err) => toast("error", "Couldn't restart", err.message)) });
+        if (site.worker) actions.push({ label: "Restart queue worker", run: () => runAction("worker", { name: site.name, op: "restart" }, { show: false }) });
+        return actions;
+      },
+    });
+  }
   if (state.drawer.tab === "logs") {
     pane.innerHTML = `
       <div class="log-toolbar">
-        <span class="muted">${isApp(site) ? "Dev server output" : "storage/logs/laravel.log"} · refreshes every 3s</span>
+        <span class="muted">${logSource(site) === "app" ? "Server output" : "storage/logs/laravel.log"} · refreshes every 3s</span>
+        ${site.type === "laravel" && runsServer(site) ? `<button class="btn sm" data-log-source>${icon("pulse")}${logSource(site) === "app" ? "laravel.log" : "Server output"}</button>` : ""}
         <button class="btn sm" data-log="refresh">${icon("refresh")}Refresh</button>
-        ${isApp(site) ? "" : `<button class="btn sm" data-log="clear">${icon("trash")}Clear</button>`}
+        ${logSource(site) === "app" ? "" : `<button class="btn sm" data-log="clear">${icon("trash")}Clear</button>`}
       </div>
       <pre class="log-view" id="log-view">Loading…</pre>`;
     loadLog(true);
@@ -405,17 +445,37 @@ function overviewTab(site) {
              : `<button class="btn sm" data-worker="start">${icon("play")}Start</button>`}
          </div>`;
 
+  const reverb = loading
+    ? `<span class="muted">Checking…</span>`
+    : !site.reverb?.installed
+      ? `<p class="muted" style="margin:0 0 10px">Reverb is not installed in this project.</p>`
+      : `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:6px">
+           <div style="display:flex;align-items:center;gap:8px">
+             <span class="dot ${site.reverb.running ? "on" : "off"}"></span>
+             <b>${site.reverb.running ? "Running" : "Stopped"}</b>
+             <span class="chip sm" style="font-family:var(--mono)">${esc(site.reverb.url)}</span>
+             ${site.reverb.pid ? `<span class="chip sm" style="color:var(--muted)">PID ${site.reverb.pid}</span>` : ""}
+           </div>
+         </div>
+         <div class="btn-row">
+           ${site.reverb.running
+             ? `<button class="btn sm" data-reverb="restart">${icon("refresh")}Restart</button>
+                <button class="btn sm danger" data-reverb="stop">${icon("stop")}Stop</button>`
+             : `<button class="btn sm primary" data-reverb="start">${icon("play")}Start</button>`}
+         </div>`;
+
   return `
+    ${runsServer(site) ? serverCard(site) : ""}
     <div class="card">
       <dl class="info">
-        <dt>Domain</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>
+        <dt>${managed() ? "Domain" : "Local"}</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
           <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
-        <dt>PHP</dt><dd>
+        ${managed() ? `<dt>PHP</dt><dd>
           <form class="inline-form" data-php-form>
             <select name="php">${phpOptions(site.php || defaultPhp())}</select>
             <button class="btn sm" type="submit">Apply</button>
-          </form></dd>
+          </form></dd>` : `<dt>PHP</dt><dd>${esc(state.phpVersions[0] || "not found on PATH")}</dd>`}
         ${site.laravel ? `<dt>Laravel</dt><dd>${esc(site.laravel)}</dd>` : ""}
         ${site.branch ? `<dt>Branch</dt><dd>${icon("branch")}${esc(site.branch)}</dd>` : ""}
       </dl>
@@ -437,31 +497,36 @@ function overviewTab(site) {
       </form>
     </div>
 
-    <div class="card">
+    ${managed() ? `<div class="card">
       <h3>${icon("layers")}Queue worker</h3>
       ${worker}
     </div>
 
+    <div class="card">
+      <h3>${icon("zap")}Reverb WebSocket</h3>
+      ${reverb}
+    </div>` : ""}
+
     <div class="card danger-zone">
       <h3>${icon("wrench")}Maintenance</h3>
-      <div class="row-item"><div><b>Repair</b><small>Rewrite Nginx config, fix permissions and .env.</small></div>
+      ${managed() ? `<div class="row-item"><div><b>Repair</b><small>Rewrite Nginx config, fix permissions and .env.</small></div>
         <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
       <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
         <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
       <div class="row-item"><div><b>Diagnose</b><small>Check folder, Nginx, hosts entry and HTTP response.</small></div>
-        <button class="btn sm" data-action="diagnose">${icon("pulse")}Diagnose</button></div>
+        <button class="btn sm" data-action="diagnose">${icon("pulse")}Diagnose</button></div>` : ""}
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files and database stay.</small></div>
         <button class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
-      <div class="row-item"><div><b>Delete</b><small>Removes the folder, database and config. Cannot be undone.</small></div>
+      <div class="row-item"><div><b>Delete</b><small>${managed() ? "Removes the folder, database and config." : "Removes the folder."} Cannot be undone.</small></div>
         <button class="btn sm danger" data-action="delete">${icon("trash")}Delete</button></div>
     </div>`;
 }
 
-function appOverviewTab(site) {
+function serverCard(site) {
   const d = state.drawer.details || {};
   const django = site.type === "django";
-  const scripts = Object.keys(d.scripts || {}).filter((n) => !["dev", "start", "preview"].includes(n));
   const depsMissing = d.has_deps && !d.deps_installed;
+  const placeholders = `<code>{port}</code> = ${esc(site.port)}${django ? ", <code>{py}</code> = project python" : ""}${site.type === "laravel" ? ", <code>{php}</code> = PHP" : ""}`;
   return `
     <div class="card">
       <h3>${icon("play")}Server <span class="right">${site.running
@@ -477,24 +542,33 @@ function appOverviewTab(site) {
           : `<button class="btn sm primary" data-app="start">${icon("play")}Start</button>`}
       </div>
       <form class="app-config" data-app-config>
+        ${site.type === "laravel" ? `<input type="hidden" name="mode" value="dev">` : `
         <label class="field"><span>Mode</span>
           <select name="mode">
             <option value="dev" ${site.mode === "dev" ? "selected" : ""}>Development (hot reload)</option>
             <option value="prod" ${site.mode === "prod" ? "selected" : ""}>Production preview</option>
           </select>
-        </label>
-        <label class="field"><span>Command <small>· <code>{port}</code> = ${esc(site.port)}${django ? ", <code>{py}</code> = project python" : ""}</small></span>
+        </label>`}
+        <label class="field"><span>Command <small>· ${placeholders}</small></span>
           <input name="command" value="${esc(site.command)}" spellcheck="false" class="mono">
         </label>
         <div class="btn-row"><button class="btn sm" type="submit">Save</button>
           ${site.custom_command ? `<button class="btn sm ghost" type="button" data-app-reset>Reset to default</button>` : ""}</div>
       </form>
-    </div>
+    </div>`;
+}
+
+function appOverviewTab(site) {
+  const d = state.drawer.details || {};
+  const django = site.type === "django";
+  const scripts = Object.keys(d.scripts || {}).filter((n) => !["dev", "start", "preview"].includes(n));
+  return `
+    ${serverCard(site)}
 
     <div class="card">
       <dl class="info">
-        <dt>Domain</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>
-        <dt>Local</dt><dd><span class="mono">127.0.0.1:${esc(site.port)}</span></dd>
+        ${managed() ? `<dt>Domain</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>` : ""}
+        <dt>Local</dt><dd><a class="link text mono" data-open="browser">localhost:${esc(site.port)}</a></dd>
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
           <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
         <dt>Type</dt><dd>${typeChip(site)}</dd>
@@ -527,10 +601,10 @@ function appOverviewTab(site) {
 
     <div class="card danger-zone">
       <h3>${icon("wrench")}Maintenance</h3>
-      <div class="row-item"><div><b>Repair</b><small>Rewrite the nginx proxy and the .test domain.</small></div>
+      ${managed() ? `<div class="row-item"><div><b>Repair</b><small>Rewrite the nginx proxy and the .test domain.</small></div>
         <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
       <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
-        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
+        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>` : ""}
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files stay.</small></div>
         <button class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
       <div class="row-item"><div><b>Delete</b><small>Removes the folder and config. Cannot be undone.</small></div>
@@ -564,12 +638,17 @@ function gitTab(site) {
     </div>`;
 }
 
+function logSource(site) {
+  if (isApp(site)) return "app";
+  return runsServer(site) && state.drawer.logSource === "app" ? "app" : "laravel";
+}
+
 async function loadLog(scrollToEnd) {
   const view = $("#log-view");
   if (!view || !state.drawer.name) return;
   const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
   try {
-    const log = await LD.call(isApp(siteByName(state.drawer.name)) ? "app_log" : "log", { name: state.drawer.name });
+    const log = await LD.call(logSource(siteByName(state.drawer.name)) === "app" ? "app_log" : "log", { name: state.drawer.name });
     const current = $("#log-view");
     if (!current) return;
     current.innerHTML = log.exists && log.text
@@ -681,7 +760,27 @@ function statusDot(status) {
   return `<span class="dot ${status === "active" ? "on" : status === "failed" ? "fail" : "off"}"></span>`;
 }
 
+async function renderTools() {
+  if (!state.tools) {
+    $("#service-grid").innerHTML = `<div class="skeleton" style="height:90px"></div>`;
+    try { state.tools = await LD.call("tools"); } catch { state.tools = []; }
+  }
+  $("#service-grid").innerHTML = state.tools.map((t) => `
+    <div class="card service-card">
+      <div class="service-top">
+        <div class="service-icon">${icon({ php: "code", composer: "layers", node: "zap", npm: "layers", git: "branch", mysql: "database" }[t.bin] || "cpu")}</div>
+        <div><div class="service-name">${esc(t.label)}</div><div class="service-desc"><code>${esc(t.bin)}</code></div></div>
+      </div>
+      <div class="service-status" style="margin-left:0">${t.version ? `<span class="dot on"></span>${esc(t.version)}` : `<span class="dot off"></span>Not found on PATH`}</div>
+    </div>`).join("");
+  $("#php-list").innerHTML = "";
+}
+
 function renderServices() {
+  if (!managed()) {
+    $("#mini-services").innerHTML = `<div class="mini-service">${{ windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || ""} · portable mode</div>`;
+    return;
+  }
   const core = state.services.filter((s) => s.kind === "core");
   $("#mini-services").innerHTML = core.length
     ? core.map((s) => `<div class="mini-service"><b>${esc(s.label.replace(" FPM", ""))}</b>${statusDot(s.status)}</div>`).join("")
@@ -733,9 +832,9 @@ function renderSettings() {
 async function saveSettings() {
   const form = $("#settings-form");
   const f = form.elements;
-  if (!f.LARAVEL_SITES_DIR.value.trim().startsWith("/") && !f.LARAVEL_SITES_DIR.value.trim().startsWith("~")) {
+  if (!/^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(f.LARAVEL_SITES_DIR.value.trim())) {
     f.LARAVEL_SITES_DIR.classList.add("invalid");
-    toast("error", "Sites directory must be an absolute path");
+    toast("error", "The www folder must be an absolute path");
     return;
   }
   f.LARAVEL_SITES_DIR.classList.remove("invalid");
@@ -792,6 +891,21 @@ function confirmModal({ title, message, confirm = "Confirm", danger = false, req
   });
 }
 
+function promptModal(title, label, value) {
+  return new Promise((resolve) => {
+    openModal(`
+      <form class="modal sm" id="prompt-form">
+        <div class="modal-header"><h2>${esc(title)}</h2></div>
+        <div class="modal-body"><label class="field"><span>${esc(label)}</span><input name="value" value="${esc(value)}" spellcheck="false" autocomplete="off"></label></div>
+        <div class="modal-footer"><button type="button" class="btn" data-dismiss>Cancel</button><button type="submit" class="btn primary">OK</button></div>
+      </form>`, (root) => {
+      const form = $("#prompt-form", root);
+      $("[data-dismiss]", form).addEventListener("click", () => { closeModal(); resolve(""); });
+      form.addEventListener("submit", (e) => { e.preventDefault(); const v = form.elements.value.value.trim(); closeModal(); resolve(v); });
+    });
+  });
+}
+
 function addSiteModal(mode = "new", prefill = {}) {
   openModal(`
     <form class="modal" id="add-form" novalidate>
@@ -821,6 +935,14 @@ function addSiteModal(mode = "new", prefill = {}) {
         <label class="field" data-for="link"><span>Project type <small id="detected-type"></small></span>
           <select name="type">${Object.entries(TYPES).map(([t, m]) => `<option value="${t}">${m.label}</option>`).join("")}</select>
         </label>
+        <div class="field" data-for="link" id="placement-field"><span>Put it in the www folder <small class="mono" id="www-dir"></small></span>
+          <div class="placement">
+            ${[["move", "Move", "The folder moves into www"], ["copy", "Copy", "Original stays untouched"],
+               ["symlink", "Shortcut", "A link in www points to it"], ["keep", "Leave it", "Serve it from where it is"]].map(([v, label, hint]) => `
+              <label class="place-opt"><input type="radio" name="placement" value="${v}" ${v === (prefill.placement || "move") ? "checked" : ""}>
+                <span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
+          </div>
+        </div>
         <label class="field"><span>Site name</span><input name="name" placeholder="my-app" spellcheck="false" maxlength="60"></label>
         <div class="grid-2">
           <label class="field" id="php-field"><span>PHP version <small id="php-hint"></small></span><select name="php">${phpOptions(defaultPhp())}</select></label>
@@ -860,17 +982,25 @@ function addSiteModal(mode = "new", prefill = {}) {
       $$("[data-for]", form).forEach((el) => (el.hidden = el.dataset.for !== current));
       $("#add-submit").innerHTML = { new: `${icon("sparkles")}Create app`, link: `${icon("link")}Link site`, clone: `${icon("download")}Clone & link` }[current];
       const kind = selectedType();
-      $("#php-field").hidden = kind !== "" && kind !== "laravel";
+      $("#php-field").hidden = (kind !== "" && kind !== "laravel") || !managed();
+      const www = (state.settings.LARAVEL_SITES_DIR || "").replace(/[\\/]+$/, "");
+      const path = f.path.value.trim().replace(/[\\/]+$/, "");
+      const parent = path.replace(/[\\/][^\\/]*$/, "");
+      $("#www-dir").textContent = www.replace(state.home, "~");
+      // Already directly inside www: nothing to move.
+      if (current === "link") $("#placement-field").hidden = !path || parent === www;
       $("#php-hint").textContent = current === "clone" ? "(used if it's a Laravel app)" : "";
       const name = f.name.value.trim();
       const domain = f.domain.value.trim().toLowerCase() || (name ? `${name}.test` : "");
       f.domain.placeholder = name ? `${name}.test` : "my-app.test";
-      $("#domain-preview").innerHTML = domain ? `Will be available at <b>http://${esc(domain)}</b>` : "";
+      f.domain.closest(".field").hidden = !managed();
+      $("#domain-preview").innerHTML = !managed() ? (name ? "It gets its own <b>localhost</b> port — press ▶ to start it." : "")
+        : domain ? `Will be available at <b>http://${esc(domain)}</b>` : "";
     };
 
     const autoName = (source) => {
       if (nameTouched || !source) return;
-      f.name.value = slugify(source.split("/").filter(Boolean).pop() || "");
+      f.name.value = slugify(source.split(/[\\/]/).filter(Boolean).pop() || "");
       update();
     };
 
@@ -880,6 +1010,7 @@ function addSiteModal(mode = "new", prefill = {}) {
     let detectTimer = null;
     f.path.addEventListener("input", () => { autoName(f.path.value); clearTimeout(detectTimer); detectTimer = setTimeout(detect, 350); });
     f.type.addEventListener("change", update);
+    f.path.addEventListener("input", update);
     $$("[name=framework]", form).forEach((r) => r.addEventListener("change", update));
     f.repo.addEventListener("input", () => autoName(f.repo.value));
     $("[data-browse]", form).addEventListener("click", async () => {
@@ -898,6 +1029,7 @@ function addSiteModal(mode = "new", prefill = {}) {
       if (params.domain && !DOMAIN_RE.test(params.domain)) errors.push([f.domain, "That doesn't look like a domain (e.g. shop.test)."]);
       if (current === "link") {
         params.path = f.path.value.trim();
+        params.placement = $("#placement-field").hidden ? "keep" : (form.querySelector("[name=placement]:checked")?.value || "keep");
         if (!params.path) errors.push([f.path, "Choose the project folder."]);
       }
       if (current === "clone") {
@@ -916,7 +1048,7 @@ function addSiteModal(mode = "new", prefill = {}) {
     });
 
     update();
-    if (prefill.path) detect();
+    if (prefill.path) { autoName(prefill.path); detect(); }
   });
 }
 
@@ -935,6 +1067,15 @@ document.addEventListener("click", async (e) => {
   const open = t.closest("[data-open]");
   if (open) { e.stopPropagation(); return openOn(open.dataset.open, siteFromEvent(open)); }
 
+  const openDb = t.closest("[data-open-db]");
+  if (openDb) {
+    e.stopPropagation();
+    closeDrawer();
+    setView("database");
+    window.Database?.openSite(openDb.dataset.openDb);
+    return;
+  }
+
   const linkBtn = t.closest("[data-link-site]");
   if (linkBtn) {
     const site = siteByName(siteFromEvent(linkBtn));
@@ -947,10 +1088,20 @@ document.addEventListener("click", async (e) => {
   const row = t.closest(".site-row[data-site]");
   if (row) return state.drawer.name === row.dataset.site ? closeDrawer() : openDrawer(row.dataset.site);
 
-  if (t.closest("[data-close-drawer]") || t.id === "drawer-scrim") return closeDrawer();
+  if (t.closest("[data-close-drawer]") || t.id === "drawer-scrim") return tryCloseDrawer();
 
   const tab = t.closest("[data-tab]");
-  if (tab) { state.drawer.tab = tab.dataset.tab; return renderDrawer(); }
+  if (tab) {
+    if (state.drawer.tab === "env" && tab.dataset.tab !== "env" && window.EnvEditor?.dirty()
+        && !(await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true }))) return;
+    state.drawer.tab = tab.dataset.tab;
+    return renderDrawer();
+  }
+
+  if (t.closest("[data-log-source]")) {
+    state.drawer.logSource = state.drawer.logSource === "app" ? "laravel" : "app";
+    return renderDrawer();
+  }
 
   const copy = t.closest("[data-copy]");
   if (copy) return copyText(copy.dataset.copy);
@@ -1012,6 +1163,9 @@ document.addEventListener("click", async (e) => {
   const worker = t.closest("[data-worker]");
   if (worker) return runAction("worker", { name, op: worker.dataset.worker }, { show: false });
 
+  const reverb = t.closest("[data-reverb]");
+  if (reverb) return runAction("reverb", { name, op: reverb.dataset.reverb }, { show: false });
+
   const git = t.closest("[data-git]");
   if (git) return runAction("git", { name, op: git.dataset.git });
 
@@ -1045,7 +1199,7 @@ document.addEventListener("click", async (e) => {
   const pick = t.closest("[data-pick]");
   if (pick) {
     const input = $("#settings-form").elements[pick.dataset.pick];
-    const path = await api("pick_folder", { title: "Choose your sites directory", current: input.value });
+    const path = await api("pick_folder", { title: "Choose your www folder", current: input.value });
     if (path) input.value = path;
   }
 });
@@ -1104,26 +1258,40 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("#modal-root").hidden) return closeModal();
     if ($("#activity").classList.contains("open")) return closeActivity();
-    if ($("#site-drawer").classList.contains("open")) return closeDrawer();
+    if ($("#site-drawer").classList.contains("open")) return tryCloseDrawer();
   }
   if (!$("#modal-root").hidden) return;
-  if (ctrl && e.key.toLowerCase() === "n") { e.preventDefault(); addSiteModal("new"); }
-  if (ctrl && e.key.toLowerCase() === "f") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
+  if (ctrl && e.key.toLowerCase() === "n" && state.view === "sites") { e.preventDefault(); addSiteModal("new"); }
+  if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
-  if (ctrl && ["1", "2", "3", "4"].includes(e.key)) { e.preventDefault(); setView(["sites", "servers", "services", "settings"][+e.key - 1]); }
+  if (ctrl && ["1", "2", "3", "4", "5"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "services", "settings"][+e.key - 1]); }
 });
 
 /* ── boot ───────────────────────────────────────────────────────────────── */
 async function boot() {
   $$("[data-icon]").forEach((el) => (el.outerHTML = icon(el.dataset.icon)));
   renderSites();
+  if (!window.webkit?.messageHandlers?.ld && !window.pywebview?.api) {
+    // pywebview (macOS/Windows) injects its bridge just after the page loads.
+    await new Promise((resolve) => { window.addEventListener("pywebviewready", resolve, { once: true }); setTimeout(resolve, 1500); });
+  }
   try {
     const init = await LD.call("init");
     Object.assign(state, {
-      home: init.home, settings: init.settings, prefs: init.prefs, editors: init.editors,
-      phpVersions: init.php_versions, tray: init.tray, sites: init.sites, services: init.services, loaded: true,
+      home: init.home, settings: init.settings, prefs: init.prefs, editors: init.editors, mode: init.mode || "managed",
+      platform: init.platform || "linux", phpVersions: init.php_versions, tray: init.tray, sites: init.sites,
+      services: init.services, loaded: true,
     });
+    document.documentElement.dataset.platform = state.platform;
+    if (init.config_dir) $("#settings-subtitle").textContent = `Saved to ${init.config_dir}`;
+    if (!managed()) {
+      $$("[data-services]").forEach((b) => (b.hidden = true));
+      $("#view-services h1").textContent = "Tools";
+      $("#view-services .subtitle").textContent = "What Laravel Dev uses from your PATH.";
+      $("#php-section-title").hidden = true;
+      $(".nav-item[data-view=services]").lastChild.textContent = "Tools";
+    }
     init.tasks.forEach((t) => onTaskEvent(t, false));
     $("#version").textContent = init.version ? `v${init.version}` : "";
   } catch (err) {

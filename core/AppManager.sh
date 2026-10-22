@@ -60,6 +60,78 @@ validate_app_port() {
   fi
 }
 
+# Make sure <www>/<name> can be created by the desktop user even when the www
+# folder is root-owned (/var/www): sudo creates the empty folder and hands it over.
+prepare_project_dir() {
+  local dir="$1"
+  local parent
+  parent="$(dirname "$dir")"
+  if [[ -e "$dir" && -n "$(ls -A "$dir" 2>/dev/null)" ]]; then
+    echo "Error: Project directory already exists: $dir"
+    exit 1
+  fi
+  if mkdir -p "$parent" 2>/dev/null && [[ -w "$parent" ]]; then
+    return 0
+  fi
+  echo "$parent is not writable by $(id -un) — creating $dir with sudo..."
+  sudo_cmd mkdir -p "$dir"
+  sudo_cmd chown "$(id -un):$(id -gn)" "$dir"
+}
+
+# Put an existing project into the www folder: move it, copy it, or add a
+# symlink that points at where it already is. Prints nothing else on success.
+adopt_project() {
+  local mode="$1"
+  local src="$2"
+  local name="$3"
+  local dest="$LARAVEL_SITES_DIR/$name"
+  local use_sudo=""
+
+  src="$(realpath "$src" 2>/dev/null || printf '%s' "$src")"
+  if [[ ! -d "$src" ]]; then
+    echo "Error: Path does not exist: $src"
+    exit 1
+  fi
+  if [[ "$(realpath -m "$dest")" == "$src" ]]; then
+    echo "Already in the www folder: $dest"
+    return 0
+  fi
+  case "$(realpath -m "$LARAVEL_SITES_DIR")/" in
+    "$src"/*) echo "Error: the www folder is inside the project; pick another www folder."; exit 1 ;;
+  esac
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Error: $dest already exists in the www folder. Choose another site name."
+    exit 1
+  fi
+  if ! { mkdir -p "$LARAVEL_SITES_DIR" 2>/dev/null && [[ -w "$LARAVEL_SITES_DIR" ]]; }; then
+    use_sudo=1
+    require_system_access
+    sudo_cmd mkdir -p "$LARAVEL_SITES_DIR"
+  fi
+
+  case "$mode" in
+    move)
+      echo "Moving $src -> $dest"
+      if [[ -n "$use_sudo" ]]; then sudo_cmd mv -- "$src" "$dest"; else mv -- "$src" "$dest"; fi
+      ;;
+    copy)
+      echo "Copying $src -> $dest (this can take a while for node_modules / vendor)"
+      if [[ -n "$use_sudo" ]]; then sudo_cmd cp -a -- "$src" "$dest"; else cp -a -- "$src" "$dest"; fi
+      ;;
+    symlink)
+      echo "Linking $dest -> $src"
+      if [[ -n "$use_sudo" ]]; then sudo_cmd ln -s -- "$src" "$dest"; else ln -s -- "$src" "$dest"; fi
+      ;;
+    *)
+      echo "Error: unknown mode '$mode' (use move, copy or symlink)"
+      exit 1
+      ;;
+  esac
+  if [[ -n "$use_sudo" && "$mode" != "symlink" ]]; then
+    sudo_cmd chown -R "$(id -un):$(id -gn)" "$dest"
+  fi
+}
+
 create_nginx_proxy() {
   local name="$1"
   local port="$2"
@@ -129,11 +201,7 @@ create_app() {
   local domain="${4:-}"
   local dir="$LARAVEL_SITES_DIR/$name"
 
-  if [[ -e "$dir" ]]; then
-    echo "Error: Project directory already exists: $dir"
-    exit 1
-  fi
-  mkdir -p "$LARAVEL_SITES_DIR"
+  prepare_project_dir "$dir"
 
   case "$type" in
     next)
@@ -144,13 +212,13 @@ create_app() {
     nuxt)
       command -v npx >/dev/null 2>&1 || { echo "Error: Node.js (npx) is not installed."; exit 1; }
       (cd "$LARAVEL_SITES_DIR" && CI=1 npx --yes nuxi@latest init "$name" --template minimal \
-        --packageManager npm --no-gitInit --no-install --modules=)
+        --packageManager npm --no-gitInit --no-install --modules= --force)
       (cd "$dir" && npm install)
       ;;
     django)
       command -v python3 >/dev/null 2>&1 || { echo "Error: python3 is not installed."; exit 1; }
       mkdir -p "$dir"
-      python3 -m venv "$dir/.venv" || { rm -rf "$dir"; echo "Error: could not create a virtualenv (install python3-venv)."; exit 1; }
+      python3 -m venv "$dir/.venv" || { rm -rf "${dir:?}/.venv"; echo "Error: could not create a virtualenv (install python3-venv)."; exit 1; }
       "$dir/.venv/bin/pip" install --upgrade pip django
       "$dir/.venv/bin/django-admin" startproject config "$dir"
       "$dir/.venv/bin/pip" freeze >"$dir/requirements.txt"

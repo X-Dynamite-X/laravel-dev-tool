@@ -19,6 +19,7 @@
 
       <nav class="nav">
         <button class="nav-item active" data-view="sites"><span data-icon="globe"></span>Sites<span class="nav-count" id="nav-sites-count"></span></button>
+        <button class="nav-item" data-view="database"><span data-icon="database"></span>Database</button>
         <button class="nav-item" data-view="servers"><span data-icon="cloud"></span>Servers<span class="nav-count" id="nav-servers-count"></span></button>
         <button class="nav-item" data-view="services"><span data-icon="server"></span>Services</button>
         <button class="nav-item" data-view="settings"><span data-icon="settings"></span>Settings</button>
@@ -54,6 +55,9 @@
         <div class="view-body" id="sites-body"></div>
       </section>
 
+      <!-- Database -->
+      <section class="view" id="view-database" hidden></section>
+
       <!-- Servers -->
       <section class="view" id="view-servers" hidden></section>
 
@@ -71,7 +75,7 @@
         </header>
         <div class="view-body">
           <div class="service-grid" id="service-grid"></div>
-          <h2 class="section-title">PHP versions</h2>
+          <h2 class="section-title" id="php-section-title">PHP versions</h2>
           <div class="php-list" id="php-list"></div>
         </div>
       </section>
@@ -81,7 +85,7 @@
         <header class="view-header">
           <div>
             <h1>Settings</h1>
-            <p class="subtitle">Saved to ~/.config/laravel-dev</p>
+            <p class="subtitle" id="settings-subtitle">Saved to ~/.config/laravel-dev</p>
           </div>
           <div class="header-actions">
             <button class="btn primary" id="save-settings"><span data-icon="check"></span>Save</button>
@@ -92,7 +96,7 @@
             <div class="card">
               <h3>General</h3>
               <label class="row">
-                <span><b>Sites directory</b><small>New projects are created here. Laravel folders inside it show up automatically.</small></span>
+                <span><b>www folder</b><small>Your projects live here: new ones are created in it, linked ones can be moved or copied into it, and projects inside it show up automatically. <code>/var/www</code> works too.</small></span>
                 <span class="input-group">
                   <input name="LARAVEL_SITES_DIR" required>
                   <button type="button" class="btn" data-pick="LARAVEL_SITES_DIR">Browse</button>
@@ -126,7 +130,7 @@
 
             <div class="card">
               <h3>Database</h3>
-              <p class="muted">Written into each site's <code>.env</code> when it is created, linked or repaired.</p>
+              <p class="muted">The local database server: written into each new site's <code>.env</code> and shown as “Local server” in Database.</p>
               <div class="grid-2">
                 <label class="field"><span>Type</span>
                   <select name="DB_TYPE">
@@ -171,6 +175,8 @@
   <div class="toasts" id="toasts"></div>
 
   <script src="app.js"></script>
+  <script src="env.js"></script>
+  <script src="database.js"></script>
   <script src="servers.js"></script>
 </body>
 </html>

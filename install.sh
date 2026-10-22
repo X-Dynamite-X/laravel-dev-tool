@@ -48,7 +48,7 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
-        python3 python3-gi gir1.2-gtk-3.0
+        python3 python3-gi gir1.2-gtk-3.0 python3-pymysql
         ssh-askpass
         zenity
       )
@@ -70,6 +70,9 @@ install_dependencies() {
         || echo "Warning: nodejs/npm unavailable; install Node.js to run Next.js/Nuxt apps."
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv >/dev/null 2>&1 \
         || echo "Warning: python3-venv unavailable; needed to create Django projects."
+      # PostgreSQL in the Database view (MySQL/MariaDB and SQLite need nothing more).
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-psycopg2 >/dev/null 2>&1 \
+        || echo "Warning: python3-psycopg2 unavailable; PostgreSQL connections won't open."
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-ayatanaappindicator3-0.1 >/dev/null 2>&1 \
         || echo "Warning: tray icon support (gir1.2-ayatanaappindicator3-0.1) is unavailable."
       ;;
@@ -78,7 +81,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
-        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator
+        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator python-pymysql python-psycopg2
         x11-ssh-askpass
         zenity
       )
@@ -96,7 +99,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        python3 python3-gobject gtk3 webkit2gtk3
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-psycopg2
         openssh-askpass
         zenity
       )
@@ -126,7 +129,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
-        python3 python3-gobject gtk3 webkit2gtk3
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL
         openssh-askpass
         zenity
       )

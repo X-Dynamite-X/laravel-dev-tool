@@ -255,12 +255,7 @@ create_project() {
   local php_bin=""
   local domain="${custom_domain:-${name}.test}"
 
-  if [[ -d "$dir" ]]; then
-    echo "Error: Project directory already exists: $dir"
-    exit 1
-  fi
-
-  mkdir -p "$LARAVEL_SITES_DIR"
+  prepare_project_dir "$dir"
 
   php_bin="$(resolve_php_binary "$php_version")"
   if [[ -z "$php_bin" ]]; then

@@ -107,7 +107,32 @@ chmod +x "$INSTALLER"
 cp "$INSTALLER" "$ROOT_INSTALLER"
 chmod +x "$ROOT_INSTALLER"
 
+# macOS / Windows: a zip with just the desktop app (no Linux CLI): unzip and
+# run start-macos.command or start-windows.bat.
+DESKTOP_ZIP="$DIST_DIR/${PKG_DIR_NAME}-desktop.zip"
+( cd "$ROOT_DIR" && python3 - "$DESKTOP_ZIP" "$PKG_DIR_NAME" <<'PY'
+import os
+import sys
+import zipfile
+
+out, prefix = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+    for root in ("ui", "assets"):
+        for folder, _, files in os.walk(root):
+            if "__pycache__" in folder:
+                continue
+            for name in files:
+                path = os.path.join(folder, name)
+                info = zipfile.ZipInfo.from_file(path, os.path.join(prefix, path))
+                with open(path, "rb") as handle:
+                    archive.writestr(info, handle.read(), zipfile.ZIP_DEFLATED)
+    for name in ("VERSION", "requirements.txt", "start-windows.bat", "start-macos.command", "README.USER.md"):
+        archive.write(name, os.path.join(prefix, name))
+PY
+)
+
 mkdir -p "$PUBLIC_RELEASE_DIR"
+cp "$DESKTOP_ZIP" "$PUBLIC_RELEASE_DIR/laravel-dev-desktop.zip"
 cp "$INSTALLER" "$PUBLIC_RELEASE_DIR/laravel-dev-installer.sh"
 cp "$INSTALLER" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}-installer.sh"
 cp "$TARBALL" "$PUBLIC_RELEASE_DIR/laravel-dev-tool.tar.gz"
@@ -116,6 +141,7 @@ cp "$SHA_FILE" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}.tar.gz.sha256"
 echo "Built: $TARBALL"
 echo "Built: $SHA_FILE"
 echo "Built: $INSTALLER"
+echo "Built: $DESKTOP_ZIP (macOS / Windows)"
 echo "Built: $ROOT_INSTALLER"
 echo "Synced public release assets into: $PUBLIC_RELEASE_DIR"
 echo "Run installer:"

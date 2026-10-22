@@ -1,0 +1,5 @@
+# Python packages for running Laravel Dev on macOS and Windows (Linux uses the
+# distribution packages installed by install.sh).
+pywebview>=5
+pymysql>=1.1
+psycopg[binary]>=3.1
