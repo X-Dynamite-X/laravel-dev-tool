@@ -24,11 +24,13 @@ const ICONS = {
   link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   unlink: '<path d="m18.8 13.4 1.7-1.7a5 5 0 0 0-7.1-7.1l-1.7 1.7M5.2 10.6l-1.7 1.7a5 5 0 0 0 7.1 7.1l1.7-1.7M8 2v3M2 8h3M16 22v-3M22 16h-3"/>',
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>',
+  filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
   pulse: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>',
   layers: '<path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/>',
   zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>',
   cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
   sparkles: '<path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/>',
@@ -46,6 +48,9 @@ const ICONS = {
   mail: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
   grid: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>',
   env: '<path d="M4 7h16M4 12h10M4 17h7"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/>',
+  history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>',
+  "rotate-ccw": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
 };
 
 function icon(name, cls = "") {
@@ -104,6 +109,8 @@ const LD = {
   onEvent(event) {
     if (event.type === "task") onTaskEvent(event.task, event.done);
     if (event.type === "output") onTaskOutput(event.id, event.text);
+    if (event.type === "dump") window.LaravelDev?.onDumpEvent(event.dump);
+    if (event.type === "perf_request") window.LaravelDev?.onPerfEvent(event);
     window.Servers?.onEvent(event);
     window.Database?.onEvent(event);
   },
@@ -197,6 +204,9 @@ function applyTheme() {
 
 /* ── navigation ─────────────────────────────────────────────────────────── */
 function setView(view) {
+  // The site workspace occupies the main area; leave it when navigating to a
+  // global page from the persistent sidebar.
+  if (view !== "sites" && state.drawer.name) closeDrawer();
   state.view = view;
   $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $$(".view").forEach((v) => (v.hidden = v.id !== `view-${view}`));
@@ -213,7 +223,9 @@ function renderSites() {
   const unlinked = state.sites.filter((s) => !s.linked);
   $("#nav-sites-count").textContent = linked.length || "";
   const dir = (state.settings.LARAVEL_SITES_DIR || "").replace(state.home, "~");
-  $("#sites-subtitle").textContent = `${linked.length} ${linked.length === 1 ? "site" : "sites"} · www folder ${dir}`;
+  const countLabel = t(linked.length === 1 ? "site_single" : "site_plural", linked.length === 1 ? "site" : "sites");
+  const folderLabel = t("www_folder", "www folder");
+  $("#sites-subtitle").innerHTML = `${linked.length} ${countLabel} · ${folderLabel} <bdi>${esc(dir)}</bdi>`;
 
   if (!state.loaded) {
     body.innerHTML = `<div class="site-list">${'<div class="skeleton"></div>'.repeat(4)}</div>`;
@@ -224,12 +236,12 @@ function renderSites() {
     body.innerHTML = `
       <div class="empty">
         <div class="empty-icon">${icon("sparkles")}</div>
-        <h2>No sites yet</h2>
+        <h2>${t("no_sites_yet", "No sites yet")}</h2>
         <p>Create a fresh Laravel, Next.js, Nuxt or Django app, link a project you already have, or clone one from Git. ${managed() ? "Each gets its own <b>.test</b> domain." : "Each runs on its own localhost port."}</p>
         <div class="actions">
-          <button class="btn primary" data-add="new">${icon("plus")}New project</button>
-          <button class="btn" data-add="link">${icon("folder")}Link folder</button>
-          <button class="btn" data-add="clone">${icon("branch")}Clone repo</button>
+          <button class="btn primary" data-add="new">${icon("plus")}${t("new_project", "New project")}</button>
+          <button class="btn" data-add="link">${icon("folder")}${t("link_folder", "Link folder")}</button>
+          <button class="btn" data-add="clone">${icon("branch")}${t("clone_repo", "Clone repo")}</button>
         </div>
       </div>`;
     return;
@@ -243,10 +255,10 @@ function renderSites() {
   let html = "";
   if (shownLinked.length) html += `<div class="site-list">${shownLinked.map(siteRow).join("")}</div>`;
   if (shownUnlinked.length) {
-    html += `<div class="group-label" style="margin-top:${shownLinked.length ? 24 : 0}px">${icon("folder")}Found in ${esc(dir)} but not linked</div>
+    html += `<div class="group-label" style="margin-top:${shownLinked.length ? 24 : 0}px">${icon("folder")}${t("found_in_not_linked", "Found in")} <bdi>${esc(dir)}</bdi> ${t("not_linked_suffix", "but not linked")}</div>
              <div class="site-list">${shownUnlinked.map(siteRow).join("")}</div>`;
   }
-  if (!html) html = `<div class="empty"><h2>No matches</h2><p>Nothing matches “${esc(state.filter)}”.</p></div>`;
+  if (!html) html = `<div class="empty"><h2>${t("no_matches", "No matches")}</h2><p>${t("nothing_matches", "Nothing matches")} “${esc(state.filter)}”.</p></div>`;
   body.innerHTML = html;
 }
 
@@ -260,7 +272,20 @@ function siteRow(site) {
     ? `<span class="chip ok" title="Running on port ${esc(site.port)}"><span class="dot on"></span>:${esc(site.port)}</span>`
     : `<span class="chip">Stopped</span>`);
   if (site.branch) chips.push(`<span class="chip branch">${icon("branch")}${esc(site.branch)}</span>`);
-  if (site.worker) chips.push(`<span class="chip ok" title="Queue worker running"><span class="dot on"></span>Queue</span>`);
+  if (site.ssl) {
+    chips.push(`<span class="chip ok" title="HTTPS SSL active">${icon("lock")}HTTPS</span>`);
+  }
+  if (site.worker) {
+    chips.push(`<span class="chip ok" title="Queue worker running"><span class="dot on"></span>Queue</span>`);
+  } else if (site.worker_configured) {
+    chips.push(`<span class="chip muted" title="Queue worker stopped"><span class="dot off"></span>Queue</span>`);
+  }
+  if (site.cron) {
+    chips.push(`<span class="chip ok" title="Cron scheduler active">${icon("clock")}Cron</span>`);
+  }
+  if (site.log_errors_today && site.log_errors_today > 0) {
+    chips.push(`<span class="chip danger" title="${site.log_errors_today} error(s) logged today">${icon("alert")}${site.log_errors_today} err</span>`);
+  }
   if (site.reverb?.installed) {
     if (site.reverb.running) {
       chips.push(`<span class="chip ok" title="Reverb WebSocket running on port ${esc(site.reverb.port)}"><span class="dot on"></span>Reverb :${esc(site.reverb.port)}</span>`);
@@ -269,15 +294,23 @@ function siteRow(site) {
     }
   }
 
+  if (site.perf) {
+    if (site.perf.errors_5xx > 0) {
+      chips.push(`<span class="chip danger" title="${site.perf.errors_5xx} 5xx server errors in recent requests">${icon("alert")}${site.perf.errors_5xx} 5xx</span>`);
+    } else if (site.perf.p95 > 0) {
+      chips.push(`<span class="chip sm ${site.perf.p95 > 250 ? 'warn' : 'ok'}" title="P95 latency: ${site.perf.p95}ms">${icon("activity")}${site.perf.p95}ms</span>`);
+    }
+  }
+
   const power = runsServer(site) && site.linked && site.exists
-    ? `<button class="btn ghost icon-btn sm ${site.running ? "" : "accent"}" data-app="${site.running ? "stop" : "start"}" title="${site.running ? "Stop" : "Start"}">${icon(site.running ? "stop" : "play")}</button>`
+    ? `<button class="btn ghost icon-btn sm ${site.running ? "" : "accent"}" data-app="${site.running ? "stop" : "start"}" title="${site.running ? "Stop" : "Start"}" aria-label="${site.running ? "Stop" : "Start"}">${icon(site.running ? "stop" : "play")}</button>`
     : "";
   const actions = site.linked
-    ? `${power}<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser">${icon("browser")}</button>
-       <button class="btn ghost icon-btn sm" data-open="editor" title="Open in editor">${icon("code")}</button>
-       <button class="btn ghost icon-btn sm" data-open="folder" title="Open folder">${icon("folder")}</button>
-       <button class="btn ghost icon-btn sm" data-open="terminal" title="Open terminal">${icon("terminal")}</button>`
-    : `<button class="btn sm" data-link-site>${icon("link")}Link</button>`;
+    ? `${power}<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser" aria-label="Open in browser">${icon("browser")}</button>
+       <button class="btn ghost icon-btn sm" data-open="editor" title="Open in editor" aria-label="Open in editor">${icon("code")}</button>
+       <button class="btn ghost icon-btn sm" data-open="folder" title="Open folder" aria-label="Open folder">${icon("folder")}</button>
+       <button class="btn ghost icon-btn sm" data-open="terminal" title="Open terminal" aria-label="Open terminal">${icon("terminal")}</button>`
+    : `<button class="btn sm" data-link-site>${icon("link")}${t("link", "Link")}</button>`;
 
   return `
     <div class="site-row ${selected} ${site.exists ? "" : "missing"}" data-site="${esc(site.name)}">
@@ -294,12 +327,12 @@ function siteRow(site) {
     </div>`;
 }
 
-async function refreshSites() {
+async function refreshSites(forceDrawer = false) {
   state.sites = await api("sites");
   state.loaded = true;
   renderSites();
   if (state.drawer.name) {
-    if (state.sites.some((s) => s.name === state.drawer.name)) loadDrawer();
+    if (state.sites.some((s) => s.name === state.drawer.name)) loadDrawer(forceDrawer);
     else closeDrawer();
   }
 }
@@ -313,59 +346,194 @@ function openOn(target, name) {
 }
 
 /* ── site drawer ────────────────────────────────────────────────────────── */
-let logTimer = null;
-
-function openDrawer(name, tab = "overview") {
-  state.drawer = { name, tab, details: null };
+function openDrawer(name, tab = null) {
+  let initialTab = tab;
+  if (!initialTab) {
+    try {
+      initialTab = localStorage.getItem(`ld_site_tab_${name}`);
+    } catch {}
+  }
+  state.drawer = { name, tab: initialTab || "overview", details: null, currentKey: null };
   $("#site-drawer").classList.add("open");
   $("#site-drawer").setAttribute("aria-hidden", "false");
-  $("#drawer-scrim").hidden = false;
   renderSites();
-  renderDrawer();
-  loadDrawer();
+  renderDrawer(true);
+  loadDrawer(false);
 }
 
 async function tryCloseDrawer() {
-  if (window.EnvEditor?.dirty() && !(await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true }))) return;
+  try {
+    if (window.EnvEditor?.dirty()) {
+      const ok = await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true });
+      if (!ok) return;
+    }
+  } catch (err) {
+    console.error("Error checking dirty state:", err);
+  }
   closeDrawer();
 }
 
 function closeDrawer() {
-  state.drawer = { name: null, tab: "overview", details: null };
-  clearInterval(logTimer);
-  $("#site-drawer").classList.remove("open", "wide");
-  $("#site-drawer").setAttribute("aria-hidden", "true");
-  $("#drawer-scrim").hidden = true;
-  renderSites();
+  stopResourceMonitor();
+  state.drawer = { name: null, tab: "overview", details: null, currentKey: null };
+  try { window.LaravelDev?.destroy(); } catch {}
+  try { window.Servers?.closeSite?.(); } catch {}
+  const drawer = $("#site-drawer");
+  if (drawer) {
+    drawer.classList.remove("open", "wide");
+    drawer.setAttribute("aria-hidden", "true");
+  }
+  if (state.view === "sites") renderSites();
 }
 
-async function loadDrawer() {
+async function loadDrawer(force = false) {
   const name = state.drawer.name;
   if (!name || !siteByName(name)?.linked) return;
   try {
     const details = await LD.call("site", { name });
     if (state.drawer.name === name) {
       state.drawer.details = details;
-      renderDrawer();
+      renderDrawer(force);
     }
   } catch { /* site disappeared mid-refresh */ }
 }
 
-function renderDrawer() {
+let _resourceTimer = null;
+let _currentRunawayPid = null;
+
+function stopResourceMonitor() {
+  if (_resourceTimer) {
+    clearInterval(_resourceTimer);
+    _resourceTimer = null;
+  }
+  _currentRunawayPid = null;
+}
+
+function startResourceMonitor(siteName) {
+  stopResourceMonitor();
+  async function poll() {
+    if (state.drawer.name !== siteName) {
+      stopResourceMonitor();
+      return;
+    }
+    try {
+      const res = await call("site_resources", { name: siteName });
+      const cpuVal = $("#res-val-cpu");
+      const ramVal = $("#res-val-ram");
+      const cpuChip = $("#res-chip-cpu");
+      const ramChip = $("#res-chip-ram");
+      const runawayBanner = $("#runaway-alert-banner");
+      const runawayPid = $("#runaway-pid");
+      const runawayCpu = $("#runaway-cpu");
+
+      if (cpuVal) cpuVal.textContent = `${res.cpu_percent || 0}%`;
+      if (ramVal) ramVal.textContent = `${res.memory_mb || 0} MB`;
+
+      if (cpuChip) {
+        cpuChip.classList.toggle("warning", (res.cpu_percent || 0) >= 50 && (res.cpu_percent || 0) < 85);
+        cpuChip.classList.toggle("danger", (res.cpu_percent || 0) >= 85);
+      }
+      if (ramChip) {
+        ramChip.classList.toggle("warning", (res.memory_mb || 0) >= 500 && (res.memory_mb || 0) < 1000);
+        ramChip.classList.toggle("danger", (res.memory_mb || 0) >= 1000);
+      }
+
+      if (runawayBanner) {
+        if (res.runaway && res.runaway_process) {
+          _currentRunawayPid = res.runaway_process.pid;
+          if (runawayPid) runawayPid.textContent = `PID ${_currentRunawayPid}`;
+          if (runawayCpu) runawayCpu.textContent = `${res.runaway_process.cpu}%`;
+          runawayBanner.style.display = "flex";
+        } else {
+          runawayBanner.style.display = "none";
+          _currentRunawayPid = null;
+        }
+      }
+    } catch {
+      // Ignore polling errors
+    }
+  }
+
+  poll();
+  _resourceTimer = setInterval(poll, 4000);
+
+  const killBtn = $("#btn-kill-runaway");
+  if (killBtn) {
+    killBtn.onclick = async () => {
+      if (!_currentRunawayPid) return;
+      killBtn.disabled = true;
+      try {
+        await call("site_kill_process", { name: siteName, pid: _currentRunawayPid });
+        toast("info", `Process ${_currentRunawayPid} terminated`);
+        poll();
+      } catch (err) {
+        toast("error", "Failed to terminate process", err.message);
+      } finally {
+        killBtn.disabled = false;
+      }
+    };
+  }
+}
+
+function renderDrawer(force = false) {
   const name = state.drawer.name;
   const site = state.drawer.details || siteByName(name);
   const el = $("#site-drawer");
   if (!site) return;
-  clearInterval(logTimer);
 
+  const key = `${site.name}:${state.drawer.tab}`;
+  if (!force && state.drawer.currentKey === key) {
+    if (state.drawer.tab === "overview") {
+      const pane = $("#drawer-tab", el);
+      if (pane) pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
+    } else {
+      window.LaravelDev?.update?.(site);
+    }
+    return;
+  }
+
+  state.drawer.currentKey = key;
+  window.LaravelDev?.destroy();
+
+  const backLabel = window.t ? window.t("back_to_sites", "Back to Projects") : "Back to Projects";
   const header = `
-    <div class="drawer-header">
-      ${avatar(site.name, "lg")}
-      <div style="min-width:0">
-        <h2>${esc(site.name)}</h2>
-        ${site.linked ? `<a class="link" data-open="browser">${esc(site.url)}</a>` : `<span class="muted">Not linked</span>`}
+    <div class="drawer-header site-page-header">
+      <button class="back-to-sites-btn" id="drawer-btn-back" data-close-drawer title="${esc(backLabel)} (Esc)">
+        ${icon("back")}
+        <span>${esc(backLabel)}</span>
+      </button>
+      <div class="site-header-divider"></div>
+      ${avatar(site.name, "md")}
+      <div class="site-header-info">
+        <div class="site-header-title-row">
+          <h2>${esc(site.name)}</h2>
+          <span class="chip sm ${site.linked ? 'ok' : 'warn'}">${esc(site.type_label || site.type || 'Laravel')}</span>
+          ${site.php ? `<span class="chip sm php">PHP ${esc(site.php)}</span>` : ''}
+          ${site.branch ? `<span class="chip sm muted">${icon("git")}${esc(site.branch)}</span>` : ''}
+        </div>
+        <div class="site-header-sub">
+          ${site.linked ? `<a class="link" data-open="browser" title="Open in browser">${esc(site.url)}</a>` : `<span class="muted">Not linked</span>`}
+          <span class="site-path-hint" title="${esc(site.path)}">${esc(site.display_path || site.path)}</span>
+        </div>
       </div>
-      <button class="btn ghost icon-btn close" data-close-drawer title="Close (Esc)">${icon("x")}</button>
+      <div class="site-header-actions">
+        <div id="site-resource-gauges" class="site-resource-gauges" title="Project Resource Usage">
+          <span class="resource-chip cpu" id="res-chip-cpu" title="Total CPU %">
+            <span class="res-dot"></span><span id="res-val-cpu">0.0%</span>
+          </span>
+          <span class="resource-chip ram" id="res-chip-ram" title="Memory RSS">
+            <span id="res-val-ram">0.0 MB</span>
+          </span>
+        </div>
+        <button class="btn ghost icon-btn sm close" data-close-drawer title="Close (Esc)" aria-label="Close">${icon("x")}</button>
+      </div>
+    </div>
+    <div id="runaway-alert-banner" class="runaway-alert-banner" style="display:none">
+      <div style="display:flex;align-items:center;gap:8px">
+        ${icon("alert")}
+        <span><b>Runaway Process Alert:</b> Process <code id="runaway-pid" style="font-family:var(--mono)">...</code> is consuming <b id="runaway-cpu">...</b> CPU.</span>
+      </div>
+      <button id="btn-kill-runaway" class="btn sm danger solid">${icon("trash")} Terminate Process</button>
     </div>`;
 
   if (!site.linked) {
@@ -382,9 +550,48 @@ function renderDrawer() {
     return;
   }
 
-  const tabs = ["overview", "env", "logs"].concat(site.git ? ["git"] : []);
-  if (!tabs.includes(state.drawer.tab)) state.drawer.tab = "overview";
-  const tabLabels = { overview: "Overview", env: "Environment", logs: "Logs", git: "Git" };
+  // Site details are now a full workspace page. Keep requests & queries (perf)
+  // prominent right after overview for live debugging.
+  const primaryTabs = ["overview", "perf", "models", "routes", "logs", "env"];
+  if (site.type === "laravel") primaryTabs.push("packages", "tinker", "queue", "cache", "vite", "media", "mail", "dumps", "trans", "tests", "checkpoints", "deploy");
+  else primaryTabs.push("packages", "vite", "media");
+  if (site.git) primaryTabs.push("git");
+  const allTabs = primaryTabs;
+
+  if (!allTabs.includes(state.drawer.tab)) state.drawer.tab = "overview";
+  const tabLabels = {
+    overview: window.t ? window.t("overview", "Overview") : "Overview",
+    perf: window.t ? window.t("requests_and_queries", "Requests & Queries") : "Requests & Queries",
+    models: window.t ? window.t("models", "Models") : "Models",
+    routes: window.t ? window.t("routes", "Routes") : "Routes",
+    env: window.t ? window.t("env", "Environment") : "Environment",
+    logs: window.t ? window.t("logs", "Logs") : "Logs",
+    packages: window.t ? window.t("packages", "Packages") : "Packages",
+    tinker: window.t ? window.t("tinker", "Tinker") : "Tinker",
+    queue: window.t ? window.t("queue", "Queues & Cron") : "Queues & Cron",
+    cache: window.t ? window.t("cache", "Cache & Redis") : "Cache & Redis",
+    vite: window.t ? window.t("vite", "Vite & Assets") : "Vite & Assets",
+    media: window.t ? window.t("media", "Storage Gallery") : "Storage Gallery",
+    mail: window.t ? window.t("mail", "Mail") : "Mail",
+    trans: window.t ? window.t("trans", "Translations") : "Translations",
+    dumps: window.t ? window.t("dumps", "Dumps") : "Dumps",
+    tests: window.t ? window.t("tests", "Tests") : "Tests",
+    checkpoints: window.t ? window.t("checkpoints", "Time Machine") : "Time Machine",
+    deploy: window.t ? window.t("deploy", "Deploy") : "Deploy",
+    git: window.t ? window.t("git", "Git") : "Git"
+  };
+
+  // 18 tabs in one row was too much to scan; they are grouped by what you're doing.
+  const groups = [
+    { id: "overview", label: "Overview", icon: "home", tabs: ["overview"] },
+    { id: "debug", label: "Debug", icon: "pulse", tabs: ["perf", "logs", "dumps", "mail", "tests"] },
+    { id: "code", label: "Code", icon: "code", tabs: ["models", "routes", "tinker", "trans", "packages"] },
+    { id: "runtime", label: "Runtime", icon: "layers", tabs: ["env", "queue", "cache", "vite", "media"] },
+    { id: "ship", label: "Ship", icon: "rocket", tabs: ["git", "checkpoints", "deploy"] },
+  ].map((g) => ({ ...g, tabs: g.tabs.filter((t) => allTabs.includes(t)) })).filter((g) => g.tabs.length);
+  const activeGroup = groups.find((g) => g.tabs.includes(state.drawer.tab)) || groups[0];
+  state.drawer.groupTab = state.drawer.groupTab || {};
+  state.drawer.groupTab[activeGroup.id] = state.drawer.tab;
 
   el.innerHTML = `${header}
     <div class="drawer-body">
@@ -393,17 +600,38 @@ function renderDrawer() {
         <button class="quick-action" data-open="editor">${icon("code")}Editor</button>
         <button class="quick-action" data-open="folder">${icon("folder")}Folder</button>
         <button class="quick-action" data-open="terminal">${icon("terminal")}Terminal</button>
-        <button class="quick-action" data-tab="env">${icon("env")}Variables</button>
         <button class="quick-action" data-open-db="${esc(site.name)}">${icon("database")}Database</button>
       </div>
-      <div class="tabs">${tabs.map((t) => `<button class="tab ${t === state.drawer.tab ? "active" : ""}" data-tab="${t}">${tabLabels[t]}</button>`).join("")}</div>
+      <div class="tab-groups" role="tablist" aria-label="Site sections">
+        ${groups.map((g) => {
+          const active = g === activeGroup;
+          // A section button reopens the tab last used in it.
+          const target = active ? state.drawer.tab : (state.drawer.groupTab[g.id] || g.tabs[0]);
+          return `<button class="tab-group ${active ? "active" : ""}" role="tab" aria-selected="${active}" data-tab="${target}">${icon(g.icon)}<span>${g.label}</span>${g.tabs.length > 1 ? `<span class="tab-group-count">${g.tabs.length}</span>` : ""}</button>`;
+        }).join("")}
+      </div>
+      ${activeGroup.tabs.length > 1 ? `
+      <div class="tabs" role="tablist" aria-label="${esc(activeGroup.label)} tabs">
+        ${activeGroup.tabs.map((t) => `<button class="tab ${t === state.drawer.tab ? "active" : ""}" role="tab" aria-selected="${t === state.drawer.tab}" data-tab="${t}">${tabLabels[t] || t}</button>`).join("")}
+      </div>` : `<div class="tabs-spacer"></div>`}
       <div id="drawer-tab"></div>
     </div>`;
 
-  el.classList.toggle("wide", state.drawer.tab === "env");
+  el.classList.toggle("wide", true);
   const pane = $("#drawer-tab", el);
-  if (state.drawer.tab === "overview") pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
-  if (state.drawer.tab === "git") pane.innerHTML = gitTab(site);
+  if (state.drawer.tab === "overview") {
+    pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
+    if (site.type === "laravel") {
+      populateArtisanDatalist(site.name);
+      loadDoctorDiagnostics(site.name);
+      loadPackageAudit(site.name);
+      loadFrameworkDiagnostics(site.name);
+    }
+  }
+  if (state.drawer.tab === "git") {
+    pane.innerHTML = gitTab(site);
+    loadGitTabDetails(site.name);
+  }
   if (state.drawer.tab === "env") {
     EnvEditor.mount(pane, { name: site.name }, {
       afterSave: (saved) => {
@@ -415,18 +643,426 @@ function renderDrawer() {
       },
     });
   }
-  if (state.drawer.tab === "logs") {
-    pane.innerHTML = `
-      <div class="log-toolbar">
-        <span class="muted">${logSource(site) === "app" ? "Server output" : "storage/logs/laravel.log"} · refreshes every 3s</span>
-        ${site.type === "laravel" && runsServer(site) ? `<button class="btn sm" data-log-source>${icon("pulse")}${logSource(site) === "app" ? "laravel.log" : "Server output"}</button>` : ""}
-        <button class="btn sm" data-log="refresh">${icon("refresh")}Refresh</button>
-        ${logSource(site) === "app" ? "" : `<button class="btn sm" data-log="clear">${icon("trash")}Clear</button>`}
-      </div>
-      <pre class="log-view" id="log-view">Loading…</pre>`;
-    loadLog(true);
-    logTimer = setInterval(() => loadLog(false), 3000);
+  if (state.drawer.tab === "tinker") {
+    LaravelDev.mountTinker(pane, site);
   }
+  if (state.drawer.tab === "logs") {
+    LaravelDev.mountLogs(pane, site);
+  }
+  if (state.drawer.tab === "queue") {
+    LaravelDev.mountQueue(pane, site);
+  }
+  if (state.drawer.tab === "deploy") {
+    LaravelDev.mountDeploy(pane, site);
+  }
+  if (state.drawer.tab === "models") {
+    LaravelDev.mountModels(pane, site);
+  }
+  if (state.drawer.tab === "routes") {
+    LaravelDev.mountRoutes(pane, site);
+  }
+  if (state.drawer.tab === "trans") {
+    LaravelDev.mountTranslations(pane, site);
+  }
+  if (state.drawer.tab === "dumps") {
+    LaravelDev.mountDumps(pane, site);
+  }
+  if (state.drawer.tab === "tests") {
+    LaravelDev.mountTests(site, pane);
+  }
+  if (state.drawer.tab === "checkpoints") {
+    LaravelDev.mountCheckpoints(pane, site);
+  }
+  if (state.drawer.tab === "cache") {
+    LaravelDev.mountCache(pane, site);
+  }
+  if (state.drawer.tab === "vite") {
+    LaravelDev.mountVite(pane, site);
+  }
+  if (state.drawer.tab === "media") {
+    LaravelDev.mountMedia(pane, site);
+  }
+  if (state.drawer.tab === "perf") {
+    LaravelDev.mountPerf(pane, site);
+  }
+  if (state.drawer.tab === "packages") {
+    LaravelDev.mountPackages(pane, site);
+  }
+  if (state.drawer.tab === "mail") {
+    LaravelDev.mountMail(pane, site);
+  }
+  startResourceMonitor(site.name);
+}
+
+async function populateArtisanDatalist(siteName) {
+  const dl = document.getElementById(`artisan-cmd-list-${siteName}`);
+  if (!dl || dl.children.length > 0) return;
+  try {
+    const cmds = await LD.call("artisan_commands", { name: siteName });
+    if (cmds && cmds.length) {
+      dl.innerHTML = cmds.map((c) => `<option value="${esc(c.name)}">${esc(c.description || "")}</option>`).join("");
+    }
+  } catch (err) {
+    // Non-blocking
+  }
+}
+
+async function loadDoctorDiagnostics(siteName) {
+  const container = document.getElementById(`doctor-results-${siteName}`);
+  if (!container) return;
+  container.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Running diagnostics…</p>`;
+  try {
+    const checks = await LD.call("site_doctor", { name: siteName });
+    if (!checks || !checks.length) {
+      container.innerHTML = `<p class="muted sm">No diagnostics available.</p>`;
+      return;
+    }
+    const issues = checks.filter((c) => c.status !== "ok");
+    const healHeader = issues.length > 0 ? `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:8px">
+        <span class="chip sm warn" style="font-weight:600">${issues.length} issue(s) detected</span>
+        <button class="btn sm primary" id="btn-auto-heal-site">${icon("zap")} Auto-Heal Project</button>
+      </div>
+    ` : "";
+
+    const html = healHeader + checks.map((c) => {
+      const dotCls = c.status === "ok" ? "on" : (c.status === "warn" ? "warn" : "fail");
+      const dotStyle = c.status === "warn" ? 'style="background:var(--amber)"' : '';
+      const fixBtn = c.fix_label ? `<button class="btn sm primary" data-doctor-fix="${esc(c.id)}" data-site="${esc(siteName)}" data-action="${esc(c.fix_action || 'artisan')}" data-args="${esc(c.fix_params?.args || '')}" data-cmd="${esc(c.fix_params?.cmd || '')}">${esc(c.fix_label)}</button>` : "";
+      return `
+        <div class="doctor-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span class="dot ${dotCls}" ${dotStyle}></span>
+            <div>
+              <b style="font-size:12.5px">${esc(c.name)}</b>
+              <div class="muted sm">${esc(c.message)}</div>
+            </div>
+          </div>
+          ${fixBtn}
+        </div>
+      `;
+    }).join("");
+    container.innerHTML = html;
+
+    $$("[data-doctor-fix]", container).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const action = btn.dataset.action;
+        const sName = btn.dataset.site;
+        const args = btn.dataset.args;
+        const cmd = btn.dataset.cmd;
+        btn.disabled = true;
+        try {
+          if (action === "composer") {
+            await runAction("composer", { name: sName, cmd: cmd || "install" });
+          } else {
+            await runAction("artisan", { name: sName, args: args || "migrate" });
+          }
+          setTimeout(() => loadDoctorDiagnostics(sName), 1500);
+        } catch (err) {
+          toast("error", "Fix failed", err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    $("#btn-auto-heal-site", container)?.addEventListener("click", async () => {
+      const btn = $("#btn-auto-heal-site", container);
+      btn.disabled = true;
+      try {
+        const res = await LD.call("site_doctor_heal", { name: siteName });
+        if (res.healed && res.healed.length) {
+          toast("success", "Project healed: " + res.healed.join(", "));
+        } else {
+          toast("info", "No issues required automatic healing");
+        }
+        setTimeout(() => loadDoctorDiagnostics(siteName), 1200);
+      } catch (e) {
+        toast("error", "Auto-heal failed", e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  } catch (err) {
+    container.innerHTML = `<p style="color:var(--red);margin:0">Failed to run health check: ${esc(err.message)}</p>`;
+  }
+}
+
+async function loadPackageAudit(siteName, force = false) {
+  const container = document.getElementById(`package-audit-results-${siteName}`);
+  if (!container) return;
+  container.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Auditing packages…</p>`;
+  try {
+    const res = await LD.call("package_audit", { name: siteName, force });
+    const totalAdv = (res.composer_advisories?.length || 0) + (res.npm_vulnerabilities || 0);
+    const outdated = res.composer_outdated || [];
+
+    if (totalAdv === 0 && outdated.length === 0) {
+      container.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;color:var(--green)">
+          <span class="dot on"></span>
+          <span>All packages are secure and up to date.</span>
+        </div>
+      `;
+      return;
+    }
+
+    let html = "";
+    if (totalAdv > 0) {
+      html += `
+        <div style="padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);border-radius:6px;margin-bottom:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <b style="color:var(--red);font-size:13px">${icon("alert")}${totalAdv} Security Vulnerabilit${totalAdv === 1 ? "y" : "ies"} Found</b>
+            ${res.npm_vulnerabilities > 0 ? `<button class="btn sm" data-run-npm-fix="${esc(siteName)}">npm audit fix</button>` : ""}
+          </div>
+          <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">
+            ${(res.composer_advisories || []).map((a) => `
+              <div style="font-size:12px">
+                <b>${esc(a.package)}</b>: ${esc(a.title)} ${a.cve ? `<span class="chip sm" style="font-size:10px">${esc(a.cve)}</span>` : ""}
+                ${a.link ? `<a href="${esc(a.link)}" target="_blank" class="link" style="margin-left:4px">View</a>` : ""}
+              </div>
+            `).join("")}
+            ${res.npm_vulnerabilities > 0 ? `
+              <div style="font-size:12px;color:var(--muted)">${res.npm_vulnerabilities} npm package vulnerabilit${res.npm_vulnerabilities === 1 ? "y" : "ies"}.</div>
+            ` : ""}
+          </div>
+        </div>
+      `;
+    }
+
+    if (outdated.length > 0) {
+      html += `
+        <div style="padding:10px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+            <span style="font-size:13px;font-weight:600">${outdated.length} Outdated Package${outdated.length === 1 ? "" : "s"}</span>
+            <button class="btn sm primary" data-composer-update="${esc(siteName)}">${icon("download")}composer update</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;max-height:160px;overflow-y:auto">
+            ${outdated.map((o) => `
+              <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)">
+                <span><b>${esc(o.name)}</b> <span class="muted">${esc(o.version)}</span></span>
+                <span class="chip sm" style="color:var(--accent);font-family:var(--mono)">→ ${esc(o.latest)}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    container.innerHTML = html;
+
+    $("[data-composer-update]", container)?.addEventListener("click", async () => {
+      await runAction("composer", { name: siteName, args: "update" });
+      setTimeout(() => loadPackageAudit(siteName, true), 2000);
+    });
+
+    $("[data-run-npm-fix]", container)?.addEventListener("click", async () => {
+      await runAction("npm", { name: siteName, cmd: "audit fix" });
+      setTimeout(() => loadPackageAudit(siteName, true), 2000);
+    });
+
+  } catch (err) {
+    container.innerHTML = `<p style="color:var(--red);margin:0">Failed to audit packages: ${esc(err.message)}</p>`;
+  }
+}
+
+async function loadFrameworkDiagnostics(siteName) {
+  const container = document.getElementById(`laravel-about-content-${siteName}`);
+  if (!container) return;
+
+  try {
+    const res = await LD.call("about_info", { name: siteName });
+    if (!res.ok) {
+      container.innerHTML = `<p class="muted sm" style="margin:0">Diagnostics unavailable (${esc(res.error || "artisan about failed")})</p>`;
+    } else {
+      const ab = res.about || {};
+      const envSection = ab.environment || ab.Environment || {};
+      const drivers = ab.drivers || ab.Drivers || {};
+
+      const lv = envSection["Laravel Version"] || envSection["laravel_version"] || "10+";
+      const pv = envSection["PHP Version"] || envSection["php_version"] || "8.x";
+      const appEnv = envSection["App Environment"] || envSection["app_env"] || "local";
+      const debug = envSection["App Debug"] !== undefined ? envSection["App Debug"] : true;
+      const cacheD = drivers["Cache"] || drivers["cache"] || "file";
+      const dbD = drivers["Database"] || drivers["database"] || "mysql";
+      const queueD = drivers["Queue"] || drivers["queue"] || "sync";
+
+      container.innerHTML = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(130px, 1fr));gap:8px;font-size:12px">
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">Laravel</span>
+            <b style="font-family:var(--mono)">v${esc(String(lv))}</b>
+          </div>
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">PHP</span>
+            <b style="font-family:var(--mono)">v${esc(String(pv))}</b>
+          </div>
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">Environment</span>
+            <b>${esc(String(appEnv))} ${debug ? '<span class="chip xs" style="color:var(--amber)">debug</span>' : ''}</b>
+          </div>
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">Database</span>
+            <b>${esc(String(dbD))}</b>
+          </div>
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">Queue Driver</span>
+            <b>${esc(String(queueD))}</b>
+          </div>
+          <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
+            <span class="muted xs" style="display:block">Cache</span>
+            <b>${esc(String(cacheD))}</b>
+          </div>
+        </div>
+      `;
+    }
+  } catch (err) {
+    container.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
+  }
+
+  // Events modal
+  document.getElementById(`btn-open-events-modal-${siteName}`)?.addEventListener("click", async () => {
+    openModal({
+      title: "Registered Events & Listeners",
+      content: `<div id="events-modal-content" style="min-height:220px"><div class="loading-pane">${icon("pulse")} Loading events…</div></div>`,
+      actions: [{ label: "Close", primary: true, run: () => {} }],
+    });
+    try {
+      const res = await LD.call("events_list", { name: siteName });
+      const mContent = document.getElementById("events-modal-content");
+      if (!mContent) return;
+      if (!res.ok) throw new Error(res.error || "Failed to load events");
+      const evs = res.events || [];
+      let items = [];
+      if (Array.isArray(evs)) {
+        items = evs;
+      } else if (typeof evs === "object") {
+        for (const [k, v] of Object.entries(evs)) {
+          items.push({ event: k, listeners: Array.isArray(v) ? v : [v] });
+        }
+      }
+      if (!items.length) {
+        mContent.innerHTML = `<div class="muted sm" style="padding:20px;text-align:center">No registered application events discovered.</div>`;
+        return;
+      }
+      mContent.innerHTML = `
+        <div style="max-height:65vh;overflow-y:auto">
+          <table class="routes-table" style="font-size:12px">
+            <thead><tr><th>Event</th><th>Listener(s)</th></tr></thead>
+            <tbody>
+              ${items.map((it) => `
+                <tr>
+                  <td><b style="font-family:var(--mono);font-size:11.5px">${esc(it.event || it.name || "Event")}</b></td>
+                  <td><span class="muted" style="font-family:var(--mono);font-size:11.5px">${esc(Array.isArray(it.listeners) ? it.listeners.join(", ") : String(it.listeners || "—"))}</span></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } catch (err) {
+      const mContent = document.getElementById("events-modal-content");
+      if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+    }
+  });
+
+  // Config Inspector modal
+  document.getElementById(`btn-open-config-modal-${siteName}`)?.addEventListener("click", () => {
+    openModal({
+      title: "Config Inspector",
+      content: `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="config-inspector-select" class="select sm" style="width:180px;font-family:var(--mono)">
+              <option value="app">config/app.php</option>
+              <option value="database">config/database.php</option>
+              <option value="auth">config/auth.php</option>
+              <option value="cache">config/cache.php</option>
+              <option value="queue">config/queue.php</option>
+              <option value="mail">config/mail.php</option>
+              <option value="services">config/services.php</option>
+              <option value="session">config/session.php</option>
+            </select>
+            <button class="btn sm" id="btn-config-inspect-load">${icon("refresh")} Load</button>
+          </div>
+          <pre id="config-inspector-output" class="terminal" style="max-height:420px;overflow:auto;padding:12px;font-size:12px">Select config file and click Load</pre>
+        </div>
+      `,
+      actions: [{ label: "Close", primary: true, run: () => {} }],
+    });
+
+    async function loadCfg() {
+      const sel = document.getElementById("config-inspector-select");
+      const out = document.getElementById("config-inspector-output");
+      if (!sel || !out) return;
+      out.textContent = "Loading configuration…";
+      try {
+        const res = await LD.call("config_show", { name: siteName, config: sel.value });
+        if (res.config) {
+          out.textContent = JSON.stringify(res.config, null, 2);
+        } else if (res.raw) {
+          out.textContent = res.raw;
+        } else {
+          out.textContent = res.error || "No config output.";
+        }
+      } catch (err) {
+        out.textContent = `Error: ${err.message}`;
+      }
+    }
+    document.getElementById("btn-config-inspect-load")?.addEventListener("click", loadCfg);
+    document.getElementById("config-inspector-select")?.addEventListener("change", loadCfg);
+    loadCfg();
+  });
+
+  // Upgrade Assistant modal (Task 7.10)
+  document.getElementById(`btn-open-upgrade-modal-${siteName}`)?.addEventListener("click", async () => {
+    openModal({
+      title: "Laravel Upgrade Assistant",
+      content: `<div id="upgrade-modal-content" style="min-height:180px"><div class="loading-pane">${icon("pulse")} Analyzing packages for compatibility…</div></div>`,
+      actions: [{ label: "Close", primary: true, run: () => {} }],
+    });
+    try {
+      const res = await LD.call("upgrade_check", { name: siteName });
+      const mContent = document.getElementById("upgrade-modal-content");
+      if (!mContent) return;
+      if (!res.ok) throw new Error(res.error || "Upgrade check failed");
+
+      mContent.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--surface-2);border-radius:8px">
+            <div>
+              <div class="muted sm">Current Version: <b style="color:var(--text)">${esc(res.current_version)}</b></div>
+              <div class="muted sm" style="margin-top:2px">Next Major Target: <b style="color:var(--accent)">${esc(res.target_version)}</b></div>
+            </div>
+            <a href="#" data-open-url="${esc(res.upgrade_guide_url)}" class="btn sm primary">${icon("browser")} Official Upgrade Guide</a>
+          </div>
+
+          ${res.blockers && res.blockers.length ? `
+            <div>
+              <b style="color:var(--red);font-size:13px">${icon("alert")} ${res.blockers.length} Blocking Dependency Conflicts:</b>
+              <div class="card" style="margin-top:6px;max-height:220px;overflow-y:auto;background:var(--surface-1);padding:10px">
+                ${res.blockers.map((b) => `<div style="font-family:var(--mono);font-size:11.5px;padding:3px 0;color:var(--text)">${esc(b)}</div>`).join("")}
+              </div>
+            </div>
+          ` : `
+            <div class="card" style="padding:14px;color:var(--green);display:flex;align-items:center;gap:8px">
+              ${icon("check")} No obvious composer blockers detected for ${esc(res.target_version)}. You can prepare for upgrade!
+            </div>
+          `}
+        </div>
+      `;
+
+      $$("[data-open-url]", mContent).forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          LD.call("open_url", { url: btn.dataset.openUrl });
+        });
+      });
+    } catch (err) {
+      const mContent = document.getElementById("upgrade-modal-content");
+      if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+    }
+  });
 }
 
 function overviewTab(site) {
@@ -438,6 +1074,7 @@ function overviewTab(site) {
          <button class="btn sm" data-action="worker-setup">${icon("layers")}Set up worker</button>`
       : `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
            <span class="dot ${site.worker ? "on" : "off"}"></span>${site.worker ? "Running" : "Stopped"}
+           ${site.worker_settings?.effective_mode === "horizon" ? `<span class="chip sm">Horizon</span>` : ""}
          </div>
          <div class="btn-row">
            ${site.worker
@@ -445,6 +1082,20 @@ function overviewTab(site) {
                 <button class="btn sm" data-worker="stop">${icon("stop")}Stop</button>`
              : `<button class="btn sm" data-worker="start">${icon("play")}Start</button>`}
          </div>`;
+
+  const sch = site.scheduler || {};
+  const scheduler = loading
+    ? `<span class="muted">Checking…</span>`
+    : `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+         <span class="dot ${sch.enabled && sch.service === "active" ? "on" : "off"}"></span>
+         ${sch.enabled ? (sch.service === "active" ? "Runs every minute" : `Enabled, but cron is ${esc(sch.service || "not running")}`) : "Off: scheduled tasks don't run on their own"}
+       </div>
+       <div class="btn-row">
+         ${sch.enabled
+           ? `<button class="btn sm" data-cron="disable">${icon("stop")}Disable</button>`
+           : `<button class="btn sm" data-cron="enable">${icon("play")}Enable cron</button>`}
+         <button class="btn sm ghost" data-tab="queue">Tasks &amp; output</button>
+       </div>`;
 
   const reverb = loading
     ? `<span class="muted">Checking…</span>`
@@ -469,7 +1120,8 @@ function overviewTab(site) {
     ${runsServer(site) ? serverCard(site) : ""}
     <div class="card">
       <dl class="info">
-        <dt>${managed() ? "Domain" : "Local"}</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>
+        <dt>${managed() ? "Domain" : "Local"}</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button> <button class="btn sm ghost" data-share-site="${esc(site.name)}">${icon("share")}Share</button></dd>
+        ${site.aliases && site.aliases.length > 0 ? `<dt>Aliases</dt><dd class="text muted" style="font-size:12px;font-family:var(--mono)">${site.aliases.map(a => `<a class="link" data-open="browser" data-custom-url="http://${esc(a)}">${esc(a)}</a>`).join(", ")}</dd>` : ""}
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
           <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
         ${managed() ? `<dt>PHP</dt><dd>
@@ -493,9 +1145,30 @@ function overviewTab(site) {
       </div>
       <form class="artisan-input" data-artisan-form>
         <span class="prefix">php artisan</span>
-        <input name="args" placeholder="make:model Post -m" spellcheck="false">
+        <input name="args" list="artisan-cmd-list-${esc(site.name)}" placeholder="make:model Post -m, route:list…" spellcheck="false" autocomplete="off">
+        <datalist id="artisan-cmd-list-${esc(site.name)}"></datalist>
         <button class="btn sm" type="submit">Run</button>
       </form>
+    </div>
+
+    <div class="card" id="doctor-card" data-site="${esc(site.name)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">${icon("pulse")}Health & Diagnostics (Doctor)</h3>
+        <button class="btn sm ghost" data-doctor-refresh="${esc(site.name)}" title="Re-run health check">${icon("refresh")}Check</button>
+      </div>
+      <div id="doctor-results-${esc(site.name)}" class="doctor-results">
+        <p class="muted sm" style="margin:0">Scanning project health…</p>
+      </div>
+    </div>
+
+    <div class="card" id="package-audit-card-${esc(site.name)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">${icon("layers")}Packages &amp; Security</h3>
+        <button class="btn sm ghost" data-audit-refresh="${esc(site.name)}" title="Re-scan package security and updates">${icon("refresh")}Audit</button>
+      </div>
+      <div id="package-audit-results-${esc(site.name)}" class="package-audit-results">
+        <p class="muted sm" style="margin:0">Checking package dependencies…</p>
+      </div>
     </div>
 
     ${managed() ? `<div class="card">
@@ -504,8 +1177,41 @@ function overviewTab(site) {
     </div>
 
     <div class="card">
+      <h3>${icon("pulse")}Scheduler (cron)</h3>
+      ${scheduler}
+    </div>
+
+    <div class="card">
       <h3>${icon("zap")}Reverb WebSocket</h3>
       ${reverb}
+    </div>` : ""}
+
+    ${(site.dev_tools?.horizon || site.dev_tools?.telescope || site.dev_tools?.pulse) ? `
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">${icon("browser")}Developer Dashboards</h3>
+      </div>
+      <p class="muted sm" style="margin:0 0 10px">Quick access to web dashboards for installed Laravel packages:</p>
+      <div class="btn-row">
+        ${site.dev_tools?.horizon ? `<button class="btn sm" data-open-url="${esc(site.url)}/horizon">${icon("layers")}Horizon</button>` : ""}
+        ${site.dev_tools?.telescope ? `<button class="btn sm" data-open-url="${esc(site.url)}/telescope">${icon("search")}Telescope</button>` : ""}
+        ${site.dev_tools?.pulse ? `<button class="btn sm" data-open-url="${esc(site.url)}/pulse">${icon("pulse")}Pulse</button>` : ""}
+      </div>
+    </div>` : ""}
+
+    ${site.type === "laravel" ? `
+    <div class="card" id="laravel-about-card-${esc(site.name)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <h3 style="margin:0">${icon("zap")}Framework Diagnostics &amp; Tools</h3>
+        <div style="display:flex;gap:6px">
+          <button class="btn sm ghost" id="btn-open-events-modal-${esc(site.name)}">${icon("pulse")} Events</button>
+          <button class="btn sm ghost" id="btn-open-config-modal-${esc(site.name)}">${icon("file")} Config</button>
+          <button class="btn sm ghost" id="btn-open-upgrade-modal-${esc(site.name)}">${icon("arrow-up")} Upgrade Check</button>
+        </div>
+      </div>
+      <div id="laravel-about-content-${esc(site.name)}">
+        <div class="loading-pane sm">${icon("pulse")} Inspecting environment…</div>
+      </div>
     </div>` : ""}
 
     <div class="card danger-zone">
@@ -568,8 +1274,8 @@ function appOverviewTab(site) {
 
     <div class="card">
       <dl class="info">
-        ${managed() ? `<dt>Domain</dt><dd><a class="link text" data-open="browser">${esc(site.domain)}</a></dd>` : ""}
-        <dt>Local</dt><dd><a class="link text mono" data-open="browser">localhost:${esc(site.port)}</a></dd>
+        ${managed() ? `<dt>Domain</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button></dd>` : ""}
+        <dt>Local</dt><dd style="display:flex;align-items:center;gap:8px"><a class="link text mono" data-open="browser">localhost:${esc(site.port)}</a> <button class="btn sm ghost" data-share-site="${esc(site.name)}" style="margin-left:auto">${icon("share")}Share</button></dd>
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
           <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
         <dt>Type</dt><dd>${typeChip(site)}</dd>
@@ -614,52 +1320,215 @@ function appOverviewTab(site) {
 }
 
 function gitTab(site) {
-  const g = site.git;
+  const g = site.git || {};
   const sync = !g.upstream
     ? `<span class="chip">No upstream</span>`
     : g.ahead || g.behind
       ? `${g.behind ? `<span class="chip warn">${icon("download")}${g.behind} behind</span>` : ""}${g.ahead ? `<span class="chip php">${icon("upload")}${g.ahead} ahead</span>` : ""}`
       : `<span class="chip ok">${icon("check")}Up to date</span>`;
+
   return `
-    <div class="card">
-      <dl class="info">
-        <dt>Branch</dt><dd>${icon("branch")}<b>${esc(g.branch)}</b></dd>
-        <dt>Remote</dt><dd>${sync}</dd>
-        <dt>Changes</dt><dd>${g.changes ? `<span class="chip warn">${g.changes} uncommitted</span>` : `<span class="muted">Working tree clean</span>`}</dd>
-      </dl>
-    </div>
-    <div class="card">
-      <h3>Sync</h3>
-      <div class="btn-row">
-        <button class="btn sm" data-git="fetch">${icon("refresh")}Fetch</button>
-        <button class="btn sm" data-git="pull">${icon("download")}Pull</button>
-        <button class="btn sm" data-git="push">${icon("upload")}Push</button>
-        <button class="btn sm" data-open="terminal">${icon("terminal")}Terminal</button>
+    <div id="git-details-${site.name}">
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="muted sm" style="font-weight:600">Branch:</span>
+            <select id="git-branch-select-${site.name}" class="input sm" style="max-width:220px;height:28px;padding:2px 8px">
+              <option value="${esc(g.branch || "")}">${esc(g.branch || "Loading…")}</option>
+            </select>
+            <button class="btn sm" id="git-branch-switch-${site.name}">${icon("branch")}Switch</button>
+            <button class="btn sm ghost" id="git-branch-new-${site.name}">+ New</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${sync}
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn sm" data-git="fetch">${icon("refresh")}Fetch</button>
+          <button class="btn sm" data-git="pull">${icon("download")}Pull</button>
+          <button class="btn sm" data-git="push">${icon("upload")}Push</button>
+          <button class="btn sm" data-open="terminal">${icon("terminal")}Terminal</button>
+        </div>
       </div>
-    </div>`;
+
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+          <h3 style="margin:0">${icon("file")}Changes</h3>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span id="git-stash-count-${site.name}"></span>
+            <button class="btn sm ghost" id="git-stash-push-${site.name}" title="Stash uncommitted changes">${icon("folder")}Stash</button>
+            <button class="btn sm ghost" id="git-stash-pop-${site.name}" title="Apply and remove latest stash" disabled>Pop</button>
+          </div>
+        </div>
+        <div id="git-files-list-${site.name}" style="display:flex;flex-direction:column;gap:4px">
+          <p class="muted sm" style="margin:4px 0"><span class="dot on"></span> Loading git status…</p>
+        </div>
+      </div>
+
+      <div class="card" id="git-commit-card-${site.name}" style="display:none">
+        <h3 style="margin:0 0 10px 0">${icon("check")}Commit Changes</h3>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input type="text" id="git-commit-msg-${site.name}" class="input sm" placeholder="Commit message (e.g. Update user controller)" style="flex:1">
+          <button class="btn primary sm" id="git-commit-btn-${site.name}">${icon("check")}Commit All</button>
+        </div>
+      </div>
+
+      <div class="card" id="git-diff-viewer-${site.name}" hidden style="margin-top:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+          <span style="font-weight:600;font-size:13px" id="git-diff-title-${site.name}">Diff</span>
+          <button class="btn sm ghost" id="git-diff-close-${site.name}" data-close-diff="${site.name}">${icon("x")}Close</button>
+        </div>
+        <pre class="terminal diff-view" id="git-diff-content-${site.name}" style="max-height:360px;overflow-y:auto;font-family:monospace;font-size:12px;padding:8px;border-radius:6px;line-height:1.5;white-space:pre-wrap;background:var(--surface-2);color:var(--text)"></pre>
+      </div>
+    </div>
+  `;
+}
+
+function formatGitDiff(raw) {
+  if (!raw) return '<span class="muted">(No diff)</span>';
+  return raw.split("\n").map((line) => {
+    const safe = esc(line);
+    if (line.startsWith("+++") || line.startsWith("---")) return `<span style="color:var(--muted);font-weight:600">${safe}</span>`;
+    if (line.startsWith("+")) return `<span style="color:var(--green);background:rgba(34,197,94,0.1);display:block">${safe}</span>`;
+    if (line.startsWith("-")) return `<span style="color:var(--red);background:rgba(239,68,68,0.1);display:block">${safe}</span>`;
+    if (line.startsWith("@@")) return `<span style="color:#a855f7;font-weight:600;display:block">${safe}</span>`;
+    return `<span>${safe}</span>`;
+  }).join("\n");
+}
+
+async function loadGitTabDetails(siteName) {
+  const container = document.getElementById(`git-details-${siteName}`);
+  if (!container) return;
+  try {
+    const info = await LD.call("git_info", { name: siteName });
+    if (!info.is_git) {
+      container.innerHTML = `<div class="card"><p class="muted sm" style="margin:0">Not a Git repository.</p></div>`;
+      return;
+    }
+
+    const branchSelect = document.getElementById(`git-branch-select-${siteName}`);
+    if (branchSelect) {
+      const branches = info.branches || [];
+      branchSelect.innerHTML = branches.map((b) => `<option value="${esc(b)}" ${b === info.branch ? "selected" : ""}>${esc(b)}${b === info.branch ? " (current)" : ""}</option>`).join("");
+    }
+
+    const stashesCount = (info.stashes || []).length;
+    const stashCountEl = document.getElementById(`git-stash-count-${siteName}`);
+    if (stashCountEl) {
+      stashCountEl.innerHTML = stashesCount > 0
+        ? `<span class="chip php">${icon("folder")}${stashesCount} stash${stashesCount > 1 ? "es" : ""}</span>`
+        : `<span class="muted sm">No stashes</span>`;
+    }
+    const stashPopBtn = document.getElementById(`git-stash-pop-${siteName}`);
+    if (stashPopBtn) stashPopBtn.disabled = stashesCount === 0;
+
+    const filesList = document.getElementById(`git-files-list-${siteName}`);
+    const commitCard = document.getElementById(`git-commit-card-${siteName}`);
+    const files = info.files || [];
+
+    if (files.length === 0) {
+      if (filesList) filesList.innerHTML = `<p class="muted sm" style="margin:4px 0">${icon("check")}Working tree clean. No uncommitted changes.</p>`;
+      if (commitCard) commitCard.style.display = "none";
+    } else {
+      if (commitCard) commitCard.style.display = "block";
+      if (filesList) {
+        filesList.innerHTML = files.map((f) => {
+          let chipClass = "php";
+          if (f.status === "M") chipClass = "warn";
+          else if (f.status === "A") chipClass = "ok";
+          else if (f.status === "D") chipClass = "danger";
+          return `
+            <div class="row-item" style="padding:6px 0;align-items:center">
+              <div style="display:flex;align-items:center;gap:8px;overflow:hidden">
+                <span class="chip ${chipClass}" style="min-width:24px;text-align:center;font-weight:700">${esc(f.status)}</span>
+                <span class="mono" style="font-size:13px;word-break:break-all">${esc(f.file)}</span>
+              </div>
+              <button class="btn sm ghost" data-git-diff-file="${esc(f.file)}" style="flex-shrink:0">${icon("code")}Diff</button>
+            </div>
+          `;
+        }).join("");
+
+        filesList.querySelectorAll("[data-git-diff-file]").forEach((btn) => {
+          btn.addEventListener("click", () => showGitDiff(siteName, btn.dataset.gitDiffFile));
+        });
+      }
+    }
+
+    const switchBtn = document.getElementById(`git-branch-switch-${siteName}`);
+    if (switchBtn) {
+      switchBtn.onclick = () => {
+        const sel = document.getElementById(`git-branch-select-${siteName}`);
+        const targetBranch = sel?.value;
+        if (targetBranch && targetBranch !== info.branch) {
+          runAction("git-checkout", { name: siteName, branch: targetBranch });
+        }
+      };
+    }
+
+    const newBranchBtn = document.getElementById(`git-branch-new-${siteName}`);
+    if (newBranchBtn) {
+      newBranchBtn.onclick = async () => {
+        const name = await promptModal("New Branch", "Branch name:", "");
+        if (name) {
+          runAction("git-checkout", { name: siteName, branch: name, new: true });
+        }
+      };
+    }
+
+    const stashPushBtn = document.getElementById(`git-stash-push-${siteName}`);
+    if (stashPushBtn) {
+      stashPushBtn.onclick = () => runAction("git-stash", { name: siteName, op: "push" });
+    }
+
+    const stashPopBtnEl = document.getElementById(`git-stash-pop-${siteName}`);
+    if (stashPopBtnEl) {
+      stashPopBtnEl.onclick = () => runAction("git-stash", { name: siteName, op: "pop" });
+    }
+
+    const commitBtn = document.getElementById(`git-commit-btn-${siteName}`);
+    if (commitBtn) {
+      commitBtn.onclick = () => {
+        const input = document.getElementById(`git-commit-msg-${siteName}`);
+        const msg = (input?.value || "").trim();
+        if (!msg) {
+          toast("error", "Commit message required", "Please enter a message before committing.");
+          return;
+        }
+        runAction("git-commit", { name: siteName, message: msg });
+      };
+    }
+
+    const diffCloseBtn = document.getElementById(`git-diff-close-${siteName}`);
+    if (diffCloseBtn) {
+      diffCloseBtn.onclick = () => {
+        const viewer = document.getElementById(`git-diff-viewer-${siteName}`);
+        if (viewer) viewer.hidden = true;
+      };
+    }
+  } catch (err) {
+    if (container) container.innerHTML = `<p style="color:var(--red);margin:0">Failed to load Git details: ${esc(err.message)}</p>`;
+  }
+}
+
+async function showGitDiff(siteName, file) {
+  const viewer = document.getElementById(`git-diff-viewer-${siteName}`);
+  const title = document.getElementById(`git-diff-title-${siteName}`);
+  const content = document.getElementById(`git-diff-content-${siteName}`);
+  if (!viewer || !content) return;
+  viewer.hidden = false;
+  title.textContent = file ? `Diff: ${file}` : "Diff";
+  content.innerHTML = `<span class="muted">Loading diff…</span>`;
+  try {
+    const res = await LD.call("git_diff", { name: siteName, file });
+    content.innerHTML = formatGitDiff(res.diff);
+  } catch (err) {
+    content.innerHTML = `<span style="color:var(--red)">Failed to load diff: ${esc(err.message)}</span>`;
+  }
 }
 
 function logSource(site) {
   if (isApp(site)) return "app";
   return runsServer(site) && state.drawer.logSource === "app" ? "app" : "laravel";
-}
-
-async function loadLog(scrollToEnd) {
-  const view = $("#log-view");
-  if (!view || !state.drawer.name) return;
-  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
-  try {
-    const log = await LD.call(logSource(siteByName(state.drawer.name)) === "app" ? "app_log" : "log", { name: state.drawer.name });
-    const current = $("#log-view");
-    if (!current) return;
-    current.innerHTML = log.exists && log.text
-      ? log.text.split("\n").map((line) => {
-          const cls = /\.(ERROR|CRITICAL|ALERT|EMERGENCY):/.test(line) ? "log-line-error" : /\.WARNING:/.test(line) ? "log-line-warning" : "";
-          return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
-        }).join("\n")
-      : `<span style="opacity:.6">${log.exists ? "Log is empty." : "No laravel.log yet."}</span>`;
-    if (scrollToEnd || atBottom) current.scrollTop = current.scrollHeight;
-  } catch { /* ignore transient read errors */ }
 }
 
 /* ── tasks / activity ───────────────────────────────────────────────────── */
@@ -686,7 +1555,16 @@ function onTaskEvent(task, done) {
   else if (task.status === "error") toast("error", task.title, "Failed — see Activity for details");
 
   window.Servers?.onTaskDone(task);
-  if (task.site) refreshSites();
+  window.dispatchEvent(new CustomEvent("ld:task-done", { detail: task }));
+  const shouldForce = Boolean(
+    task.site &&
+    task.site === state.drawer.name &&
+    ((task.title?.includes("Worker") || task.title?.includes("worker") || task.title?.includes("Scheduler") || task.title?.includes("cron")) && state.drawer.tab === "queue")
+  );
+  if (task.site) refreshSites(shouldForce);
+  if (task.site && task.site === state.drawer.name && state.drawer.tab === "git") {
+    setTimeout(() => loadGitTabDetails(task.site), 500);
+  }
   refreshServices();
 }
 
@@ -748,7 +1626,12 @@ function closeActivity() {
 }
 
 /* ── services ───────────────────────────────────────────────────────────── */
-const SERVICE_ICONS = { Nginx: "globe", Database: "database", Redis: "zap", Supervisor: "layers", Mailpit: "mail" };
+const SERVICE_ICONS = { Nginx: "globe", Database: "database", Redis: "zap", Supervisor: "layers", Mailpit: "mail", Meilisearch: "search", MinIO: "database" };
+const SERVICE_URLS = {
+  Mailpit: { url: "http://localhost:8025", label: ":8025" },
+  Meilisearch: { url: "http://localhost:7700", label: ":7700" },
+  MinIO: { url: "http://localhost:9001", label: ":9001" },
+};
 
 async function refreshServices() {
   try {
@@ -758,7 +1641,7 @@ async function refreshServices() {
 }
 
 function statusDot(status) {
-  return `<span class="dot ${status === "active" ? "on" : status === "failed" ? "fail" : "off"}"></span>`;
+  return `<span class="dot ${status === "active" ? "on" : status === "failed" ? "fail" : status === "not_installed" ? "warn" : "off"}"></span>`;
 }
 
 async function renderTools() {
@@ -789,6 +1672,28 @@ function renderServices() {
 
   $("#service-grid").innerHTML = state.services.map((s) => {
     const active = s.status === "active";
+    const notInstalled = s.status === "not_installed" || s.installed === false;
+    const web = SERVICE_URLS[s.label];
+    const canUseInProject = ["Mailpit", "Redis", "Meilisearch", "MinIO"].includes(s.label);
+
+    let buttonsHtml = "";
+    if (notInstalled) {
+      buttonsHtml = `<button class="btn sm primary" data-service-install="${esc(s.unit)}">${icon("download")}Install ${esc(s.label)}</button>`;
+    } else {
+      buttonsHtml = `
+        ${active
+          ? `<button class="btn sm" data-service="restart" data-unit="${esc(s.unit)}">${icon("refresh")}Restart</button>
+             <button class="btn sm" data-service="stop" data-unit="${esc(s.unit)}">${icon("stop")}Stop</button>`
+          : `<button class="btn sm primary" data-service="start" data-unit="${esc(s.unit)}">${icon("play")}Start</button>`}
+        ${web && active
+          ? `<button class="btn sm ghost" data-open-url="${esc(web.url)}" title="Open Web UI">${icon("browser")}Open UI (${esc(web.label)})</button>`
+          : ""}
+        ${canUseInProject && (active || s.label === "Mailpit" || s.label === "Redis")
+          ? `<button class="btn sm ghost" data-service-env="${esc(s.label.toLowerCase())}" title="Configure in project .env" style="margin-left:auto">${icon("plus")}Use in project</button>`
+          : ""}
+      `;
+    }
+
     return `
       <div class="card service-card">
         <div class="service-top">
@@ -796,27 +1701,90 @@ function renderServices() {
           <div><div class="service-name">${esc(s.label)}</div><div class="service-desc">${esc(s.description)} · <code>${esc(s.unit)}</code></div></div>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
-          <div class="service-status" style="margin-left:0">${statusDot(s.status)}${esc(s.status)}</div>
+          <div class="service-status" style="margin-left:0">${statusDot(s.status)}${esc(s.status === "not_installed" ? "Not installed" : s.status)}</div>
         </div>
         <div class="btn-row">
-          ${active
-            ? `<button class="btn sm" data-service="restart" data-unit="${esc(s.unit)}">${icon("refresh")}Restart</button>
-               <button class="btn sm" data-service="stop" data-unit="${esc(s.unit)}">${icon("stop")}Stop</button>`
-            : `<button class="btn sm primary" data-service="start" data-unit="${esc(s.unit)}">${icon("play")}Start</button>`}
-          ${s.label === "Mailpit" && active
-            ? `<button class="btn sm ghost" data-open-url="http://localhost:8025" style="margin-left:auto" title="Open Mailpit Web UI">${icon("browser")}Open UI (:8025)</button>`
-            : ""}
+          ${buttonsHtml}
         </div>
       </div>`;
   }).join("") || `<p class="muted">No supported services found. Install nginx, MySQL/MariaDB and PHP-FPM, or rerun install.sh.</p>`;
 
   const fpm = Object.fromEntries(state.services.filter((s) => /^php[0-9.]*-fpm$/.test(s.unit)).map((s) => [s.unit.replace(/^php|-fpm$/g, ""), s.status]));
-  $("#php-list").innerHTML = state.phpVersions.map((v) => `
-    <div class="php-item">
-      <b>${esc(v)}</b>
-      <small>${fpm[v] ? `${statusDot(fpm[v])} FPM ${esc(fpm[v])}` : "CLI only"}</small>
-      ${v === defaultPhp() ? `<span class="chip php">default</span>` : ""}
-    </div>`).join("");
+
+  if (!document.activeElement || !document.activeElement.closest("#php-list")) {
+    state.phpInfo = state.phpInfo || {};
+    $("#php-list").innerHTML = state.phpVersions.map((v) => {
+      const info = state.phpInfo[v];
+      if (!info) {
+        LD.call("php_info", { version: v }).then((res) => {
+          state.phpInfo[v] = res;
+          renderServices();
+        }).catch(() => {});
+        return `
+          <div class="card php-card">
+            <div class="php-header">
+              <b>PHP ${esc(v)}</b>
+              <small>${fpm[v] ? `${statusDot(fpm[v])} FPM ${esc(fpm[v])}` : "CLI only"}</small>
+              ${v === defaultPhp() ? `<span class="chip php">default</span>` : ""}
+            </div>
+            <div class="muted sm">Loading PHP settings...</div>
+          </div>`;
+      }
+
+      const xdebugBtn = `
+        <button class="btn sm ${info.xdebug ? "" : "ghost"}" data-php-xdebug="${esc(v)}" data-enable="${info.xdebug ? "0" : "1"}" title="Toggle Xdebug">
+          ${icon(info.xdebug ? "check" : "cpu")}
+          <span style="${info.xdebug ? "color:var(--green);font-weight:600" : ""}">Xdebug: ${info.xdebug ? "On" : "Off"}</span>
+        </button>
+      `;
+
+      const extsList = (info.extensions || []).map((e) => `<span class="php-ext-chip">${esc(e)}</span>`).join("");
+
+      return `
+        <div class="card php-card">
+          <div class="php-header">
+            <div style="display:flex;align-items:center;gap:10px">
+              <b>PHP ${esc(v)}</b>
+              <small>${fpm[v] ? `${statusDot(fpm[v])} FPM ${esc(fpm[v])}` : "CLI only"}</small>
+              ${v === defaultPhp() ? `<span class="chip php">default</span>` : ""}
+            </div>
+            <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
+              ${xdebugBtn}
+            </div>
+          </div>
+
+          <div class="php-ini-group">
+            <div class="php-ini-field">
+              <label>memory_limit</label>
+              <input type="text" class="input sm" style="width:75px" id="ini-${esc(v)}-memory_limit" value="${esc(info.memory_limit || "")}">
+            </div>
+            <div class="php-ini-field">
+              <label>upload_max_filesize</label>
+              <input type="text" class="input sm" style="width:75px" id="ini-${esc(v)}-upload_max_filesize" value="${esc(info.upload_max_filesize || "")}">
+            </div>
+            <div class="php-ini-field">
+              <label>max_execution_time</label>
+              <input type="text" class="input sm" style="width:65px" id="ini-${esc(v)}-max_execution_time" value="${esc(info.max_execution_time || "")}">
+            </div>
+            <button class="btn sm" data-php-ini="${esc(v)}" title="Apply php.ini directives and reload PHP-FPM">
+              ${icon("check")}Save ini
+            </button>
+          </div>
+
+          <div class="php-ext-group">
+            <div style="display:flex;align-items:center;gap:6px">
+              <input type="text" class="input sm" id="php-ext-input-${esc(v)}" placeholder="Install extension (e.g. redis)..." style="width:200px">
+              <button class="btn sm" data-php-ext="${esc(v)}">${icon("plus")}Install</button>
+            </div>
+            <details class="php-ext-details">
+              <summary>${(info.extensions || []).length} extensions loaded (click to view)</summary>
+              <div class="php-ext-chips">${extsList || '<span class="muted">No extensions detected</span>'}</div>
+            </details>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
 }
 
 /* ── settings ───────────────────────────────────────────────────────────── */
@@ -828,9 +1796,55 @@ function renderSettings() {
   for (const [key, value] of Object.entries(state.settings)) if (form.elements[key]) form.elements[key].value = value;
   form.elements.editor.value = state.prefs.editor || "";
   form.elements.theme.value = state.prefs.theme || "system";
+  if (form.elements.language) form.elements.language.value = window.I18N?.getLang() || "en";
   form.elements.close_to_tray.checked = !!state.prefs.close_to_tray;
   form.elements.autostart.checked = !!state.prefs.autostart;
+  if (form.elements.notify_failed_jobs) form.elements.notify_failed_jobs.checked = state.prefs.notify_failed_jobs !== false;
+  if (form.elements.notify_log_errors) form.elements.notify_log_errors.checked = state.prefs.notify_log_errors !== false;
+  if (form.elements.notify_mail) form.elements.notify_mail.checked = state.prefs.notify_mail !== false;
+  if (form.elements.notify_task_fail) form.elements.notify_task_fail.checked = state.prefs.notify_task_fail !== false;
   $("#tray-row").hidden = !state.tray;
+  window.Productivity?.renderVaultSection();
+  loadVersionCheck(false);
+}
+
+async function loadVersionCheck(force = false) {
+  const container = document.getElementById("updates-card-body");
+  if (!container) return;
+  if (force) container.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Checking GitHub for updates…</p>`;
+
+  try {
+    const res = await LD.call("version_check", { force });
+    if (res.has_update) {
+      container.innerHTML = `
+        <div style="background:rgba(99, 102, 241, 0.08);border:1px solid rgba(99, 102, 241, 0.25);border-radius:8px;padding:12px;margin-top:4px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div>
+              <b style="color:var(--text)">Update Available: v${esc(res.latest_version)}</b>
+              <div class="muted sm" style="margin-top:2px">Current version: v${esc(res.current_version)}</div>
+            </div>
+            <div class="btn-row">
+              ${res.release_url ? `<button type="button" class="btn sm ghost" data-open-url="${esc(res.release_url)}">${icon("browser")}Release Notes</button>` : ""}
+              <button type="button" class="btn sm primary" id="btn-apply-update">${icon("download")}Update Now</button>
+            </div>
+          </div>
+          ${res.release_notes ? `<pre style="margin-top:8px;padding:8px;background:var(--surface);border-radius:6px;font-size:11.5px;max-height:120px;overflow-y:auto;white-space:pre-wrap;color:var(--muted)">${esc(res.release_notes)}</pre>` : ""}
+        </div>
+      `;
+      document.getElementById("btn-apply-update")?.addEventListener("click", () => {
+        runAction("app-update");
+      });
+    } else {
+      container.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;color:var(--green)">
+          <span class="dot on"></span>
+          <span>You are on the latest version (<b>v${esc(res.current_version)}</b>).</span>
+        </div>
+      `;
+    }
+  } catch (err) {
+    container.innerHTML = `<p style="color:var(--red);margin:0">Failed to check for updates: ${esc(err.message)}</p>`;
+  }
 }
 
 async function saveSettings() {
@@ -847,8 +1861,16 @@ async function saveSettings() {
   const prefs = {
     default_php: f.default_php.value, editor: f.editor.value, theme: f.theme.value,
     close_to_tray: f.close_to_tray.checked, autostart: f.autostart.checked,
+    notify_failed_jobs: f.notify_failed_jobs?.checked ?? true,
+    notify_log_errors: f.notify_log_errors?.checked ?? true,
+    notify_mail: f.notify_mail?.checked ?? true,
+    notify_task_fail: f.notify_task_fail?.checked ?? true,
   };
   const saved = await api("save", { settings, prefs });
+  const lang = f.language ? f.language.value : "en";
+  if (window.I18N && window.I18N.getLang() !== lang) {
+    window.I18N.setLang(lang);
+  }
   state.settings = saved.settings;
   state.prefs = saved.prefs;
   applyTheme();
@@ -858,21 +1880,72 @@ async function saveSettings() {
 }
 
 /* ── modals ─────────────────────────────────────────────────────────────── */
-function openModal(html, onMount) {
+function openModal(optionsOrHtml, onMount) {
+  let html = optionsOrHtml;
+  if (typeof optionsOrHtml === "object" && optionsOrHtml !== null && !(optionsOrHtml instanceof Node)) {
+    const { title = "", content = "", actions = [] } = optionsOrHtml;
+    const actionsHtml = actions.map((act, i) =>
+      `<button type="button" class="btn ${act.primary ? "primary" : ""}" data-action-idx="${i}" ${act.dismiss ? "data-dismiss" : ""}>${esc(act.label || "OK")}</button>`
+    ).join("");
+    html = `
+      <div class="modal card" style="max-width:700px">
+        <div class="modal-header" style="display:flex;align-items:center;justify-content:space-between">
+          <h2>${esc(title)}</h2>
+          <button type="button" class="btn ghost icon-btn close" data-dismiss aria-label="Close">${icon("x")}</button>
+        </div>
+        <div class="modal-body" style="padding:16px">${content}</div>
+        <div class="modal-footer" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--border)">
+          ${actionsHtml || '<button type="button" class="btn" data-dismiss>Close</button>'}
+        </div>
+      </div>
+    `;
+    const origMount = onMount;
+    onMount = (root) => {
+      actions.forEach((act, i) => {
+        const btn = root.querySelector(`[data-action-idx="${i}"]`);
+        if (btn) {
+          btn.addEventListener("click", (e) => {
+            if (act.run) act.run(e);
+            closeModal();
+          });
+        }
+      });
+      origMount?.(root);
+    };
+  }
+
   const root = $("#modal-root");
   root.innerHTML = html;
   root.hidden = false;
+  root.querySelectorAll("[data-dismiss], .modal-close, .dialog-close, [data-close-modal], button.close").forEach(b => {
+    b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); closeModal(); };
+  });
   onMount?.(root);
   setTimeout(() => $("input:not([type=hidden]), select", root)?.focus(), 30);
 }
 
 function closeModal() {
-  $("#modal-root").hidden = true;
-  $("#modal-root").innerHTML = "";
+  const root = $("#modal-root");
+  if (root) {
+    root.hidden = true;
+    root.innerHTML = "";
+  }
 }
+
+$("#modal-root").addEventListener("click", (e) => {
+  if (e.target === $("#modal-root")) closeModal();
+});
 
 function confirmModal({ title, message, confirm = "Confirm", danger = false, requireText = "" }) {
   return new Promise((resolve) => {
+    let resolved = false;
+    const finish = (val) => {
+      if (!resolved) {
+        resolved = true;
+        closeModal();
+        resolve(val);
+      }
+    };
     openModal(`
       <form class="modal sm" id="confirm-form">
         <div class="modal-header"><h2>${esc(title)}</h2></div>
@@ -889,14 +1962,31 @@ function confirmModal({ title, message, confirm = "Confirm", danger = false, req
       const submit = $("button[type=submit]", form);
       if (requireText) form.elements.confirm.addEventListener("input", (e) => (submit.disabled = e.target.value !== requireText));
       if (!requireText) setTimeout(() => submit.focus(), 40);
-      form.addEventListener("submit", (e) => { e.preventDefault(); closeModal(); resolve(true); });
-      $("[data-dismiss]", form).addEventListener("click", () => { closeModal(); resolve(false); });
+      form.addEventListener("submit", (e) => { e.preventDefault(); finish(true); });
+      $("[data-dismiss]", form).addEventListener("click", () => finish(false));
     });
+
+    const observer = new MutationObserver(() => {
+      if ($("#modal-root").hidden && !resolved) {
+        resolved = true;
+        observer.disconnect();
+        resolve(false);
+      }
+    });
+    observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
   });
 }
 
 function promptModal(title, label, value) {
   return new Promise((resolve) => {
+    let resolved = false;
+    const finish = (val) => {
+      if (!resolved) {
+        resolved = true;
+        closeModal();
+        resolve(val);
+      }
+    };
     openModal(`
       <form class="modal sm" id="prompt-form">
         <div class="modal-header"><h2>${esc(title)}</h2></div>
@@ -904,9 +1994,18 @@ function promptModal(title, label, value) {
         <div class="modal-footer"><button type="button" class="btn" data-dismiss>Cancel</button><button type="submit" class="btn primary">OK</button></div>
       </form>`, (root) => {
       const form = $("#prompt-form", root);
-      $("[data-dismiss]", form).addEventListener("click", () => { closeModal(); resolve(""); });
-      form.addEventListener("submit", (e) => { e.preventDefault(); const v = form.elements.value.value.trim(); closeModal(); resolve(v); });
+      $("[data-dismiss]", form).addEventListener("click", () => finish(""));
+      form.addEventListener("submit", (e) => { e.preventDefault(); const v = form.elements.value.value.trim(); finish(v); });
     });
+
+    const observer = new MutationObserver(() => {
+      if ($("#modal-root").hidden && !resolved) {
+        resolved = true;
+        observer.disconnect();
+        resolve("");
+      }
+    });
+    observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
   });
 }
 
@@ -952,6 +2051,36 @@ function addSiteModal(mode = "new", prefill = {}) {
           <label class="field" id="php-field"><span>PHP version <small id="php-hint"></small></span><select name="php">${phpOptions(defaultPhp())}</select></label>
           <label class="field"><span>Domain <small>(optional)</small></span><input name="domain" placeholder="my-app.test" spellcheck="false"></label>
         </div>
+        <div class="grid-2" data-for="new">
+          <label class="field"><span>Starter Kit</span>
+            <select name="starter">
+              <option value="none">None (Standard Laravel)</option>
+              <option value="breeze-blade">Breeze (Blade)</option>
+              <option value="breeze-react">Breeze (React)</option>
+              <option value="breeze-vue">Breeze (Vue)</option>
+              <option value="breeze-api">API only</option>
+            </select>
+          </label>
+          <label class="field"><span>Database</span>
+            <select name="db">
+              <option value="sqlite">SQLite (Fastest)</option>
+              <option value="mysql">MySQL / MariaDB</option>
+              <option value="pgsql">PostgreSQL</option>
+            </select>
+          </label>
+        </div>
+        <div class="field" data-for="new" style="margin-top:-4px">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+            <input type="checkbox" name="pest" checked>
+            <span>Use Pest PHP testing framework</span>
+          </label>
+        </div>
+        <div class="field" id="worker-field" style="margin-top:2px">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+            <input type="checkbox" name="worker">
+            <span>Start a queue worker (Supervisor)</span>
+          </label>
+        </div>
         <label class="field" data-for="clone"><span>Access token <small>(private repos only)</small></span><input name="token" type="password" autocomplete="off"></label>
         <div class="domain-preview" id="domain-preview"></div>
       </div>
@@ -986,7 +2115,9 @@ function addSiteModal(mode = "new", prefill = {}) {
       $$("[data-for]", form).forEach((el) => (el.hidden = el.dataset.for !== current));
       $("#add-submit").innerHTML = { new: `${icon("sparkles")}Create app`, link: `${icon("link")}Link site`, clone: `${icon("download")}Clone & link` }[current];
       const kind = selectedType();
-      $("#php-field").hidden = (kind !== "" && kind !== "laravel") || !managed();
+      const isLaravel = (kind === "" || kind === "laravel");
+      $("#php-field").hidden = !isLaravel || !managed();
+      $("#worker-field").hidden = !isLaravel || !managed();
       const www = (state.settings.LARAVEL_SITES_DIR || "").replace(/[\\/]+$/, "");
       const path = f.path.value.trim().replace(/[\\/]+$/, "");
       const parent = path.replace(/[\\/][^\\/]*$/, "");
@@ -1026,7 +2157,16 @@ function addSiteModal(mode = "new", prefill = {}) {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       $$(".invalid", form).forEach((el) => el.classList.remove("invalid"));
-      const params = { name: f.name.value.trim(), php: f.php.value, domain: f.domain.value.trim().toLowerCase(), type: selectedType() || "laravel" };
+      const params = {
+        name: f.name.value.trim(),
+        php: f.php.value,
+        domain: f.domain.value.trim().toLowerCase(),
+        type: selectedType() || "laravel",
+        worker: Boolean(f.worker?.checked),
+        starter: f.starter?.value || "none",
+        db: f.db?.value || "sqlite",
+        pest: Boolean(f.pest?.checked),
+      };
       const errors = [];
       if (!NEW_NAME_RE.test(params.name)) errors.push([f.name, "Use lowercase letters, numbers, dashes and dots."]);
       if (state.sites.some((s) => s.linked && s.name === params.name)) errors.push([f.name, `A site called “${params.name}” already exists.`]);
@@ -1056,6 +2196,407 @@ function addSiteModal(mode = "new", prefill = {}) {
   });
 }
 
+function openShareModal(siteName) {
+  openModal(`
+    <div class="modal" id="share-modal" style="max-width:540px">
+      <div class="modal-header">
+        <h2>${icon("share")}Share &amp; Expose · ${esc(siteName)}</h2>
+        <button type="button" class="btn ghost icon-btn close" data-dismiss aria-label="Close">${icon("x")}</button>
+      </div>
+      <div class="modal-body" id="share-modal-body">
+        <div style="text-align:center;padding:24px" class="muted">Loading share information…</div>
+      </div>
+    </div>
+  `, (root) => {
+    $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+    async function update() {
+      const body = $("#share-modal-body", root);
+      if (!body) return;
+      try {
+        const info = await LD.call("share_info", { name: siteName });
+        const qrSvg = window.QRCode ? window.QRCode.generateSVG(info.lan_url, 150) : "";
+
+        body.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <!-- Local URL -->
+            <div style="padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Local Host URL</div>
+              <div style="display:flex;align-items:center;gap:8px">
+                <input type="text" class="input sm" readonly value="${esc(info.domain_url)}" style="flex:1">
+                <button type="button" class="btn sm" data-copy="${esc(info.domain_url)}">${icon("copy")}Copy</button>
+                <button type="button" class="btn sm ghost" data-open-url="${esc(info.domain_url)}">${icon("browser")}Open</button>
+              </div>
+            </div>
+
+            <!-- LAN / Wi-Fi -->
+            <div style="padding:14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <b>Local Wi-Fi / LAN Access</b>
+                <span class="chip sm" style="font-family:var(--mono)">${esc(info.lan_ip)}</span>
+              </div>
+              <p class="muted sm" style="margin:0 0 10px">Scan this QR code with your phone camera or open the LAN URL on any device connected to the same Wi-Fi.</p>
+              <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+                <div style="background:#fff;padding:6px;border-radius:8px;display:inline-block">
+                  ${qrSvg}
+                </div>
+                <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:8px">
+                  <input type="text" class="input sm" readonly value="${esc(info.lan_url)}">
+                  <button type="button" class="btn sm" data-copy="${esc(info.lan_url)}">${icon("copy")}Copy LAN URL</button>
+                  <button type="button" class="btn sm ghost" data-open-url="${esc(info.lan_url)}">${icon("browser")}Open LAN URL</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Cloudflare Public Tunnel -->
+            <div style="padding:14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <b>Public Tunnel (Cloudflare)</b>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span class="dot ${info.tunnel?.active ? "on" : "off"}"></span>
+                  <span style="font-size:12px;color:var(--muted)">${info.tunnel?.active ? "Active" : "Stopped"}</span>
+                </div>
+              </div>
+              <p class="muted sm" style="margin:0 0 10px">Free public HTTPS link (trycloudflare.com) to share with external clients or test webhooks.</p>
+              ${info.tunnel?.active ? `
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+                  <input type="text" class="input sm" readonly value="${esc(info.tunnel.url)}" style="flex:1">
+                  <button type="button" class="btn sm" data-copy="${esc(info.tunnel.url)}">${icon("copy")}Copy</button>
+                  <button type="button" class="btn sm ghost" data-open-url="${esc(info.tunnel.url)}">${icon("browser")}Open</button>
+                </div>
+                <button type="button" class="btn sm danger" id="btn-stop-tunnel">${icon("stop")}Stop Public Tunnel</button>
+              ` : `
+                <button type="button" class="btn sm primary" id="btn-start-tunnel">${icon("zap")}Start Public Tunnel</button>
+              `}
+            </div>
+          </div>
+        `;
+
+        $("#btn-start-tunnel", root)?.addEventListener("click", async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          b.textContent = "Starting tunnel…";
+          try {
+            const res = await LD.call("tunnel_start", { name: siteName });
+            if (!res.ok) toast("error", "Tunnel failed", res.error || "Could not start tunnel");
+            else toast("success", "Public tunnel active", res.url);
+          } catch (err) {
+            toast("error", "Tunnel failed", err.message);
+          }
+          update();
+        });
+
+        $("#btn-stop-tunnel", root)?.addEventListener("click", async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          b.textContent = "Stopping tunnel…";
+          try {
+            await LD.call("tunnel_stop", { name: siteName });
+            toast("info", "Tunnel stopped");
+          } catch (err) {
+            toast("error", "Stop failed", err.message);
+          }
+          update();
+        });
+
+      } catch (err) {
+        body.innerHTML = `<p style="color:var(--red);margin:0">Failed to load share information: ${esc(err.message)}</p>`;
+      }
+    }
+    update();
+  });
+}
+
+async function openDomainManagerModal(siteName) {
+  const site = siteByName(siteName);
+  if (!site) return;
+
+  openModal(`
+    <div class="modal md" id="domain-manager-modal">
+      <div class="modal-header">
+        <h2>${icon("globe")} ${window.t ? window.t("domains", "Domains & Subdomains") : "Domains & Subdomains"} — ${esc(site.name)}</h2>
+        <button type="button" class="btn ghost icon-btn close" data-dismiss aria-label="Close">${icon("x")}</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:16px">
+        <div id="domain-modal-content">
+          <div class="muted" style="text-align:center;padding:24px">${icon("spinner")} Loading domain configuration...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-dismiss>Cancel</button>
+        <button type="button" class="btn primary" id="btn-save-domains">${icon("check")} Save & Apply</button>
+      </div>
+    </div>
+  `, async (root) => {
+    const content = $("#domain-modal-content", root);
+    const saveBtn = $("#btn-save-domains", root);
+
+    try {
+      const data = await call("domains_get", { name: site.name });
+      const primaryDomain = data.primary_domain || site.domain || `${site.name}.test`;
+      let aliases = data.aliases ? [...data.aliases] : [];
+      let wildcard = data.wildcard !== false;
+
+      function render() {
+        content.innerHTML = `
+          <div class="field">
+            <label style="font-weight:600">Primary Domain</label>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
+              <input type="text" class="input" value="${esc(primaryDomain)}" disabled style="font-family:var(--mono);flex:1">
+              <span class="badge ${data.ssl ? "success" : "muted"}" style="font-size:12px">${data.ssl ? "SSL Enabled" : "HTTP"}</span>
+            </div>
+          </div>
+
+          <div class="field" style="background:var(--surface-2);padding:12px;border-radius:var(--radius);border:1px solid var(--border)">
+            <label style="display:flex;align-items:center;justify-content:space-between;cursor:pointer">
+              <div>
+                <b style="font-size:13px">${icon("globe")} Wildcard Subdomains (*.${esc(primaryDomain)})</b>
+                <div class="muted" style="font-size:12px;margin-top:2px">Direct all subdomains (e.g. <code>api.${esc(primaryDomain)}</code>, <code>tenant.${esc(primaryDomain)}</code>) to this project</div>
+              </div>
+              <input type="checkbox" id="chk-wildcard" ${wildcard ? "checked" : ""} style="width:18px;height:18px;accent-color:var(--accent)">
+            </label>
+          </div>
+
+          <div>
+            <label style="font-weight:600;display:block;margin-bottom:6px">Custom Domain Aliases & Subdomains</label>
+            <div style="display:flex;gap:8px;margin-bottom:10px">
+              <input type="text" id="input-new-alias" class="input sm" placeholder="e.g. api.${esc(primaryDomain)} or ${esc(site.name)}.local" style="font-family:var(--mono);flex:1">
+              <button type="button" id="btn-add-alias" class="btn sm primary">${icon("plus")} Add Alias</button>
+            </div>
+
+            <div id="aliases-list-pane" style="display:flex;flex-direction:column;gap:6px">
+              ${aliases.length === 0 ? `<div class="muted" style="font-size:12px;padding:8px">No extra domain aliases configured.</div>` : ""}
+              ${aliases.map((a, idx) => `
+                <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:var(--surface);border:1px solid var(--border);border-radius:6px">
+                  <span style="font-family:var(--mono);font-size:13px">${esc(a)}</span>
+                  <button type="button" class="btn sm danger icon-btn" data-remove-alias="${idx}" title="Remove alias">${icon("trash")}</button>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+
+        $("#chk-wildcard", content).addEventListener("change", (e) => {
+          wildcard = e.target.checked;
+        });
+
+        const newAliasInput = $("#input-new-alias", content);
+        const addAliasBtn = $("#btn-add-alias", content);
+
+        function addAlias() {
+          const val = newAliasInput.value.trim().toLowerCase();
+          if (!val) return;
+          if (val === primaryDomain || aliases.includes(val)) {
+            toast("warn", "Alias already exists");
+            return;
+          }
+          aliases.push(val);
+          render();
+        }
+
+        addAliasBtn.addEventListener("click", addAlias);
+        newAliasInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            addAlias();
+          }
+        });
+
+        $$("[data-remove-alias]", content).forEach(b => {
+          b.addEventListener("click", () => {
+            const idx = parseInt(b.dataset.removeAlias, 10);
+            aliases.splice(idx, 1);
+            render();
+          });
+        });
+      }
+
+      render();
+
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = `${icon("spinner")} Applying...`;
+        try {
+          const res = await call("domains_update", { name: site.name, aliases, wildcard });
+          closeModal();
+          if (res && res.needs_repair) {
+            // Regenerating the nginx config runs as a task so its output (and any sudo prompt) is visible.
+            const task = await runAction("repair", { name: site.name });
+            if (task) toast("info", "Domains saved", "Applying the new nginx config…");
+          } else {
+            toast("success", "Domains saved");
+          }
+          refreshSites();
+        } catch (err) {
+          toast("error", "Failed to update domains", err.message);
+          saveBtn.disabled = false;
+          saveBtn.innerHTML = `${icon("check")} Save & Apply`;
+        }
+      });
+
+    } catch (err) {
+      content.innerHTML = `<div class="card error-pane">${icon("alert")} Failed to load domains: ${esc(err.message)}</div>`;
+    }
+  });
+}
+
+// ── Universal Command Palette (Feature 8) ──────────────────────────────────
+let _paletteItems = [];
+let _paletteSelectedIndex = 0;
+
+async function openCommandPalette() {
+  const currentSite = state.drawer.name || "";
+
+  openModal(`
+    <div class="palette-modal" id="command-palette-modal">
+      <div class="palette-header">
+        ${icon("search")}
+        <input type="text" id="palette-search-input" class="palette-input" placeholder="Type a command, project, or artisan action... (↑↓ to navigate, Enter to run)" autocomplete="off" spellcheck="false">
+        <button type="button" class="btn ghost icon-btn sm close" data-dismiss aria-label="Close">${icon("x")}</button>
+      </div>
+      <div class="palette-results" id="palette-results-list">
+        <div class="muted" style="text-align:center;padding:24px">${icon("spinner")} Loading commands...</div>
+      </div>
+      <div class="palette-footer">
+        <span><kbd>↑</kbd> <kbd>↓</kbd> Navigate</span>
+        <span><kbd>↵</kbd> Select</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
+    </div>
+  `, (root) => {
+    const input = $("#palette-search-input", root);
+    const list = $("#palette-results-list", root);
+    _paletteSelectedIndex = 0;
+
+    async function executeItem(item) {
+      if (!item) return;
+      closeModal();
+      if (item.action === "open_site") {
+        openDrawer(item.params.name);
+      } else if (item.action === "nav") {
+        setView(item.params.view);
+      } else if (item.action === "open_modal") {
+        addSiteModal(item.params.modal);
+      } else if (item.action === "artisan_run") {
+        const site = siteByName(item.params.name);
+        if (site) {
+          openDrawer(site.name, "overview");
+          toast("info", `Running php artisan ${item.params.command}...`);
+          try {
+            const ret = await call("artisan_run", { name: site.name, command: item.params.command });
+            toast("success", ret.output || `artisan ${item.params.command} finished`);
+          } catch (err) {
+            toast("error", `Artisan ${item.params.command} failed`, err.message);
+          }
+        }
+      } else if (item.action === "service_action") {
+        try {
+          await call("service_action", { service: item.params.service, op: item.params.operation });
+          toast("success", `Service ${item.params.service} ${item.params.operation}ed`);
+        } catch (err) {
+          toast("error", `Service action failed`, err.message);
+        }
+      }
+    }
+
+    function renderItems() {
+      if (!_paletteItems.length) {
+        list.innerHTML = `<div class="muted" style="text-align:center;padding:32px 16px">No commands or projects matched your query.</div>`;
+        return;
+      }
+
+      let currentCategory = "";
+      let html = "";
+
+      _paletteItems.forEach((item, idx) => {
+        const cat = item.category || "commands";
+        if (cat !== currentCategory) {
+          currentCategory = cat;
+          const catLabel = cat === "projects" ? "Projects" :
+                           cat === "artisan" ? "Artisan Commands" :
+                           cat === "navigation" ? "Navigation" : "System Actions";
+          html += `<div class="palette-category-label">${catLabel}</div>`;
+        }
+
+        const isSelected = idx === _paletteSelectedIndex;
+        const badge = item.category === "projects" ? "↵ Open" :
+                      item.category === "artisan" ? "↵ Run" : "↵ Select";
+
+        html += `
+          <div class="palette-item ${isSelected ? "selected" : ""}" data-palette-index="${idx}">
+            <div class="palette-item-left">
+              <div class="palette-item-icon">${icon(item.icon || "terminal")}</div>
+              <div class="palette-item-text">
+                <div class="palette-item-title">${esc(item.title)}</div>
+                <div class="palette-item-sub">${esc(item.subtitle || "")}</div>
+              </div>
+            </div>
+            <span class="palette-badge">${badge}</span>
+          </div>
+        `;
+      });
+
+      list.innerHTML = html;
+
+      const selectedEl = $(".palette-item.selected", list);
+      if (selectedEl) {
+        selectedEl.scrollIntoView({ block: "nearest" });
+      }
+
+      $$(".palette-item", list).forEach(el => {
+        el.addEventListener("mouseenter", () => {
+          _paletteSelectedIndex = parseInt(el.dataset.paletteIndex, 10);
+          $$(".palette-item", list).forEach(x => x.classList.remove("selected"));
+          el.classList.add("selected");
+        });
+        el.addEventListener("click", () => {
+          const idx = parseInt(el.dataset.paletteIndex, 10);
+          executeItem(_paletteItems[idx]);
+        });
+      });
+    }
+
+    async function search(q = "") {
+      try {
+        const res = await call("palette_search", { query: q, site_name: currentSite });
+        _paletteItems = res.items || [];
+        _paletteSelectedIndex = 0;
+        renderItems();
+      } catch (err) {
+        list.innerHTML = `<div class="card error-pane">${esc(err.message)}</div>`;
+      }
+    }
+
+    input.addEventListener("input", () => {
+      search(input.value.trim());
+    });
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (_paletteItems.length > 0) {
+          _paletteSelectedIndex = (_paletteSelectedIndex + 1) % _paletteItems.length;
+          renderItems();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (_paletteItems.length > 0) {
+          _paletteSelectedIndex = (_paletteSelectedIndex - 1 + _paletteItems.length) % _paletteItems.length;
+          renderItems();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (_paletteItems.length > 0) {
+          executeItem(_paletteItems[_paletteSelectedIndex]);
+        }
+      }
+    });
+
+    search("");
+    setTimeout(() => input.focus(), 40);
+  });
+}
+
+
 /* ── events ─────────────────────────────────────────────────────────────── */
 function siteFromEvent(target) {
   const row = target.closest("[data-site]");
@@ -1063,7 +2604,26 @@ function siteFromEvent(target) {
 }
 
 document.addEventListener("click", async (e) => {
-  const t = e.target;
+  const t = e.target instanceof Element ? e.target : e.target?.parentElement;
+  if (!t || typeof t.closest !== "function") return;
+
+  const dismiss = t.closest("[data-dismiss], .modal-close, .dialog-close, [data-close-modal], #perf-modal-close, #btn-route-tester-close, button.close");
+  if (dismiss && $("#modal-root")?.contains(dismiss)) {
+    closeModal();
+    return;
+  }
+
+  if (t.closest("#activity-close")) {
+    closeActivity();
+    return;
+  }
+
+  const closeDiff = t.closest("[data-close-diff]");
+  if (closeDiff) {
+    const viewer = document.getElementById(`git-diff-viewer-${closeDiff.dataset.closeDiff}`);
+    if (viewer) viewer.hidden = true;
+    return;
+  }
 
   const nav = t.closest(".nav-item");
   if (nav) return setView(nav.dataset.view);
@@ -1086,6 +2646,12 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
+  const shareBtn = t.closest("[data-share-site]");
+  if (shareBtn) return openShareModal(shareBtn.dataset.shareSite);
+
+  const domainsBtn = t.closest("[data-manage-domains]");
+  if (domainsBtn) return openDomainManagerModal(domainsBtn.dataset.manageDomains);
+
   const linkBtn = t.closest("[data-link-site]");
   if (linkBtn) {
     const site = siteByName(siteFromEvent(linkBtn));
@@ -1098,23 +2664,43 @@ document.addEventListener("click", async (e) => {
   const row = t.closest(".site-row[data-site]");
   if (row) return state.drawer.name === row.dataset.site ? closeDrawer() : openDrawer(row.dataset.site);
 
-  if (t.closest("[data-close-drawer]") || t.id === "drawer-scrim") return tryCloseDrawer();
+  if (t.closest("[data-close-drawer], .drawer-close, [aria-label='Close drawer'], #btn-close-drawer") || t.id === "drawer-scrim") return tryCloseDrawer();
+
+  const moreBtn = t.closest(".more-btn");
+  if (moreBtn) {
+    const menu = $("#tabs-more-menu");
+    if (menu) menu.hidden = !menu.hidden;
+    return;
+  }
+  const moreMenu = $("#tabs-more-menu");
+  if (moreMenu && !moreMenu.hidden && !t.closest(".tabs-more")) {
+    moreMenu.hidden = true;
+  }
 
   const tab = t.closest("[data-tab]");
   if (tab) {
     if (state.drawer.tab === "env" && tab.dataset.tab !== "env" && window.EnvEditor?.dirty()
         && !(await confirmModal({ title: "Discard changes?", message: "You have unsaved environment variables.", confirm: "Discard", danger: true }))) return;
     state.drawer.tab = tab.dataset.tab;
-    return renderDrawer();
+    try {
+      localStorage.setItem(`ld_site_tab_${state.drawer.name}`, state.drawer.tab);
+    } catch {}
+    return renderDrawer(true);
   }
 
   if (t.closest("[data-log-source]")) {
     state.drawer.logSource = state.drawer.logSource === "app" ? "laravel" : "app";
-    return renderDrawer();
+    return renderDrawer(true);
   }
 
   const copy = t.closest("[data-copy]");
   if (copy) return copyText(copy.dataset.copy);
+
+  const docRef = t.closest("[data-doctor-refresh]");
+  if (docRef) return loadDoctorDiagnostics(docRef.dataset.doctorRefresh);
+
+  const auditRef = t.closest("[data-audit-refresh]");
+  if (auditRef) return loadPackageAudit(auditRef.dataset.auditRefresh, true);
 
   const name = state.drawer.name;
 
@@ -1173,6 +2759,9 @@ document.addEventListener("click", async (e) => {
   const worker = t.closest("[data-worker]");
   if (worker) return runAction("worker", { name, op: worker.dataset.worker }, { show: false });
 
+  const cron = t.closest("[data-cron]");
+  if (cron) return runAction("cron", { name, op: cron.dataset.cron }, { show: false });
+
   const reverb = t.closest("[data-reverb]");
   if (reverb) return runAction("reverb", { name, op: reverb.dataset.reverb }, { show: false });
 
@@ -1188,17 +2777,71 @@ document.addEventListener("click", async (e) => {
   const composer = t.closest("[data-composer]");
   if (composer) return runAction("composer", { name, args: composer.dataset.composer });
 
-  const log = t.closest("[data-log]");
-  if (log) {
-    if (log.dataset.log === "clear") await api("clear_log", { name });
-    return loadLog(true);
-  }
-
   const service = t.closest("[data-service]");
   if (service) return runAction("service", { unit: service.dataset.unit, op: service.dataset.service }, { show: false });
 
+  const servInstall = t.closest("[data-service-install]");
+  if (servInstall) {
+    const unit = servInstall.dataset.serviceInstall;
+    servInstall.disabled = true;
+    await runAction("service-install", { name: unit });
+    return refreshServices();
+  }
+
+  const serviceEnv = t.closest("[data-service-env]");
+  if (serviceEnv) {
+    const sName = serviceEnv.dataset.serviceEnv;
+    let target = state.drawer.name;
+    if (!target) {
+      const siteNames = (state.sites || []).map((s) => s.name);
+      if (siteNames.length === 1) target = siteNames[0];
+      else if (siteNames.length > 1) {
+        target = await promptModal(`Configure ${sName}`, `Select project name (${siteNames.join(', ')}):`, siteNames[0]);
+      }
+    }
+    if (target) {
+      await runAction("service-env", { name: target, service: sName });
+      toast("success", `Configured ${sName} in ${target} .env`);
+    }
+    return;
+  }
+
   const services = t.closest("[data-services]");
   if (services) return runAction("services", { op: services.dataset.services });
+
+  const phpXdebug = t.closest("[data-php-xdebug]");
+  if (phpXdebug) {
+    const version = phpXdebug.dataset.phpXdebug;
+    const enable = phpXdebug.dataset.enable === "1";
+    if (state.phpInfo) delete state.phpInfo[version];
+    await runAction("php-xdebug", { version, enable });
+    return refreshServices();
+  }
+
+  const phpIni = t.closest("[data-php-ini]");
+  if (phpIni) {
+    const version = phpIni.dataset.phpIni;
+    const mem = $(`#ini-${version}-memory_limit`)?.value.trim();
+    const upload = $(`#ini-${version}-upload_max_filesize`)?.value.trim();
+    const time = $(`#ini-${version}-max_execution_time`)?.value.trim();
+    if (state.phpInfo) delete state.phpInfo[version];
+    if (mem) await runAction("php-ini", { version, key: "memory_limit", value: mem });
+    if (upload) await runAction("php-ini", { version, key: "upload_max_filesize", value: upload });
+    if (time) await runAction("php-ini", { version, key: "max_execution_time", value: time });
+    return refreshServices();
+  }
+
+  const phpExt = t.closest("[data-php-ext]");
+  if (phpExt) {
+    const version = phpExt.dataset.phpExt;
+    const input = $(`#php-ext-input-${version}`);
+    const ext = input ? input.value.trim() : "";
+    if (!ext) return;
+    if (state.phpInfo) delete state.phpInfo[version];
+    await runAction("php-ext", { version, ext });
+    if (input) input.value = "";
+    return refreshServices();
+  }
 
   const task = t.closest("[data-task]");
   if (task) { state.activeTask = task.dataset.task; renderTasks(); const out = $("#task-output"); out.scrollTop = out.scrollHeight; return; }
@@ -1257,26 +2900,138 @@ document.addEventListener("change", (e) => {
 });
 
 $("#site-search").addEventListener("input", (e) => { state.filter = e.target.value; renderSites(); });
+$("#btn-trigger-palette")?.addEventListener("click", () => openCommandPalette());
 $("#add-site").addEventListener("click", () => addSiteModal("new"));
 $("#refresh-sites").addEventListener("click", () => { refreshSites(); refreshServices(); });
 $("#activity-toggle").addEventListener("click", () => ($("#activity").classList.contains("open") ? closeActivity() : openActivity()));
 $("#activity-close").addEventListener("click", closeActivity);
 $("#save-settings").addEventListener("click", saveSettings);
+$("#btn-check-updates")?.addEventListener("click", () => loadVersionCheck(true));
+
+$("#btn-settings-export")?.addEventListener("click", async () => {
+  try {
+    const data = await LD.call("settings_export");
+    const jsonStr = JSON.stringify(data, null, 2);
+    const blob = new Blob([jsonStr], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `laravel-dev-settings-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast("success", "Settings exported successfully");
+  } catch (err) {
+    toast("error", "Export failed", err.message);
+  }
+});
+
+const importFile = $("#settings-import-file");
+$("#btn-settings-import")?.addEventListener("click", () => {
+  importFile?.click();
+});
+importFile?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await LD.call("settings_import", { data: parsed });
+    if (res.ok) {
+      toast("success", "Settings imported successfully", `Imported ${res.imported_servers || 0} server profiles.`);
+      renderSettings();
+    } else {
+      toast("error", "Import failed", res.error);
+    }
+  } catch (err) {
+    toast("error", "Invalid settings file", err.message);
+  } finally {
+    importFile.value = "";
+  }
+});
+$("#settings-language")?.addEventListener("change", (e) => {
+  window.I18N?.setLang(e.target.value);
+});
+window.addEventListener("langchange", () => {
+  renderSites();
+  renderServices();
+  renderDrawer(true);
+});
 
 document.addEventListener("keydown", (e) => {
   const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && (e.key.toLowerCase() === "k" || e.code === "KeyK")) {
+    e.preventDefault();
+    openCommandPalette();
+    return;
+  }
   if (e.key === "Escape") {
     if (!$("#modal-root").hidden) return closeModal();
     if ($("#activity").classList.contains("open")) return closeActivity();
     if ($("#site-drawer").classList.contains("open")) return tryCloseDrawer();
   }
   if (!$("#modal-root").hidden) return;
+
+  // Arrow navigation between tabs when focused inside [role="tablist"]
+  if (e.target && e.target.closest && e.target.closest('[role="tablist"]')) {
+    const list = e.target.closest('[role="tablist"]');
+    const tabs = Array.from(list.querySelectorAll('[role="tab"]'));
+    const idx = tabs.indexOf(e.target);
+    if (idx !== -1) {
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const next = tabs[(idx + 1) % tabs.length];
+        next.focus();
+        next.click();
+        return;
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+        prev.focus();
+        prev.click();
+        return;
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        tabs[0].focus();
+        tabs[0].click();
+        return;
+      } else if (e.key === "End") {
+        e.preventDefault();
+        tabs[tabs.length - 1].focus();
+        tabs[tabs.length - 1].click();
+        return;
+      }
+    }
+  }
+
+  if (ctrl && e.key.toLowerCase() === "k") { e.preventDefault(); window.Productivity?.toggleCommandPalette(); }
   if (ctrl && e.key.toLowerCase() === "n" && state.view === "sites") { e.preventDefault(); addSiteModal("new"); }
   if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
   if (ctrl && ["1", "2", "3", "4", "5"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "services", "settings"][+e.key - 1]); }
 });
+
+function initA11yObserver() {
+  const syncLabels = (root) => {
+    $$("button[title]:not([aria-label]), a[title]:not([aria-label])", root).forEach((el) => {
+      el.setAttribute("aria-label", el.title);
+    });
+  };
+  syncLabels(document.body);
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      m.addedNodes.forEach((node) => {
+        if (node.nodeType === 1) {
+          if (node.matches?.("button[title]:not([aria-label]), a[title]:not([aria-label])")) {
+            node.setAttribute("aria-label", node.title);
+          }
+          syncLabels(node);
+        }
+      });
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+}
 
 /* ── boot ───────────────────────────────────────────────────────────────── */
 async function boot() {
@@ -1291,8 +3046,9 @@ async function boot() {
     Object.assign(state, {
       home: init.home, settings: init.settings, prefs: init.prefs, editors: init.editors, mode: init.mode || "managed",
       platform: init.platform || "linux", phpVersions: init.php_versions, tray: init.tray, sites: init.sites,
-      services: init.services, loaded: true,
+      services: init.services, vault: init.vault, loaded: true,
     });
+    window.Productivity?.init();
     document.documentElement.dataset.platform = state.platform;
     if (init.config_dir) $("#settings-subtitle").textContent = `Saved to ${init.config_dir}`;
     if (!managed()) {
@@ -1309,6 +3065,7 @@ async function boot() {
     toast("error", "Couldn't load", err.message);
   }
   applyTheme();
+  initA11yObserver();
   renderSites();
   renderServices();
   renderTasks();
@@ -1320,7 +3077,7 @@ async function boot() {
 /* ── demo backend: lets you open ui/web/index.html in a browser to work on the design ── */
 const Demo = {
   sites: [
-    { name: "shop", type: "laravel", path: "/home/you/Sites/shop", display_path: "~/Sites/shop", domain: "shop.test", url: "http://shop.test", linked: true, exists: true, php: "8.4", branch: "main", worker: true },
+    { name: "shop", type: "laravel", path: "/home/you/Sites/shop", display_path: "~/Sites/shop", domain: "shop.test", url: "http://shop.test", linked: true, exists: true, php: "8.4", branch: "main", worker: true, dev_tools: { horizon: true, telescope: true, pulse: false } },
     { name: "blog", type: "laravel", path: "/home/you/Sites/blog", display_path: "~/Sites/blog", domain: "blog.test", url: "http://blog.test", linked: true, exists: true, php: "8.3", branch: "feature/comments", worker: false },
     { name: "crm-api", type: "laravel", path: "/home/you/code/crm/api", display_path: "~/code/crm/api", domain: "api.crm.test", url: "http://api.crm.test", linked: true, exists: true, php: "8.4", branch: "", worker: false },
     { name: "storefront", type: "nuxt", type_label: "Nuxt", path: "/home/you/Sites/storefront", display_path: "~/Sites/storefront", domain: "storefront.test", url: "http://storefront.test", linked: true, exists: true, php: "", branch: "main", worker: false, port: "4102", running: true, mode: "dev", command: "npm run dev -- --port {port}", custom_command: false },
@@ -1328,11 +3085,14 @@ const Demo = {
     { name: "playground", type: "laravel", path: "/home/you/Sites/playground", display_path: "~/Sites/playground", domain: "playground.test", url: "http://playground.test", linked: false, exists: true, php: "", branch: "", worker: false },
   ],
   services: [
-    { unit: "nginx", label: "Nginx", description: "Web server", kind: "core", status: "active" },
-    { unit: "mariadb", label: "Database", description: "MySQL / MariaDB", kind: "core", status: "active" },
-    { unit: "php8.4-fpm", label: "PHP 8.4 FPM", description: "PHP FastCGI", kind: "core", status: "active" },
-    { unit: "redis-server", label: "Redis", description: "Cache & queues", kind: "extra", status: "inactive" },
-    { unit: "supervisor", label: "Supervisor", description: "Queue workers", kind: "extra", status: "active" },
+    { unit: "nginx", label: "Nginx", description: "Web server", kind: "core", status: "active", installed: true },
+    { unit: "mariadb", label: "Database", description: "MySQL / MariaDB", kind: "core", status: "active", installed: true },
+    { unit: "php8.4-fpm", label: "PHP 8.4 FPM", description: "PHP FastCGI", kind: "core", status: "active", installed: true },
+    { unit: "redis-server", label: "Redis", description: "Cache & queues (:6379)", kind: "extra", status: "active", installed: true },
+    { unit: "supervisor", label: "Supervisor", description: "Queue workers", kind: "extra", status: "active", installed: true },
+    { unit: "mailpit", label: "Mailpit", description: "Email testing (SMTP :1025, Web UI :8025)", kind: "extra", status: "active", installed: true },
+    { unit: "meilisearch", label: "Meilisearch", description: "Full-text search engine (:7700)", kind: "extra", status: "not_installed", installed: false },
+    { unit: "minio", label: "MinIO", description: "Object storage (API :9000, Console :9001)", kind: "extra", status: "not_installed", installed: false },
   ],
   handle(id, method, params) {
     const ok = (data) => setTimeout(() => LD.resolve(id, { ok: true, data }), 120);
@@ -1341,7 +3101,11 @@ const Demo = {
       case "init": return ok({ version: "1.1.0-demo", home: "/home/you", settings: { LARAVEL_SITES_DIR: "/home/you/Sites", DB_TYPE: "mysql", DB_HOST: "127.0.0.1", DB_PORT: "3306", DB_USER: "root", DB_PASSWORD: "" }, prefs: { theme: "system", close_to_tray: true, editor: "code", default_php: "8.4", autostart: false }, php_versions: ["8.3", "8.4"], editors: [{ bin: "code", label: "VS Code" }], tray: true, sites: this.sites, services: this.services, tasks: [] });
       case "sites": return ok(this.sites);
       case "services": return ok(this.services);
-      case "site": return ok({ ...site, scripts: site.type === "nuxt" ? { dev: "nuxt dev", build: "nuxt build", generate: "nuxt generate", lint: "eslint ." } : {}, package_manager: site.type === "django" ? "" : "npm", python: site.type === "django" ? "/home/you/code/admin/.venv/bin/python" : "", has_deps: true, deps_installed: site.type !== "django", default_commands: { dev: site.command, prod: "npm run preview" }, laravel: "12.3.0", worker_configured: site.name === "shop", has_env: true, git: site.branch ? { branch: site.branch, upstream: true, ahead: 1, behind: 2, changes: 3 } : null });
+      case "site": return ok({ ...site, scripts: site.type === "nuxt" ? { dev: "nuxt dev", build: "nuxt build", generate: "nuxt generate", lint: "eslint ." } : {}, package_manager: site.type === "django" ? "" : "npm", python: site.type === "django" ? "/home/you/code/admin/.venv/bin/python" : "", has_deps: true, deps_installed: site.type !== "django", default_commands: { dev: site.command, prod: "npm run preview" }, laravel: "12.3.0", worker_configured: site.name === "shop", worker_settings: { mode: "", queues: "default", processes: "2", tries: "3", timeout: "90", sleep: "3", has_horizon: false, effective_mode: "queue" }, scheduler: { installed: true, enabled: site.name === "shop", service: "active", unit: "cron" }, has_env: true, git: site.branch ? { branch: site.branch, upstream: true, ahead: 1, behind: 2, changes: 3 } : null, dev_tools: site.dev_tools || { horizon: false, telescope: false, pulse: false } });
+      case "queue_status": return ok({ ok: true, worker_running: true, failed_jobs: [], pending_jobs: [], queue_counts: { default: 2 }, dev_tools: { horizon: true, telescope: true, pulse: false }, horizon_status: "running" });
+      case "queue_retry": return ok({ ok: true, output: "Job(s) pushed back onto queue" });
+      case "queue_forget": return ok({ ok: true, output: "Job(s) deleted" });
+      case "queue_delete_pending": return ok({ ok: true, output: "Pending jobs cleared" });
       case "log": return ok({ exists: true, text: "[2026-10-22 10:01:12] local.INFO: Order 1042 created\n[2026-10-22 10:02:40] local.WARNING: Slow query (1.2s)\n[2026-10-22 10:03:05] local.ERROR: Call to undefined method App\\Models\\Order::total()" });
       case "run": {
         const task = { id: String(Date.now()), title: `${params.action} ${params.params.name || params.params.unit || ""}`.trim(), status: "running", started: Date.now() / 1000 };
@@ -1352,7 +3116,600 @@ const Demo = {
         setTimeout(() => LD.onEvent({ type: "task", task: { ...task, status: "success", code: 0 }, done: true }), 2400);
         return;
       }
+      case "worker_log": return ok({ exists: true, text: "2026-10-22 10:01:12 App\\Jobs\\SendInvoice ........ RUNNING\n2026-10-22 10:01:13 App\\Jobs\\SendInvoice ........ 412ms DONE\n" });
+      case "scheduler_log": return ok({ exists: true, text: "2026-10-22 10:05:00 Running ['artisan' inspire] ........ 38ms DONE\n" });
       case "save": return ok({ settings: params.settings, prefs: params.prefs });
+      case "php_info": return ok({ version: params.version || "8.4", xdebug: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
+      case "share_info": return ok({ site: params.name, domain_url: `http://${params.name}.test`, lan_ip: "192.168.1.50", lan_port: "8000", lan_url: "http://192.168.1.50:8000", tunnel: { active: false, url: "", started: 0 } });
+      case "tunnel_start": return ok({ ok: true, url: "https://demo-quick-tunnel.trycloudflare.com" });
+      case "tunnel_stop": return ok({ ok: true });
+      case "tests_run": return ok({
+        ok: true,
+        total: 3,
+        passed: 2,
+        failed: 1,
+        errors: 0,
+        time: 0.24,
+        raw_output: "PHPUnit 10.5.45 by Sebastian Bergmann and contributors.\n..F   3 / 3 (100%)\nTime: 0.24s, Memory: 18.00 MB\nThere was 1 failure:\n1) Tests\\Feature\\ExampleTest::test_the_application_returns_a_successful_response\nFailed asserting that 404 is 200.",
+        cases: [
+          { name: "test_basic_test", class: "Tests\\Unit\\ExampleTest", file: "/home/you/Sites/shop/tests/Unit/ExampleTest.php", line: "15", time: 0.04, status: "passed", message: "" },
+          { name: "test_database_connection", class: "Tests\\Unit\\DbTest", file: "/home/you/Sites/shop/tests/Unit/DbTest.php", line: "20", time: 0.08, status: "passed", message: "" },
+          { name: "test_the_application_returns_a_successful_response", class: "Tests\\Feature\\ExampleTest", file: "/home/you/Sites/shop/tests/Feature/ExampleTest.php", line: "19", time: 0.12, status: "failed", message: "Failed asserting that 404 is 200." },
+        ]
+      });
+      case "package_audit": return ok({
+        ok: true,
+        has_composer: true,
+        has_npm: true,
+        composer_advisories: [
+          { package: "guzzlehttp/psr7", title: "Improper header parsing", cve: "CVE-2023-29197", link: "https://github.com/advisories/GHSA-wxmh-65f7-jcvw", affected: "<1.9.1", severity: "high" }
+        ],
+        composer_outdated: [
+          { name: "laravel/framework", version: "v12.2.0", latest: "v12.3.0", status: "semver-safe-update", description: "The Laravel Framework." },
+          { name: "monolog/monolog", version: "3.7.0", latest: "3.8.1", status: "semver-safe-update", description: "Sends your logs to files, sockets, etc." }
+        ],
+        npm_vulnerabilities: 0,
+        npm_advisories: []
+      });
+      case "supervisor_programs": return ok([
+        { name: "worker", tag: `laravel-dev-${params.name}`, command: "php artisan queue:work --queue=default", numprocs: 1, status: "running", is_worker: true, log: `laravel-dev-${params.name}.log` },
+        { name: "schedule", tag: `laravel-dev-${params.name}-schedule`, command: "php artisan schedule:work", numprocs: 1, status: "running", is_worker: false, log: `laravel-dev-${params.name}-schedule.log` },
+      ]);
+      case "supervisor_program_log": return ok({ exists: true, text: "2026-10-23 00:05:00 Running ['artisan' inspire] ........ 15ms DONE\n" });
+      case "git_info": return ok({
+        is_git: true,
+        branch: "main",
+        branches: ["main", "develop", "feature/auth", "origin/main"],
+        files: [
+          { status: "M", file: "app/Http/Controllers/UserController.php" },
+          { status: "A", file: "routes/api_v2.php" },
+          { status: "??", file: ".env.backup" }
+        ],
+        stashes: ["stash@{0}: WIP on main: 7a8b9c Fix user auth"]
+      });
+      case "git_diff": return ok({
+        diff: "--- a/app/Http/Controllers/UserController.php\n+++ b/app/Http/Controllers/UserController.php\n@@ -15,4 +15,6 @@\n-    return response()->json($user);\n+    $user->updateLastLogin();\n+    return response()->json(['user' => $user, 'token' => $token]);\n"
+      });
+      case "backup_schedule_get": return ok({
+        enabled: true,
+        frequency: "daily",
+        retention: 5,
+        type: "full",
+        remote: "",
+        last_run: "2026-10-23 02:00",
+        last_status: "ok",
+        last_log: "Snapshot created: backup_full_20261023_020000.tar.gz (42.5 MB) in 420ms\n"
+      });
+      case "backup_schedule_set": return ok({ ok: true, message: "Backup schedule updated" });
+      case "backup_prune": return ok({ ok: true, kept: params.keep || 5, deleted: 1, deleted_files: ["old_backup.tar.gz"] });
+      case "version_check": return ok({ checked_at: Date.now() / 1000, current_version: "1.0.1", latest_version: "1.0.1", has_update: false });
+      case "env_read": return ok({
+        exists: true,
+        content: `APP_NAME=Laravel\nAPP_ENV=local\nAPP_KEY=base64:demoKey1234567890=\nAPP_DEBUG=true\nAPP_URL=http://${params.name || 'shop'}.test\n\nLOG_CHANNEL=stack\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=shop\nDB_USERNAME=root\nDB_PASSWORD=\n\nCACHE_DRIVER=file\nQUEUE_CONNECTION=database\n`,
+        variables: [
+          { key: "APP_NAME", value: "Laravel" },
+          { key: "APP_ENV", value: "local" },
+          { key: "APP_KEY", value: "base64:demoKey1234567890=" },
+          { key: "APP_DEBUG", value: "true" },
+          { key: "APP_URL", value: `http://${params.name || 'shop'}.test` },
+          { key: "DB_CONNECTION", value: "mysql" },
+          { key: "DB_DATABASE", value: "shop" }
+        ].map((v) => ({ ...v, secret: v.key === "APP_KEY" })),
+        file: params.file || ".env",
+        files: [".env", ".env.testing"],
+        missing: [{ key: "MAIL_MAILER", value: "smtp" }],
+        hash: "demo",
+        scope: `local:/home/you/Sites/${params.name || "shop"}`,
+        type: "laravel",
+        config_cached: false,
+        running: true,
+      });
+      case "env_save": return this.handle(id, "env_read", params);
+      case "backup_list": {
+        const ago = (h) => new Date(Date.now() - h * 3600e3).toISOString().slice(0, 16).replace("T", " ");
+        return ok([
+          { filename: "shop_20261023_020000_full.tar.gz", size_human: "42.5 MB", type: "full", created_at: ago(12) },
+          { filename: "shop_20261022_020000_db.sql.gz", size_human: "3.0 MB", type: "db", created_at: ago(36) },
+        ]);
+      }
+      case "backup_estimate": return ok({ db_human: "3.1 MB", storage_human: "39 MB", total_human: "42 MB" });
+      case "site_routes": return ok({ ok: true, routes: [
+        { method: "GET|HEAD", uri: "/", name: "home", action: "Closure", middleware: ["web"] },
+        { method: "GET|HEAD", uri: "orders", name: "orders.index", action: "App\\Http\\Controllers\\OrderController@index", middleware: ["web", "auth"] },
+        { method: "POST", uri: "orders", name: "orders.store", action: "App\\Http\\Controllers\\OrderController@store", middleware: ["web", "auth"] },
+        { method: "GET|HEAD", uri: "orders/{order}", name: "orders.show", action: "App\\Http\\Controllers\\OrderController@show", middleware: ["web", "auth"] },
+        { method: "DELETE", uri: "orders/{order}", name: "orders.destroy", action: "App\\Http\\Controllers\\OrderController@destroy", middleware: ["web", "auth"] },
+        { method: "GET|HEAD", uri: "api/products", name: "", action: "App\\Http\\Controllers\\Api\\ProductController@index", middleware: ["api"] },
+      ] });
+      case "models_list": return ok({ ok: true, models: ["App\\Models\\Order", "App\\Models\\Product", "App\\Models\\User"] });
+      case "translations_list": return ok({
+        ok: true, lang_dir: "lang", locales: ["ar", "en"], total_keys: 4, missing_keys_count: 1,
+        rows: [
+          { key: "orders.title", source: "php", values: { ar: "الطلبات", en: "Orders" }, files: { ar: "ar/orders.php", en: "en/orders.php" }, missing: false },
+          { key: "orders.empty", source: "php", values: { ar: null, en: "No orders yet" }, files: { en: "en/orders.php" }, missing: true },
+          { key: "Welcome back", source: "json", values: { ar: "مرحباً بعودتك", en: "Welcome back" }, missing: false },
+          { key: "Sign out", source: "json", values: { ar: "تسجيل الخروج", en: "Sign out" }, missing: false },
+        ],
+      });
+      case "translation_save": return ok({ ok: true });
+      case "servers": return ok([
+        { id: "srv-prod-1", name: "Production Web 01", host: "198.51.100.10", user: "deploy", port: 22, auth: "key", php: "8.4" },
+        { id: "srv-staging", name: "Staging Server", host: "198.51.100.25", user: "forge", port: 22, auth: "agent", php: "8.3" }
+      ]);
+      case "backups_list": return ok([
+        { filename: "shop_20261023_020000_full.tar.gz", size: 44564480, size_formatted: "42.5 MB", type: "full", created: Date.now() / 1000 - 3600 * 12 },
+        { filename: "shop_20261022_020000_db.sql.gz", size: 3145728, size_formatted: "3.0 MB", type: "db", created: Date.now() / 1000 - 3600 * 36 }
+      ]);
+      case "checkpoint_list": return ok({ ok: true, checkpoints: [
+        { id: "cp_demo_1", timestamp: Date.now() / 1000 - 3600, created_at: "2026-10-24 19:30:00", note: "Before auth migration", git_branch: "main", git_commit: "a8f3b21", has_db: true, has_env: true, has_storage: true, total_size: 4194304 },
+        { id: "cp_demo_2", timestamp: Date.now() / 1000 - 86400, created_at: "2026-10-23 15:00:00", note: "Initial setup checkpoint", git_branch: "main", git_commit: "91b8f42", has_db: true, has_env: true, has_storage: false, total_size: 2097152 }
+      ] });
+      case "checkpoint_create": return ok({ ok: true, checkpoint: { id: "cp_new", timestamp: Date.now() / 1000, created_at: "Just now", note: params.note || "Manual Checkpoint", total_size: 3145728, has_db: true, has_env: true } });
+      case "checkpoint_restore": return ok({ ok: true, message: "Checkpoint restored successfully" });
+      case "checkpoint_delete": return ok({ ok: true });
+      case "cache_list": return ok({
+        ok: true,
+        driver: "redis",
+        total: 3,
+        keys: [
+          { key: "framework:cache:user_982", ttl: 342, type: "string", size: 512, preview: '{"id":982,"name":"Ahmed Al-Ali","role":"admin"}' },
+          { key: "settings:general", ttl: -1, type: "hash", size: 1024, preview: '{"site_name":"DevShop","theme":"dark"}' },
+          { key: "session:token_expired", ttl: 0, type: "string", size: 64, preview: "expired_token_data" }
+        ]
+      });
+      case "cache_get": return ok({
+        ok: true,
+        key: params.key || "framework:cache:user_982",
+        ttl: 342,
+        raw: '{"id":982,"name":"Ahmed Al-Ali","role":"admin","permissions":["superadmin","view_dashboard","manage_users"]}',
+        value: { id: 982, name: "Ahmed Al-Ali", role: "admin", permissions: ["superadmin", "view_dashboard", "manage_users"] }
+      });
+      case "cache_delete": return ok({ ok: true, message: "Cache key deleted" });
+      case "cache_flush": return ok({ ok: true, message: "Cache flushed successfully" });
+      case "domains_get": return ok({
+        ok: true,
+        name: params.name || "shop",
+        primary_domain: `${params.name || "shop"}.test`,
+        aliases: [`api.${params.name || "shop"}.test`, `admin.${params.name || "shop"}.test`],
+        wildcard: true,
+        ssl: true
+      });
+      case "domains_update": return ok({ ok: true, message: "Domains and Nginx configuration updated successfully" });
+      case "site_resources": return ok({
+        ok: true,
+        name: params.name || "shop",
+        process_count: 2,
+        cpu_percent: 1.4,
+        memory_mb: 52.8,
+        runaway: false,
+        runaway_process: null,
+        processes: [
+          { pid: 4812, cpu: 1.2, memory_mb: 34.0, command: "php artisan queue:work" },
+          { pid: 4910, cpu: 0.2, memory_mb: 18.8, command: "npm run dev" }
+        ]
+      });
+      case "site_kill_process": return ok({ ok: true, message: "Process terminated" });
+      case "palette_search": return ok({
+        ok: true,
+        query: params.query || "",
+        items: [
+          { id: "p1", title: "Open Project: shop", subtitle: "shop.test · Laravel · ~/Sites/shop", category: "projects", icon: "folder", action: "open_site", params: { name: "shop" } },
+          { id: "p2", title: "php artisan migrate", subtitle: "Run database migrations (shop)", category: "artisan", icon: "database", action: "artisan_run", params: { name: "shop", command: "migrate" } },
+          { id: "p3", title: "php artisan cache:clear", subtitle: "Flush application cache store (shop)", category: "artisan", icon: "trash", action: "artisan_run", params: { name: "shop", command: "cache:clear" } },
+          { id: "p4", title: "Open Database Studio", subtitle: "SQL query runner and schema inspector", category: "navigation", icon: "database", action: "nav", params: { view: "database" } },
+          { id: "p5", title: "Restart Nginx Web Server", subtitle: "Reload web server configuration", category: "system", icon: "refresh", action: "service_action", params: { service: "nginx", operation: "restart" } },
+        ]
+      });
+      case "vite_status": return ok({
+        ok: true,
+        has_frontend: true,
+        running: false,
+        pid: null,
+        port: 5173,
+        logs: [
+          "> dev",
+          "> vite",
+          "",
+          "  VITE v5.4.2  ready in 240 ms",
+          "",
+          "  ➜  Local:   http://localhost:5173/",
+          "  ➜  Network: use --host to expose",
+          "  ➜  press h + enter to show help"
+        ]
+      });
+      case "vite_start": return ok({ ok: true, running: true, pid: 6140, port: 5173 });
+      case "vite_stop": return ok({ ok: true, message: "Watcher stopped" });
+      case "notifications_list": return ok({
+        ok: true,
+        count: 2,
+        notifications: [
+          { name: "OrderShippedNotification", channels: ["mail", "sms", "database"], relative_path: "app/Notifications/OrderShippedNotification.php" },
+          { name: "ServerAlertNotification", channels: ["slack", "mail", "database"], relative_path: "app/Notifications/ServerAlertNotification.php" }
+        ]
+      });
+      case "notification_preview": return ok({
+        ok: true,
+        channel: params.channel || "mail",
+        name: params.class_name || "OrderShippedNotification",
+        subject: "Your order #8291 has been shipped!",
+        from: "orders@shop.test",
+        to: "customer@example.com",
+        sender: "SHOP-AUTH",
+        message: "Your order #8291 has shipped via DHL Express. Tracking number: 984210982",
+        segments: 1,
+        character_count: 75,
+        title: ":package: Order Dispatched",
+        text: "Order #8291 has been handed to the courier service.",
+        html: "<div style='padding:20px;font-family:sans-serif'><h2>Order Shipped!</h2><p>Your order #8291 is on its way.</p></div>",
+        id: "d9e84b21-4821-4819-bf91-a8391823901a",
+        type: "App\\Notifications\\OrderShippedNotification",
+        notifiable_type: "App\\Models\\User",
+        notifiable_id: 1,
+        created_at: "2 minutes ago",
+        data: { order_id: 8291, tracking: "984210982", carrier: "DHL Express" }
+      });
+      case "http_mocks_list": return ok({
+        ok: true,
+        count: 1,
+        rules: [
+          { id: "rule_1", url_pattern: "https://api.openai.com/v1/*", method: "POST", status: 200, response: { choices: [{ message: { content: "Mocked AI Response" } }] }, enabled: true }
+        ],
+        profiler_installed: true,
+      });
+      case "http_mocks_save": return ok({ ok: true, count: (params.rules || []).length });
+      case "http_mock_test": return ok({ ok: true, matched: true, result: { status: 200 } });
+      case "http_outgoing_logs": return ok({
+        ok: true,
+        count: 2,
+        calls: [
+          { id: "call_1", method: "POST", url: "https://api.openai.com/v1/chat/completions", status: 200, duration_ms: 42.1, mocked: true, rule_id: "rule_1", from: "POST /chat" },
+          { id: "call_2", method: "GET", url: "https://api.stripe.com/v1/charges/ch_test_984", status: 200, duration_ms: 315.6, mocked: false, from: "GET /orders/984" }
+        ]
+      });
+      case "media_list": return ok({
+        ok: true,
+        total_files: 3,
+        total_size: 1485760,
+        total_size_formatted: "1.4 MB",
+        symlink: { linked: true, status: "ok", target: "storage/app/public" },
+        files: [
+          { filename: "avatar_1.png", relative_path: "avatars/avatar_1.png", storage_url: "/storage/avatars/avatar_1.png", size: 348160, size_formatted: "340 KB", mime_type: "image/png", type: "image", width: 512, height: 512, modified_at: Date.now() / 1000 - 3600 },
+          { filename: "banner_hero.webp", relative_path: "banners/banner_hero.webp", storage_url: "/storage/banners/banner_hero.webp", size: 1048576, size_formatted: "1.0 MB", mime_type: "image/webp", type: "image", width: 1920, height: 1080, modified_at: Date.now() / 1000 - 7200 },
+          { filename: "terms_and_conditions.pdf", relative_path: "docs/terms_and_conditions.pdf", storage_url: "/storage/docs/terms_and_conditions.pdf", size: 89024, size_formatted: "87 KB", mime_type: "application/pdf", type: "document", width: null, height: null, modified_at: Date.now() / 1000 - 86400 }
+        ]
+      });
+      case "media_delete": return ok({ ok: true, message: "File deleted" });
+      case "media_fix_symlink": return ok({ ok: true, message: "Symlink repaired" });
+      case "dumps_status": return ok({ running: true, site_active: true, sites_count: 1, config_cached: false });
+      case "dumps_list": return ok([]);
+      case "perf_status": return ok({ nginx_available: true, profiler_installed: true, profiler_active: true });
+      case "perf_telescope": return ok({
+        ok: true,
+        site: params.name || "shop",
+        category: params.category || "requests",
+        framework: "Laravel",
+        summary: {
+          total_requests: 84,
+          avg_duration_ms: 54.3,
+          p50_ms: 38.2,
+          p95_ms: 184.2,
+          p99_ms: 420.0,
+          error_count: 2,
+          error_rate: 2.4,
+          total_queries: 42,
+          n_plus_one_count: 1,
+          framework: "Laravel"
+        },
+        requests: [
+          {
+            id: "req-demo-1",
+            time: Date.now() / 1000 - 120,
+            method: "GET",
+            uri: "/products",
+            route: "products.index",
+            action: "App\\Http\\Controllers\\ProductController@index",
+            status: 200,
+            duration_ms: 82.5,
+            upstream_time_ms: 68.3,
+            memory_peak_mb: 18.4,
+            query_count: 18,
+            query_time_ms: 42.1,
+            n_plus_one_count: 1,
+            queries: [
+              { sql: "select * from `categories` where `id` = ?", time_ms: 2.1, connection: "mysql", file: "app/Http/Controllers/ProductController.php", line: 42, bindings: [1] },
+              { sql: "select * from `products` where `active` = 1 order by `id` desc limit 20", time_ms: 14.2, connection: "mysql", file: "app/Http/Controllers/ProductController.php", line: 36, bindings: [] }
+            ],
+            timeline: [
+              { name: "Framework Boot", type: "boot", start_ms: 0.0, duration_ms: 14.2, percentage: 17.2 },
+              { name: "Database (18 queries)", type: "database", start_ms: 14.2, duration_ms: 42.1, percentage: 51.0 },
+              { name: "Application", type: "app", start_ms: 56.3, duration_ms: 26.2, percentage: 31.8 }
+            ]
+          },
+          {
+            id: "req-demo-2",
+            time: Date.now() / 1000 - 240,
+            method: "POST",
+            uri: "/api/cart/add",
+            status: 200,
+            duration_ms: 34.2,
+            upstream_time_ms: 30.1,
+            query_count: 4,
+            query_time_ms: 8.5,
+            n_plus_one_count: 0,
+            queries: []
+          },
+          {
+            id: "req-demo-3",
+            time: Date.now() / 1000 - 360,
+            method: "GET",
+            uri: "/api/v1/faulty",
+            status: 500,
+            duration_ms: 95.4,
+            upstream_time_ms: 92.0,
+            query_count: 2,
+            query_time_ms: 4.1,
+            n_plus_one_count: 0,
+            queries: []
+          }
+        ],
+        queries: [
+          {
+            sql: "select * from `categories` where `id` = ?",
+            normalized: "select * from `categories` where `id` = ?",
+            bindings: [1],
+            count: 12,
+            total_time_ms: 24.5,
+            avg_time_ms: 2.04,
+            slow: false,
+            connection: "mysql",
+            caller: "app/Http/Controllers/ProductController.php:42",
+            file: "app/Http/Controllers/ProductController.php",
+            line: 42,
+            is_n_plus_one: true,
+            recent_requests: ["/products"],
+            query_type: "SELECT",
+            min_time_ms: 1.8, max_time_ms: 2.2, p95_time_ms: 2.2, request_count: 1,
+            callers: [{ file: "app/Http/Controllers/ProductController.php", line: 42, count: 12 }],
+            executions: [101, 102, 103, 104, 105].map((id, i) => ({
+              time_ms: 1.8 + i / 10, bindings: [id], interpolated_sql: `select * from \`categories\` where \`id\` = ${id}`,
+              file: "app/Http/Controllers/ProductController.php", line: 42,
+              request_id: "req-demo-1", request: "GET /products", request_time: Date.now() / 1000 - 120, start_ms: 20 + i * 2.5,
+            })),
+          },
+          {
+            sql: "select count(*) as aggregate from `orders` where `status` = 'pending'",
+            normalized: "select count(*) as aggregate from `orders` where `status` = ?",
+            bindings: [],
+            count: 3,
+            total_time_ms: 112.4,
+            avg_time_ms: 37.47,
+            slow: true,
+            connection: "mysql",
+            caller: "app/Http/Controllers/ProductController.php:28",
+            file: "app/Http/Controllers/ProductController.php",
+            line: 28,
+            is_n_plus_one: false,
+            recent_requests: ["/products", "/admin/analytics"]
+          }
+        ]
+      });
+      case "perf_nginx": return ok({
+        ok: true,
+        exists: true,
+        summary: {
+          total: 84,
+          p50: 38.2,
+          p90: 115.4,
+          p95: 184.2,
+          p99: 420.0,
+          avg: 54.3,
+          error_count: 2,
+          error_rate: 2.4,
+          status_counts: { 200: 78, 302: 4, 404: 1, 500: 1 },
+          slowest_paths: [
+            { path: "/api/orders/export", count: 3, avg_ms: 380.5, max_ms: 420.0 },
+            { path: "/checkout/process", count: 8, avg_ms: 210.2, max_ms: 260.4 },
+            { path: "/admin/analytics", count: 5, avg_ms: 185.0, max_ms: 215.1 },
+            { path: "/products", count: 28, avg_ms: 45.2, max_ms: 98.4 },
+            { path: "/login", count: 12, avg_ms: 32.1, max_ms: 64.0 }
+          ]
+        },
+        requests: [
+          { time: "2026-10-23T14:40:12+03:00", method: "GET", uri: "/api/orders/export?format=csv", path: "/api/orders/export", status: 200, bytes: 48920, duration_ms: 420.0, upstream_time: "0.418", ip: "127.0.0.1" },
+          { time: "2026-10-23T14:39:55+03:00", method: "POST", uri: "/checkout/process", path: "/checkout/process", status: 200, bytes: 1420, duration_ms: 210.2, upstream_time: "0.208", ip: "127.0.0.1" },
+          { time: "2026-10-23T14:38:10+03:00", method: "GET", uri: "/products?category=electronics", path: "/products", status: 200, bytes: 18450, duration_ms: 45.2, upstream_time: "0.043", ip: "127.0.0.1" },
+          { time: "2026-10-23T14:37:04+03:00", method: "GET", uri: "/legacy-page", path: "/legacy-page", status: 404, bytes: 340, duration_ms: 12.1, upstream_time: "0.011", ip: "127.0.0.1" },
+          { time: "2026-10-23T14:35:22+03:00", method: "GET", uri: "/api/v1/faulty", path: "/api/v1/faulty", status: 500, bytes: 840, duration_ms: 95.4, upstream_time: "0.094", ip: "127.0.0.1" }
+        ]
+      });
+      case "perf_requests": return ok({
+        ok: true,
+        site: params.name || "shop",
+        total: 2,
+        avg_duration_ms: 58.4,
+        avg_queries: 14,
+        avg_memory_mb: 16.5,
+        n_plus_one_total: 1,
+        requests: [
+          {
+            id: "req-demo-1",
+            time: Date.now() / 1000 - 120,
+            method: "GET",
+            uri: "/products",
+            route: "products.index",
+            action: "App\\Http\\Controllers\\ProductController@index",
+            status: 200,
+            duration_ms: 82.5,
+            boot_ms: 14.2,
+            memory_peak_mb: 18.4,
+            query_count: 18,
+            query_time_ms: 42.1,
+            n_plus_one_count: 1,
+            insights: {
+              n_plus_one: [
+                {
+                  pattern: "select * from `categories` where `id` = ?",
+                  count: 12,
+                  total_time_ms: 24.5,
+                  caller: "app/Http/Controllers/ProductController.php:42",
+                  file: "app/Http/Controllers/ProductController.php",
+                  line: 42,
+                  suggestion: "Possible N+1 query. Consider eager loading relationships with ->with('categories')."
+                }
+              ],
+              duplicates: [],
+              slow_queries: [
+                {
+                  sql: "select count(*) as aggregate from `orders` where `status` = 'pending'",
+                  time_ms: 112.4,
+                  connection: "mysql",
+                  caller: "app/Http/Controllers/ProductController.php:28",
+                  file: "app/Http/Controllers/ProductController.php",
+                  line: 28
+                }
+              ]
+            },
+            timeline: [
+              { name: "Framework Boot", type: "boot", start_ms: 0.0, duration_ms: 14.2, percentage: 17.2 },
+              { name: "Database (18 queries)", type: "database", start_ms: 14.2, duration_ms: 42.1, percentage: 51.0 },
+              { name: "Application (ProductController@index)", type: "app", start_ms: 56.3, duration_ms: 26.2, percentage: 31.8 }
+            ]
+          },
+          {
+            id: "req-demo-2",
+            time: Date.now() / 1000 - 300,
+            method: "POST",
+            uri: "/api/cart/add",
+            route: "cart.add",
+            action: "App\\Http\\Controllers\\CartController@add",
+            status: 200,
+            duration_ms: 34.2,
+            boot_ms: 12.0,
+            memory_peak_mb: 14.6,
+            query_count: 4,
+            query_time_ms: 8.5,
+            n_plus_one_count: 0,
+            insights: { n_plus_one: [], duplicates: [], slow_queries: [] },
+            timeline: [
+              { name: "Framework Boot", type: "boot", start_ms: 0.0, duration_ms: 12.0, percentage: 35.1 },
+              { name: "Database (4 queries)", type: "database", start_ms: 12.0, duration_ms: 8.5, percentage: 24.9 },
+              { name: "Application (CartController@add)", type: "app", start_ms: 20.5, duration_ms: 13.7, percentage: 40.0 }
+            ]
+          }
+        ]
+      });
+      case "perf_detail": return ok({
+        ok: true,
+        request: {
+          id: params.id || "req-demo-1",
+          time: Date.now() / 1000 - 120,
+          method: "GET",
+          uri: "/products?page=2&sort=price",
+          query_params: { page: "2", sort: "price" },
+          headers: { Host: "shop.test", Accept: "application/json", "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/131.0", Cookie: "[hidden]", "X-Requested-With": "XMLHttpRequest" },
+          request: { url: "http://shop.test/products?page=2&sort=price", ip: "127.0.0.1", content_type: "", is_json: false, cookies: ["laravel_session", "XSRF-TOKEN"], files: [] },
+          response: {
+            status: 200, content_type: "application/json", size: 1840, body_truncated: false, streamed: false,
+            headers: { "content-type": "application/json", "cache-control": "no-cache, private", "x-ratelimit-limit": "60", "x-ratelimit-remaining": "57" },
+            cookies: [{ name: "laravel_session", expires: "2026-10-25 14:00:00", http_only: true, secure: false, same_site: "lax" }],
+            body: JSON.stringify({ data: [{ id: 1, name: "Pizza", price: 9.5, active: true }, { id: 2, name: "Burger", price: 7, active: false }], meta: { page: 2, total: 42 }, next: null }),
+          },
+          network: { total_ms: 84.1, upstream_ms: 82.9, upstream_header_ms: 82.7, upstream_connect_ms: 0.4, upstream_status: "200", upstream_addr: "unix:/run/php/php8.4-fpm.sock", bytes: 1840, remote_addr: "127.0.0.1", host: "shop.test", referer: "http://shop.test/", user_agent: "Mozilla/5.0 (X11; Linux x86_64) Firefox/131.0" },
+          route: "products.index",
+          action: "App\\Http\\Controllers\\ProductController@index",
+          status: 200,
+          duration_ms: 82.5,
+          boot_ms: 14.2,
+          memory_peak_mb: 18.4,
+          query_count: 18,
+          query_time_ms: 42.1,
+          n_plus_one_count: 1,
+          cache: { hits: 4, misses: 1, writes: 0 },
+          views: ["products.index", "layouts.app"],
+          events_count: 6,
+          http_calls: [
+            { url: "https://api.stripe.com/v1/exchange_rates", status: 200, duration_ms: 85.0 }
+          ],
+          queries: [
+            {
+              sql: "select * from `products` where `active` = ? order by `id` desc limit 15",
+              bindings: [1],
+              time_ms: 3.2,
+              start_ms: 16.0,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 35
+            },
+            {
+              sql: "select * from `categories` where `id` = ?",
+              bindings: [101],
+              time_ms: 1.8,
+              start_ms: 21.5,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 42
+            },
+            {
+              sql: "select * from `categories` where `id` = ?",
+              bindings: [102],
+              time_ms: 2.1,
+              start_ms: 24.0,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 42
+            },
+            {
+              sql: "select * from `categories` where `id` = ?",
+              bindings: [103],
+              time_ms: 1.9,
+              start_ms: 26.6,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 42
+            },
+            {
+              sql: "select * from `categories` where `id` = ?",
+              bindings: [104],
+              time_ms: 2.0,
+              start_ms: 29.1,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 42
+            },
+            {
+              sql: "select * from `categories` where `id` = ?",
+              bindings: [105],
+              time_ms: 2.2,
+              start_ms: 31.8,
+              connection: "mysql",
+              file: "app/Http/Controllers/ProductController.php",
+              line: 42
+            }
+          ],
+          insights: {
+            n_plus_one: [
+              {
+                pattern: "select * from `categories` where `id` = ?",
+                count: 12,
+                total_time_ms: 24.5,
+                caller: "app/Http/Controllers/ProductController.php:42",
+                file: "app/Http/Controllers/ProductController.php",
+                line: 42,
+                suggestion: "Possible N+1 query. Consider eager loading relationships with ->with('categories')."
+              }
+            ],
+            duplicates: [],
+            slow_queries: []
+          },
+          timeline: [
+            { name: "Framework Boot", type: "boot", start_ms: 0.0, duration_ms: 14.2, percentage: 17.2 },
+            { name: "Database (18 queries)", type: "database", start_ms: 14.2, duration_ms: 42.1, percentage: 51.0 },
+            { name: "Application (ProductController@index)", type: "app", start_ms: 56.3, duration_ms: 26.2, percentage: 31.8 }
+          ]
+        }
+      });
+      case "perf_clear": return ok({ ok: true });
+      case "perf_profiler_toggle": return ok({ ok: true, enabled: params.enable });
       case "pick_folder": return ok("/home/you/code/new-app");
       case "detect": return ok(params.path.includes("nuxt") ? "nuxt" : "laravel");
       default: return ok(true);

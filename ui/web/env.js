@@ -74,6 +74,9 @@ const EnvEditor = (() => {
           <span class="spacer"></span>
           <button class="btn sm" data-env="import" title="Paste a block of KEY=value lines">${icon("upload")}Import .env</button>
           <button class="btn sm" data-env="copy-all" title="Copy the whole file as KEY=value">${icon("copy")}Copy</button>
+          <button class="btn sm" data-env="diff-inspector" title="Compare .env with .env.example or another file">${icon("code")}Diff Inspector</button>
+          <button class="btn sm" data-env="vault" title="Laravel Environment Encryption Vault">${icon("lock")}Vault</button>
+          <button class="btn sm" data-env="compare-server" title="Compare local .env with remote server">${icon("refresh")}Compare Server</button>
           <button class="btn sm primary" data-env="add">${icon("plus")}Add variable</button>
         </div>
         ${!data.exists ? `<div class="notice">${icon("alert")}<span><b>${esc(data.file)}</b> doesn't exist yet — add variables and save to create it.</span></div>` : ""}
@@ -222,6 +225,326 @@ const EnvEditor = (() => {
     });
   }
 
+  async function compareServerModal() {
+    if (!ed.target.name) {
+      toast("info", "Only available for local projects");
+      return;
+    }
+    const servers = state.servers || [];
+    if (!servers.length) {
+      toast("info", "No servers configured", "Add a remote server in the Servers tab first.");
+      return;
+    }
+
+    openModal(`
+      <div class="modal" style="max-width:750px">
+        <div class="modal-header">
+          <h2>${icon("refresh")} Compare Local .env with Server</h2>
+          <p>Compare local environment variables against a remote server. Secrets are masked by default.</p>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;gap:8px;align-items:center">
+            <label style="font-size:12px;font-weight:600">Remote Server:</label>
+            <select id="diff-server-select" class="select sm" style="flex:1">
+              ${servers.map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.host)} (${esc(s.host)})</option>`).join("")}
+            </select>
+            <button class="btn sm primary" id="btn-run-env-diff">${icon("refresh")} Compare</button>
+          </div>
+          <div id="diff-results-pane" style="max-height:55vh;overflow-y:auto">
+            <div class="muted sm" style="padding:20px;text-align:center">Click Compare to fetch remote .env and analyze differences</div>
+          </div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn primary" data-dismiss>Close</button></div>
+      </div>`, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+      $("#btn-run-env-diff", root)?.addEventListener("click", async () => {
+        const sId = $("#diff-server-select", root)?.value;
+        const pane = $("#diff-results-pane", root);
+        if (!pane) return;
+        pane.innerHTML = `<div class="loading-pane">${icon("pulse")} Connecting to server and comparing .env…</div>`;
+
+        try {
+          const res = await LD.call("env_diff_server", { name: ed.target.name, server_id: sId });
+          if (!res.ok) throw new Error(res.error || "Failed to compare env");
+
+          const keys = res.keys || [];
+          pane.innerHTML = `
+            <div style="display:flex;gap:8px;margin-bottom:10px;font-size:12px;flex-wrap:wrap">
+              <span class="chip sm">${res.identical} Identical</span>
+              <span class="chip sm ${res.different > 0 ? 'text-amber' : ''}">${res.different} Differing</span>
+              <span class="chip sm ${res.local_only > 0 ? 'text-blue' : ''}">${res.local_only} Local only</span>
+              <span class="chip sm ${res.remote_only > 0 ? 'text-red' : ''}">${res.remote_only} Server only</span>
+            </div>
+            <div class="routes-table-wrap">
+              <table class="routes-table" style="font-size:12px">
+                <thead><tr><th>Variable</th><th>Status</th><th>Local Value</th><th>Server Value</th></tr></thead>
+                <tbody>
+                  ${keys.map((k) => {
+                    const statusCls = k.status === 'identical' ? 'muted' : (k.status === 'different' ? 'text-amber' : (k.status === 'local_only' ? 'text-blue' : 'text-red'));
+                    return `
+                      <tr>
+                        <td><b style="font-family:var(--mono);font-size:11.5px">${esc(k.key)}</b></td>
+                        <td><span class="chip xs ${statusCls}">${esc(k.status)}</span></td>
+                        <td><span class="mono" style="font-size:11.5px">${esc(k.local_val ?? '—')}</span></td>
+                        <td><span class="mono" style="font-size:11.5px">${esc(k.remote_val ?? '—')}</span></td>
+                      </tr>
+                    `;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
+        } catch (err) {
+          pane.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+        }
+      });
+    });
+  }
+
+  async function diffInspectorModal() {
+    if (!ed.target.name) {
+      toast("info", "Only available for local projects");
+      return;
+    }
+    const files = ed.data.files || [".env", ".env.example"];
+    const fileA = ed.data.file || ".env";
+    const fileB = files.includes(".env.example") ? ".env.example" : (files.find((f) => f !== fileA) || ".env.example");
+
+    openModal(`
+      <div class="modal" style="max-width:820px">
+        <div class="modal-header">
+          <h2>${icon("code")} Environment Diff Inspector</h2>
+          <p>Compare two environment files side-by-side to find missing keys, drifted values, or uncommitted secrets.</p>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:6px">
+              <span style="font-size:12px;font-weight:600">File A (Current):</span>
+              <select id="diff-file-a" class="select sm">
+                ${files.map((f) => `<option value="${esc(f)}" ${f === fileA ? "selected" : ""}>${esc(f)}</option>`).join("")}
+              </select>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span style="font-size:12px;font-weight:600">File B (Comparison):</span>
+              <select id="diff-file-b" class="select sm">
+                ${files.concat(files.includes(".env.example") ? [] : [".env.example"]).map((f) => `<option value="${esc(f)}" ${f === fileB ? "selected" : ""}>${esc(f)}</option>`).join("")}
+              </select>
+            </div>
+            <button class="btn sm primary" id="btn-run-file-diff">${icon("refresh")} Compare</button>
+            <span class="spacer"></span>
+            <input type="text" id="diff-filter-input" placeholder="Filter keys..." class="input sm" style="width:160px;display:none" autocomplete="off">
+          </div>
+          <div id="file-diff-results-pane" style="max-height:55vh;overflow-y:auto">
+            <div class="muted sm" style="padding:30px;text-align:center">Click <b>Compare</b> to inspect differences between the selected files.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn sm" id="btn-sync-missing" style="display:none">${icon("plus")} Import Missing into Editor</button>
+          <span class="spacer"></span>
+          <button type="button" class="btn primary sm" data-dismiss>Close</button>
+        </div>
+      </div>`, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+
+      let lastDiffData = null;
+
+      function renderDiffTable(filterText = "") {
+        const pane = $("#file-diff-results-pane", root);
+        if (!pane || !lastDiffData) return;
+        const q = filterText.toLowerCase().trim();
+        const items = (lastDiffData.items || []).filter((item) => !q || item.key.toLowerCase().includes(q));
+
+        pane.innerHTML = `
+          <div style="display:flex;gap:8px;margin-bottom:12px;font-size:12px;flex-wrap:wrap">
+            <span class="chip sm text-green">${lastDiffData.identical_count || 0} Identical</span>
+            <span class="chip sm ${lastDiffData.changed_count > 0 ? "text-amber" : ""}">${lastDiffData.changed_count || 0} Changed</span>
+            <span class="chip sm ${lastDiffData.added_count > 0 ? "text-blue" : ""}">${lastDiffData.added_count || 0} Added in File B</span>
+            <span class="chip sm ${lastDiffData.removed_count > 0 ? "text-red" : ""}">${lastDiffData.removed_count || 0} Only in File A</span>
+          </div>
+          <div class="routes-table-wrap">
+            <table class="routes-table" style="font-size:12px">
+              <thead><tr><th>Variable</th><th>Status</th><th>${esc(lastDiffData.file_a)}</th><th>${esc(lastDiffData.file_b)}</th></tr></thead>
+              <tbody>
+                ${items.map((it) => {
+                  const statusCls = it.status === "same" ? "muted" : (it.status === "changed" ? "text-amber" : (it.status === "added" ? "text-blue" : "text-red"));
+                  const badgeLabel = it.status === "same" ? "identical" : (it.status === "added" ? "in B only" : (it.status === "removed" ? "in A only" : "changed"));
+                  return `
+                    <tr>
+                      <td><b style="font-family:var(--mono);font-size:11.5px">${esc(it.key)}</b></td>
+                      <td><span class="chip xs ${statusCls}">${badgeLabel}</span></td>
+                      <td><span class="mono" style="font-size:11.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;display:inline-block">${esc(it.val_a ?? "—")}</span></td>
+                      <td><span class="mono" style="font-size:11.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;display:inline-block">${esc(it.val_b ?? "—")}</span></td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+
+      $("#diff-filter-input", root)?.addEventListener("input", (e) => {
+        renderDiffTable(e.target.value);
+      });
+
+      $("#btn-run-file-diff", root)?.addEventListener("click", async () => {
+        const fileA = $("#diff-file-a", root)?.value || ".env";
+        const fileB = $("#diff-file-b", root)?.value || ".env.example";
+        const pane = $("#file-diff-results-pane", root);
+        if (!pane) return;
+        pane.innerHTML = `<div class="loading-pane">${icon("pulse")} Comparing ${esc(fileA)} and ${esc(fileB)}…</div>`;
+
+        try {
+          const res = await LD.call("env_compare_files", { name: ed.target.name, file_a: fileA, file_b: fileB });
+          if (!res.ok) throw new Error(res.error || "Failed to compare environment files");
+          lastDiffData = res;
+          $("#diff-filter-input", root).style.display = "block";
+          if (res.added && res.added.length > 0) {
+            const btnSync = $("#btn-sync-missing", root);
+            if (btnSync) {
+              btnSync.style.display = "inline-flex";
+              btnSync.textContent = `Import ${res.added.length} Missing from ${fileB}`;
+            }
+          }
+          renderDiffTable();
+        } catch (err) {
+          pane.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+        }
+      });
+
+      $("#btn-sync-missing", root)?.addEventListener("click", () => {
+        if (!lastDiffData || !lastDiffData.added || !lastDiffData.added.length) return;
+        const pairs = lastDiffData.added.map((it) => ({ key: it.key, value: it.val_b || "" }));
+        mergePairs(pairs);
+        closeModal();
+        toast("success", `Imported ${pairs.length} variables from ${lastDiffData.file_b}`, "Review and save your changes.");
+      });
+    });
+  }
+
+  async function vaultModal() {
+    if (!ed.target.name) {
+      toast("info", "Only available for local projects");
+      return;
+    }
+
+    openModal(`
+      <div class="modal" style="max-width:680px">
+        <div class="modal-header">
+          <h2>${icon("lock")} Laravel Environment Vault</h2>
+          <p>Encrypt your .env file into source-controllable .env.encrypted or decrypt it back using Laravel's native encryption.</p>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:16px">
+          <!-- Encrypt Section -->
+          <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <div>
+                <b style="font-size:13.5px">${icon("lock")} Encrypt Environment</b>
+                <p class="muted sm" style="margin:2px 0 0">Generates <code>.env.encrypted</code> and prints your secret decryption key.</p>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <select id="vault-cipher" class="select sm">
+                  <option value="AES-256-CBC" selected>AES-256-CBC (Default)</option>
+                  <option value="AES-128-CBC">AES-128-CBC</option>
+                </select>
+                <button class="btn sm primary" id="btn-vault-encrypt">${icon("lock")} Encrypt .env</button>
+              </div>
+            </div>
+            <div id="vault-encrypt-result" style="display:none;padding:10px;background:var(--surface-2);border-radius:6px;border:1px solid var(--border)">
+              <div style="font-size:12px;font-weight:600;color:var(--green);margin-bottom:6px">✓ Successfully Encrypted!</div>
+              <div style="font-size:12px;margin-bottom:6px">Decryption Key:</div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <input type="text" id="vault-generated-key" class="input sm mono" readonly style="flex:1">
+                <button class="btn sm" id="btn-copy-vault-key">${icon("copy")} Copy</button>
+              </div>
+              <p class="muted xs" style="margin:8px 0 0;color:var(--amber)">⚠️ Store this key safely (e.g., 1Password, Bitwarden, or GitHub Secrets). Without it, your .env cannot be recovered.</p>
+            </div>
+          </div>
+
+          <!-- Decrypt Section -->
+          <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <div>
+              <b style="font-size:13.5px">${icon("unlock")} Decrypt Environment</b>
+              <p class="muted sm" style="margin:2px 0 0">Restores <code>.env</code> from <code>.env.encrypted</code> using your encryption key.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="text" id="vault-decrypt-key" placeholder="Enter base64:... decryption key" class="input sm mono" style="flex:1" autocomplete="off">
+              <button class="btn sm" id="btn-vault-decrypt">${icon("unlock")} Decrypt .env</button>
+            </div>
+            <div id="vault-decrypt-msg" style="display:none;font-size:12px"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn primary sm" data-dismiss>Close</button>
+        </div>
+      </div>`, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+
+      $("#btn-vault-encrypt", root)?.addEventListener("click", async () => {
+        const cipher = $("#vault-cipher", root)?.value || "AES-256-CBC";
+        const btn = $("#btn-vault-encrypt", root);
+        btn.disabled = true;
+        btn.innerHTML = `${icon("pulse")} Encrypting…`;
+
+        try {
+          const res = await LD.call("env_encrypt", { name: ed.target.name, cipher });
+          if (!res.ok) throw new Error(res.error || "Encryption failed");
+
+          const resBox = $("#vault-encrypt-result", root);
+          const keyInput = $("#vault-generated-key", root);
+          if (resBox && keyInput) {
+            resBox.style.display = "block";
+            keyInput.value = res.key || "";
+          }
+          toast("success", ".env encrypted successfully", "A new .env.encrypted file was created.");
+        } catch (err) {
+          toast("error", "Encryption failed", err.message);
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = `${icon("lock")} Encrypt .env`;
+        }
+      });
+
+      $("#btn-copy-vault-key", root)?.addEventListener("click", () => {
+        const k = $("#vault-generated-key", root)?.value;
+        if (k) copyText(k);
+      });
+
+      $("#btn-vault-decrypt", root)?.addEventListener("click", async () => {
+        const key = $("#vault-decrypt-key", root)?.value.trim();
+        if (!key) return toast("error", "Please provide the decryption key");
+
+        const btn = $("#btn-vault-decrypt", root);
+        const msg = $("#vault-decrypt-msg", root);
+        btn.disabled = true;
+        btn.innerHTML = `${icon("pulse")} Decrypting…`;
+
+        try {
+          const res = await LD.call("env_decrypt", { name: ed.target.name, key });
+          if (!res.ok) throw new Error(res.error || "Decryption failed");
+
+          if (msg) {
+            msg.style.display = "block";
+            msg.style.color = "var(--green)";
+            msg.textContent = "✓ .env successfully decrypted and restored!";
+          }
+          toast("success", "Decrypted successfully", ".env has been restored.");
+          load(ed.target.file || "");
+        } catch (err) {
+          if (msg) {
+            msg.style.display = "block";
+            msg.style.color = "var(--red)";
+            msg.textContent = `✗ ${err.message}`;
+          }
+          toast("error", "Decryption failed", err.message);
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = `${icon("unlock")} Decrypt .env`;
+        }
+      });
+    });
+  }
+
   function mergePairs(pairs) {
     const existing = new Map(ed.data.variables.map((v) => [v.key, v]));
     for (const { key, value } of pairs) {
@@ -271,6 +594,9 @@ const EnvEditor = (() => {
       case "copy-all":
         return copyText(ed.data.variables.map((v) => `${v.key}=${/[\s#"'$]/.test(v.value) ? JSON.stringify(v.value) : v.value}`).join("\n"));
       case "import": return importModal();
+      case "diff-inspector": return diffInspectorModal();
+      case "vault": return vaultModal();
+      case "compare-server": return compareServerModal();
       case "add-missing": mergePairs(ed.data.missing); return;
       case "discard": Object.assign(ed, { edits: new Map(), deleted: new Set(), added: [] }); return render();
       case "save": return save();

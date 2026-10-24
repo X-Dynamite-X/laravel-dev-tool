@@ -48,7 +48,7 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
-        python3 python3-gi gir1.2-gtk-3.0 python3-pymysql
+        python3 python3-gi gir1.2-gtk-3.0 python3-pymysql python3-cryptography
         ssh-askpass
         zenity
       )
@@ -81,7 +81,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
-        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator python-pymysql python-psycopg2
+        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator python-pymysql python-psycopg2 python-cryptography
         x11-ssh-askpass
         zenity
       )
@@ -99,7 +99,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-psycopg2
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography python3-psycopg2 python3-cryptography
         openssh-askpass
         zenity
       )
@@ -129,7 +129,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php8 php8-cli php8-fpm php8-mysql php8-xml php8-mbstring php8-curl php8-zip
-        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography
         openssh-askpass
         zenity
       )
@@ -402,6 +402,9 @@ sudo mkdir -p "$INSTALL_DIR"
 # dashboard in public/) don't linger from a previous install.
 sudo rm -rf "$INSTALL_DIR/public" "$INSTALL_DIR/ui"
 sudo cp -r bin config core ui assets VERSION "$INSTALL_DIR/"
+if [[ -d php ]]; then
+  sudo cp -r php "$INSTALL_DIR/"
+fi
 
 if [[ -f uninstall.sh ]]; then
   sudo cp uninstall.sh "$INSTALL_DIR/uninstall.sh"

@@ -35,6 +35,10 @@ cp -r \
   "$ROOT_DIR/VERSION" \
   "$STAGE_DIR/"
 
+if [[ -d "$ROOT_DIR/php" ]]; then
+  cp -r "$ROOT_DIR/php" "$STAGE_DIR/"
+fi
+
 ( cd "$WORK_DIR" && tar -czf "$TARBALL" "$PKG_DIR_NAME" )
 sha256sum "$TARBALL" > "$SHA_FILE"
 

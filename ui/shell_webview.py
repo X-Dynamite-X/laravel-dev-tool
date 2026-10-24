@@ -7,6 +7,8 @@ import threading
 
 import webview
 
+import osutil
+
 from backend import Backend
 from sites import UI_DIR
 
@@ -51,8 +53,8 @@ class WebviewShell:
     def is_active(self):
         return True
 
-    def notify(self, title, body, task_id):
-        pass
+    def notify(self, title, body, task_id=""):
+        osutil.send_desktop_notification(title, body)
 
     def refresh_tray(self, *_):
         return False

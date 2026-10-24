@@ -144,10 +144,25 @@ create_nginx_proxy() {
     exit 1
   fi
 
+  local aliases=""
+  local wildcard="1"
+  if declare -F get_project_field >/dev/null 2>&1; then
+    aliases="$(get_project_field "$name" "ALIASES" 2>/dev/null || true)"
+    wildcard="$(get_project_field "$name" "WILDCARD" 2>/dev/null || echo "1")"
+  fi
+  local server_names="$domain"
+  if [[ "$wildcard" != "0" ]]; then
+    server_names="$server_names *.$domain"
+  fi
+  if [[ -n "$aliases" ]]; then
+    server_names="$server_names $aliases"
+  fi
+
   config="$(get_nginx_config_path "$name")"
   ensure_nginx_include_exists
   sudo_cmd mkdir -p "$(dirname "$config")"
-  sed -e "s#PROJECT_DOMAIN#$domain#g" -e "s#APP_PORT#$port#g" "$template" | sudo_cmd tee "$config" >/dev/null
+  sed -e "s#server_name PROJECT_DOMAIN \*\.PROJECT_DOMAIN;#server_name $server_names;#g" \
+      -e "s#PROJECT_DOMAIN#$domain#g" -e "s#APP_PORT#$port#g" -e "s#PROJECT#$name#g" "$template" | sudo_cmd tee "$config" >/dev/null
   echo "Nginx: http://$domain -> 127.0.0.1:$port"
   activate_nginx_site "$name" "$config" "$domain"
 }
@@ -243,4 +258,50 @@ repair_app() {
   fi
   create_nginx_proxy "$name" "$port" "${domain:-${name}.test}"
   echo "Repaired nginx proxy for: $name"
+}
+
+expose_project() {
+  local project="$1"
+  local mode="${2:-tunnel}"
+  validate_project_name "$project"
+
+  local site_path="$LARAVEL_SITES_DIR/$project"
+  if [[ ! -d "$site_path" ]]; then
+    site_path="$(get_project_field "$project" "PATH" 2>/dev/null || echo "$site_path")"
+  fi
+  if [[ ! -d "$site_path" ]]; then
+    echo "Error: project '$project' not found at '$site_path'."
+    exit 1
+  fi
+
+  local domain
+  domain="$(get_project_field "$project" "DOMAIN" 2>/dev/null || echo "${project}.test")"
+  local port
+  port="$(get_project_field "$project" "PORT" 2>/dev/null || true)"
+
+  if [[ "$mode" == "lan" ]]; then
+    local lan_ip
+    lan_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || hostname -I | awk '{print $1}')"
+    lan_ip="${lan_ip:-127.0.0.1}"
+    if [[ -n "$port" ]]; then
+      echo "LAN access for $project: http://${lan_ip}:${port}"
+    else
+      echo "Starting LAN server for $project on 0.0.0.0:8000..."
+      echo "LAN access: http://${lan_ip}:8000"
+      cd "$site_path"
+      php artisan serve --host=0.0.0.0 --port=8000
+    fi
+  else
+    if ! command -v cloudflared >/dev/null 2>&1; then
+      echo "Error: cloudflared is not installed. Please install cloudflared to use public tunnels."
+      exit 1
+    fi
+    if [[ -n "$port" ]]; then
+      echo "Creating Cloudflare Tunnel for $project (port $port)..."
+      exec cloudflared tunnel --url "http://127.0.0.1:${port}"
+    else
+      echo "Creating Cloudflare Tunnel for $domain..."
+      exec cloudflared tunnel --url "http://127.0.0.1:80" --http-host-header "$domain"
+    fi
+  fi
 }

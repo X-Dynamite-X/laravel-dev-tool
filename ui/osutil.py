@@ -38,13 +38,19 @@ def downloads_dir():
 def private_file(path):
     """Restrict a file (secrets, passwords) to the current user where the OS supports it."""
     if not IS_WINDOWS:
-        os.chmod(path, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def private_dir(path):
-    Path(path).mkdir(parents=True, exist_ok=True)
-    if not IS_WINDOWS:
-        os.chmod(path, 0o700)
+    try:
+        Path(path).mkdir(parents=True, exist_ok=True)
+        if not IS_WINDOWS:
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 
 def is_abs(path):
@@ -113,19 +119,68 @@ def detect_editors():
     return found
 
 
-def open_in_editor(file_path, editor=""):
+def open_in_editor(file_path, editor="", line=None):
     editors = {e["bin"] for e in detect_editors()}
     if editor not in editors:
         editor = next(iter(e["bin"] for e in detect_editors()), "")
     if editor.startswith("mac:"):
-        return spawn(["open", "-a", editor[4:], file_path])
+        return spawn(["open", "-a", editor[4:], str(file_path)])
     if editor:
         binary = shutil.which(editor) or editor
+        args = [binary]
+        ed_lower = editor.lower()
+        if line and any(k in ed_lower for k in ("code", "cursor", "vscodium")):
+            args.extend(["-g", f"{file_path}:{line}"])
+        elif line and "subl" in ed_lower:
+            args.append(f"{file_path}:{line}")
+        elif line and any(k in ed_lower for k in ("phpstorm", "idea", "pycharm", "webstorm")):
+            args.extend(["--line", str(line), str(file_path)])
+        else:
+            args.append(str(file_path))
+
         # VS Code & co. ship .cmd launchers on Windows, which need the shell.
         if IS_WINDOWS and binary.lower().endswith((".cmd", ".bat")):
-            return spawn(["cmd", "/C", binary, file_path])
-        return spawn([binary, file_path])
+            return spawn(["cmd", "/C", *args])
+        return spawn(args)
     return open_path(file_path)
+
+
+def send_desktop_notification(title: str, body: str) -> bool:
+    """Deliver a desktop notification via native system tools (notify-send, osascript, or powershell)."""
+    if IS_LINUX:
+        tool = shutil.which("notify-send")
+        if tool:
+            try:
+                subprocess.Popen([tool, "-a", "Laravel Dev", title, body],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except Exception:
+                pass
+    elif IS_MAC:
+        try:
+            safe_title = title.replace('"', '\\"')
+            safe_body = body.replace('"', '\\"')
+            script = f'display notification "{safe_body}" with title "{safe_title}"'
+            subprocess.Popen(["osascript", "-e", script],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    elif IS_WINDOWS:
+        try:
+            ps_script = f"""
+            [reflection.assembly]::loadwithpartialname('System.Windows.Forms') | Out-Null
+            $notify = New-Object System.Windows.Forms.NotifyIcon
+            $notify.Icon = [System.Drawing.SystemIcons]::Information
+            $notify.Visible = $True
+            $notify.ShowBalloonTip(5000, '{title}', '{body}', [System.Windows.Forms.ToolTipIcon]::Info)
+            """
+            subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                             creationflags=NO_WINDOW | NEW_GROUP, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            pass
+    return False
 
 
 # ── processes ────────────────────────────────────────────────────────────────

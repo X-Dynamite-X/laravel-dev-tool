@@ -2,6 +2,21 @@
 
 set -euo pipefail
 
+# Filter optional flags such as --worker
+FILTERED_ARGS=()
+for a in "$@"; do
+  if [[ "$a" == "--worker" ]]; then
+    export AUTO_QUEUE_WORKER=1
+  else
+    FILTERED_ARGS+=("$a")
+  fi
+done
+if [[ ${#FILTERED_ARGS[@]} -gt 0 ]]; then
+  set -- "${FILTERED_ARGS[@]}"
+else
+  set -- ""
+fi
+
 COMMAND=${1:-}
 ARG1=${2:-}
 ARG2=${3:-}
@@ -10,7 +25,18 @@ ARG4=${5:-}
 PROJECT=${ARG1:-}
 PHP_VERSION=${ARG2:-}
 
-BASE_DIR=${LARAVEL_DEV_BASE_DIR:-/opt/laravel-dev}
+if [[ -n "${LARAVEL_DEV_BASE_DIR:-}" ]]; then
+  BASE_DIR="$LARAVEL_DEV_BASE_DIR"
+elif [[ -d "/opt/laravel-dev" ]]; then
+  BASE_DIR="/opt/laravel-dev"
+else
+  REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  if [[ -f "$REPO_DIR/core/Config.sh" ]]; then
+    BASE_DIR="$REPO_DIR"
+  else
+    BASE_DIR="/opt/laravel-dev"
+  fi
+fi
 
 if [[ ! -d "$BASE_DIR" ]]; then
   echo "Error: BASE_DIR '$BASE_DIR' not found. Install tool first or set LARAVEL_DEV_BASE_DIR."
@@ -36,17 +62,23 @@ source "$BASE_DIR/core/GitManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/SupervisorManager.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/CronManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/AppManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/ReverbManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/ServiceManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/BackupManager.sh"
 
 load_config
 
 usage() {
   cat <<USAGE
 Usage:
-  laravel-dev create <project> <php-version> [domain]
-  laravel-dev link <project> <path> [php-version] [domain]
+  laravel-dev create <project> <php-version> [domain] [--worker]
+  laravel-dev link <project> <path> [php-version] [domain] [--worker]
   laravel-dev unlink <project>
   laravel-dev link-app <project> <path> [next|nuxt|vite|node|django] [port] [domain]
   laravel-dev create-app <next|nuxt|django> <project> [port] [domain]
@@ -67,9 +99,13 @@ Usage:
   laravel-dev configure-db <project> [path]
   laravel-dev diagnose <project>
   laravel-dev worker-setup <project> [php-version]
-  laravel-dev worker <start|stop|restart> <project>
+  laravel-dev worker <start|stop|restart|status|log> <project>
+  laravel-dev worker-config <project> [mode=queue|horizon] [queues=a,b] [processes=N] [tries=N] [timeout=SEC] [sleep=SEC]
+  laravel-dev cron <enable|disable|status|log> <project> [php-version]
   laravel-dev reverb <start|stop|restart|status|log> <project>
   laravel-dev service <start|stop|restart> <unit>
+  laravel-dev service-install <mailpit|redis|meilisearch|minio>
+  laravel-dev service-repair <mailpit|meilisearch|minio|all>
   laravel-dev list
   laravel-dev php-versions
   laravel-dev php-fpm-services
@@ -114,8 +150,11 @@ open_desktop_app() {
 
 case "$COMMAND" in
   create)
-    # $3 is the PHP version; the optional custom domain is the 4th argument.
+    # $3 is the PHP version; $4 is domain; $5 is starter; $6 is db; $7 is pest
     CUSTOM_DOMAIN="${ARG3:-}"
+    STARTER="${5:-none}"
+    DB_ENGINE="${6:-sqlite}"
+    PEST_FLAG="${7:-0}"
     if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
       usage
       exit 1
@@ -125,12 +164,12 @@ case "$COMMAND" in
     validate_php_version "$PHP_VERSION"
     require_system_access
 
-    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN"
-    # Force .env away from sqlite immediately (even if DB step fails later).
-    configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
-    create_database "$PROJECT"
-    # Sync .env with any credentials selected during DB creation fallback logic.
-    configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
+    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN" "$STARTER" "$DB_ENGINE" "$PEST_FLAG"
+    if [[ "$DB_ENGINE" != "sqlite" ]]; then
+      configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
+      create_database "$PROJECT"
+      configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
+    fi
     create_nginx "$PROJECT" "$PHP_VERSION" "" "$CUSTOM_DOMAIN"
     # Run an immediate post-create repair pass to normalize permissions/env/nginx.
     repair_project "$PROJECT"
@@ -211,15 +250,13 @@ case "$COMMAND" in
     ;;
 
   expose)
-    if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
-      echo "Usage: laravel-dev expose <project> <local|lan|public_tunnel|public_dns>"
+    TARGET_PROJECT="${ARG1:-}"
+    EXPOSE_MODE="${ARG2:-tunnel}"
+    if [[ -z "$TARGET_PROJECT" ]]; then
+      echo "Usage: laravel-dev expose <project> [tunnel|lan]"
       exit 1
     fi
-    if ! declare -F expose_project >/dev/null 2>&1; then
-      echo "Error: 'expose' is not implemented yet in this version."
-      exit 1
-    fi
-    expose_project "$PROJECT" "$PHP_VERSION"
+    expose_project "$TARGET_PROJECT" "$EXPOSE_MODE"
     ;;
 
 
@@ -398,11 +435,16 @@ case "$COMMAND" in
   worker)
     WORKER_ACTION="$ARG1"
     WORKER_PROJECT="$ARG2"
-    if [[ ! "$WORKER_ACTION" =~ ^(start|stop|restart)$ || -z "$WORKER_PROJECT" ]]; then
-      echo "Usage: laravel-dev worker <start|stop|restart> <project>"
+    if [[ ! "$WORKER_ACTION" =~ ^(start|stop|restart|status|log)$ || -z "$WORKER_PROJECT" ]]; then
+      echo "Usage: laravel-dev worker <start|stop|restart|status|log> <project>"
       exit 1
     fi
     validate_project_name "$WORKER_PROJECT"
+    if [[ "$WORKER_ACTION" == "log" ]]; then
+      WORKER_LOG="$(get_supervisor_log_file "$WORKER_PROJECT")"
+      if [[ -f "$WORKER_LOG" ]]; then tail -n 200 "$WORKER_LOG"; else echo "No worker output yet."; fi
+      exit 0
+    fi
     if ! supervisor_is_installed; then
       echo "Error: supervisor is not installed. Run: laravel-dev worker-setup $WORKER_PROJECT"
       exit 1
@@ -412,7 +454,82 @@ case "$COMMAND" in
       exit 1
     fi
     require_system_access
-    sudo_cmd supervisorctl "$WORKER_ACTION" "laravel-dev-${WORKER_PROJECT}:*"
+    if [[ "$WORKER_ACTION" == "status" ]]; then
+      status_supervisor_worker "$WORKER_PROJECT"
+    else
+      sudo_cmd supervisorctl "$WORKER_ACTION" "laravel-dev-${WORKER_PROJECT}:*"
+    fi
+    ;;
+
+  worker-config)
+    if [[ -z "$PROJECT" ]]; then
+      echo "Usage: laravel-dev worker-config <project> [mode=queue|horizon] [queues=a,b] [processes=N] [tries=N] [timeout=SEC] [sleep=SEC]"
+      exit 1
+    fi
+    validate_project_name "$PROJECT"
+    shift 2
+    WORKER_UPDATES=()
+    for WORKER_OPT in "$@"; do
+      WORKER_KEY="${WORKER_OPT%%=*}"
+      WORKER_VALUE="${WORKER_OPT#*=}"
+      case "$WORKER_KEY" in
+        mode)      [[ "$WORKER_VALUE" =~ ^(queue|horizon|auto)$ ]] || { echo "Error: mode must be queue, horizon or auto"; exit 1; }
+                   [[ "$WORKER_VALUE" == "auto" ]] && WORKER_VALUE=""
+                   WORKER_UPDATES+=("QUEUE_WORKER_MODE" "$WORKER_VALUE") ;;
+        queues)    [[ "$WORKER_VALUE" =~ ^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$ ]] || { echo "Error: queues must be a comma separated list of names"; exit 1; }
+                   WORKER_UPDATES+=("QUEUE_WORKER_QUEUES" "$WORKER_VALUE") ;;
+        processes) [[ "$WORKER_VALUE" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "Error: processes must be 1-20"; exit 1; }
+                   WORKER_UPDATES+=("QUEUE_WORKER_NUMPROCS" "$WORKER_VALUE") ;;
+        tries)     [[ "$WORKER_VALUE" =~ ^[0-9]{1,3}$ ]] || { echo "Error: tries must be a number"; exit 1; }
+                   WORKER_UPDATES+=("QUEUE_WORKER_TRIES" "$WORKER_VALUE") ;;
+        timeout)   [[ "$WORKER_VALUE" =~ ^[0-9]{1,5}$ ]] || { echo "Error: timeout must be seconds"; exit 1; }
+                   WORKER_UPDATES+=("QUEUE_WORKER_TIMEOUT" "$WORKER_VALUE") ;;
+        sleep)     [[ "$WORKER_VALUE" =~ ^[0-9]{1,3}$ ]] || { echo "Error: sleep must be seconds"; exit 1; }
+                   WORKER_UPDATES+=("QUEUE_WORKER_SLEEP" "$WORKER_VALUE") ;;
+        *) echo "Error: unknown worker option '$WORKER_KEY'"; exit 1 ;;
+      esac
+    done
+    if (( ${#WORKER_UPDATES[@]} )); then
+      set_project_queue_config "$PROJECT" "${WORKER_UPDATES[@]}"
+    fi
+    # Rewrite the supervisor program when one exists; `supervisorctl update` restarts it with the new settings.
+    if supervisor_is_installed && [[ -f "$(get_supervisor_config_file "$PROJECT")" ]]; then
+      WORKER_PATH="$(get_project_field "$PROJECT" "PROJECT_PATH" 2>/dev/null || true)"
+      WORKER_PATH="${WORKER_PATH:-$SITES_DIR/$PROJECT}"
+      WORKER_PHP_BIN="$(resolve_php_binary "$(detect_project_php_version "$PROJECT")")"
+      WORKER_PHP_BIN="${WORKER_PHP_BIN:-php}"
+      require_system_access
+      create_supervisor_config "$PROJECT" "$WORKER_PATH" "$WORKER_PHP_BIN"
+      reload_supervisor
+    else
+      echo "Saved worker settings for $PROJECT. They apply when you run: laravel-dev worker-setup $PROJECT"
+    fi
+    ;;
+
+  cron)
+    CRON_ACTION="$ARG1"
+    CRON_PROJECT="$ARG2"
+    if [[ ! "$CRON_ACTION" =~ ^(enable|disable|status|log)$ || -z "$CRON_PROJECT" ]]; then
+      echo "Usage: laravel-dev cron <enable|disable|status|log> <project> [php-version]"
+      exit 1
+    fi
+    validate_project_name "$CRON_PROJECT"
+    case "$CRON_ACTION" in
+      enable)
+        CRON_PATH="$(get_project_field "$CRON_PROJECT" "PROJECT_PATH" 2>/dev/null || true)"
+        CRON_PATH="${CRON_PATH:-$SITES_DIR/$CRON_PROJECT}"
+        CRON_PHP_VERSION="${ARG3:-$(detect_project_php_version "$CRON_PROJECT")}"
+        CRON_PHP_BIN="$(resolve_php_binary "$CRON_PHP_VERSION")"
+        if [[ -z "$CRON_PHP_BIN" ]]; then
+          echo "Error: PHP $CRON_PHP_VERSION binary not found."
+          exit 1
+        fi
+        enable_project_cron "$CRON_PROJECT" "$CRON_PATH" "$CRON_PHP_BIN"
+        ;;
+      disable) disable_project_cron "$CRON_PROJECT" ;;
+      status)  status_project_cron "$CRON_PROJECT" ;;
+      log)     log_project_cron "$CRON_PROJECT" ;;
+    esac
     ;;
 
   reverb)
@@ -436,13 +553,48 @@ case "$COMMAND" in
     SERVICE_ACTION="$ARG1"
     SERVICE_UNIT="$ARG2"
     if [[ ! "$SERVICE_ACTION" =~ ^(start|stop|restart)$ \
-          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|mailpit|php[0-9.]*-fpm)$ ]]; then
-      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|mailpit|phpX.Y-fpm>"
+          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|cron|cronie|crond|mailpit|meilisearch|minio|php[0-9.]*-fpm)$ ]]; then
+      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|cron|mailpit|meilisearch|minio|phpX.Y-fpm>"
       exit 1
     fi
     require_system_access
     sudo_cmd systemctl "$SERVICE_ACTION" "$SERVICE_UNIT"
     echo "$SERVICE_UNIT: $(systemctl is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+    ;;
+
+  service-install)
+    SERVICE_NAME="$ARG1"
+    service_install "$SERVICE_NAME"
+    ;;
+
+  service-repair)
+    SERVICE_NAME="$ARG1"
+    service_repair "$SERVICE_NAME"
+    ;;
+
+  supervisor-program)
+    SP_PROJECT="$ARG1"
+    SP_PROGRAM="$ARG2"
+    SP_ACTION="$ARG3"
+    validate_project_name "$SP_PROJECT"
+    if [[ "$SP_ACTION" == "remove" ]]; then
+      remove_supervisor_program "$SP_PROJECT" "$SP_PROGRAM"
+    else
+      control_supervisor_program "$SP_PROJECT" "$SP_PROGRAM" "$SP_ACTION"
+    fi
+    ;;
+
+  supervisor-create)
+    SP_PROJECT="$ARG1"
+    SP_PROGRAM="$ARG2"
+    SP_CMD="$ARG3"
+    SP_NUM="${ARG4:-1}"
+    validate_project_name "$SP_PROJECT"
+    SP_PATH="$LARAVEL_SITES_DIR/$SP_PROJECT"
+    if [[ ! -d "$SP_PATH" ]]; then
+      SP_PATH="$(get_project_field "$SP_PROJECT" "PATH" 2>/dev/null || echo "$SP_PATH")"
+    fi
+    create_supervisor_program "$SP_PROJECT" "$SP_PATH" "$SP_PROGRAM" "$SP_CMD" "$SP_NUM"
     ;;
 
   list)
@@ -459,6 +611,134 @@ case "$COMMAND" in
 
   php-fpm-services)
     list_php_fpm_services
+    ;;
+
+  php)
+    TARGET_PHP="${ARG1:-}"
+    SUBCMD="${ARG2:-}"
+    STATE="${ARG3:-}"
+    [[ "$TARGET_PHP" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Error: invalid PHP version"; exit 1; }
+    if [[ "$SUBCMD" == "xdebug" ]]; then
+      [[ -z "$STATE" || "$STATE" =~ ^(on|off)$ ]] || { echo "Error: state must be on or off"; exit 1; }
+      if [[ -z "$STATE" ]]; then
+        php_xdebug_status "$TARGET_PHP"
+      else
+        php_xdebug_toggle "$TARGET_PHP" "$STATE"
+      fi
+    else
+      echo "Usage: laravel-dev php <version> xdebug [on|off]"
+      exit 1
+    fi
+    ;;
+
+  php-ini)
+    TARGET_PHP="${ARG1:-}"
+    KEY="${ARG2:-}"
+    VAL="${ARG3:-}"
+    if [[ -z "$TARGET_PHP" || -z "$KEY" ]]; then
+      echo "Usage: laravel-dev php-ini <version> <key> [value]"
+      exit 1
+    fi
+    # Values are written into php.ini as root: only known directives and plain values.
+    [[ "$TARGET_PHP" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Error: invalid PHP version"; exit 1; }
+    [[ "$KEY" =~ ^(memory_limit|upload_max_filesize|post_max_size|max_execution_time|max_input_time|max_input_vars|display_errors|date\.timezone)$ ]] \
+      || { echo "Error: unsupported directive '$KEY'"; exit 1; }
+    [[ -z "$VAL" || "$VAL" =~ ^[A-Za-z0-9._/+-]{1,64}$ ]] || { echo "Error: invalid value for $KEY"; exit 1; }
+    if [[ -z "$VAL" ]]; then
+      php_ini_get "$TARGET_PHP" "$KEY"
+    else
+      php_ini_set "$TARGET_PHP" "$KEY" "$VAL"
+    fi
+    ;;
+
+  php-ext)
+    TARGET_PHP="${ARG1:-}"
+    SUBCMD="${ARG2:-}"
+    EXT="${ARG3:-}"
+    if [[ "$SUBCMD" == "install" && "$TARGET_PHP" =~ ^[0-9]+\.[0-9]+$ && "$EXT" =~ ^[a-z0-9_-]+$ ]]; then
+      php_ext_install "$TARGET_PHP" "$EXT"
+    else
+      echo "Usage: laravel-dev php-ext <version> install <ext>"
+      exit 1
+    fi
+    ;;
+
+  backup-schedule)
+    TARGET="${ARG1:-}"
+    FREQ="${ARG2:-daily}"
+    RETENTION="${ARG3:-5}"
+    BTYPE="${ARG4:-full}"
+    REMOTE="${ARG5:-}"
+    if [[ -z "$TARGET" ]]; then
+      echo "Usage: laravel-dev backup-schedule <project> [daily|weekly|off] [retention] [type] [remote]"
+      exit 1
+    fi
+    validate_project_name "$TARGET"
+    if [[ "$FREQ" == "off" ]]; then
+      disable_backup_cron "$TARGET"
+    else
+      enable_backup_cron "$TARGET" "$FREQ" "$RETENTION" "$BTYPE" "$REMOTE"
+    fi
+    ;;
+
+  backup-prune)
+    TARGET="${ARG1:-}"
+    KEEP="${ARG2:-5}"
+    if [[ -z "$TARGET" ]]; then
+      echo "Usage: laravel-dev backup-prune <project> [keep=5]"
+      exit 1
+    fi
+    validate_project_name "$TARGET"
+    [[ "$KEEP" =~ ^[0-9]{1,3}$ ]] || { echo "Error: keep must be a number"; exit 1; }
+    python3 - "$BASE_DIR/ui" "$TARGET" "$KEEP" <<'PY'
+import sys
+ui_dir, target, keep = sys.argv[1:4]
+sys.path.insert(0, ui_dir)
+import sites, laravel_dev
+site = sites.find_site(target)
+res = laravel_dev.prune_backups(site["path"], keep=int(keep))
+print(f"Pruned snapshots for {target}: kept {res['kept']}, deleted {res['deleted']}.")
+PY
+    ;;
+
+  backup-run)
+    TARGET="${ARG1:-}"
+    BTYPE="${ARG2:-full}"
+    RETENTION="${ARG3:-5}"
+    REMOTE="${ARG4:-}"
+    if [[ -z "$TARGET" ]]; then
+      echo "Usage: laravel-dev backup-run <project> [type=full|db|storage] [retention=5] [remote]"
+      exit 1
+    fi
+    validate_project_name "$TARGET"
+    [[ "$BTYPE" =~ ^(full|db|storage)$ ]] || { echo "Error: type must be full, db or storage"; exit 1; }
+    [[ "$RETENTION" =~ ^[0-9]{1,3}$ ]] || { echo "Error: retention must be a number"; exit 1; }
+    [[ "$REMOTE" =~ ^[A-Za-z0-9._-]*$ ]] || { echo "Error: invalid remote server id"; exit 1; }
+    # Values go in as argv, never pasted into the Python source.
+    python3 - "$BASE_DIR/ui" "$TARGET" "$BTYPE" "$RETENTION" "$REMOTE" <<'PY'
+import sys
+ui_dir, target, btype, retention, remote = sys.argv[1:6]
+sys.path.insert(0, ui_dir)
+import sites, laravel_dev
+site = sites.find_site(target)
+print(f"Starting {btype} backup for {target}...")
+res = laravel_dev.create_backup(site["path"], backup_type=btype)
+if not res.get("ok"):
+    print(f"Error: {res.get('error')}", file=sys.stderr)
+    sys.exit(1)
+print(f"Snapshot created: {res.get('filename')} ({res.get('size_human')})")
+prune_res = laravel_dev.prune_backups(site["path"], keep=int(retention))
+print(f"Prune: kept {prune_res['kept']}, deleted {prune_res['deleted']}")
+if remote:
+    print(f"Uploading to remote {remote}...")
+    up_res = laravel_dev.upload_backup_remote(site["path"], res["filename"], remote)
+    if up_res.get("ok"):
+        print(f"Upload succeeded: {up_res.get('remote_path')}")
+    else:
+        print(f"Upload failed: {up_res.get('error')}", file=sys.stderr)
+        sys.exit(1)
+print("Backup finished successfully.")
+PY
     ;;
 
   start)
@@ -479,6 +759,133 @@ case "$COMMAND" in
       [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 && break
     done < <(list_php_fpm_services)
     sudo_cmd systemctl stop mailpit >/dev/null 2>&1 || true
+    ;;
+
+  doctor)
+    TARGET_SITE="${ARG1:-}"
+    python3 -c "
+import sys, os
+sys.path.insert(0, '$BASE_DIR/ui')
+import sites, laravel_dev
+target = '$TARGET_SITE'.strip()
+site_list = sites.list_sites()
+if target:
+    site_list = [s for s in site_list if s['name'] == target]
+if not site_list:
+    print('No matching projects found.')
+    sys.exit(1)
+for s in site_list:
+    if s.get('type') != 'laravel':
+        continue
+    print(f'=== Doctor: {s[\"name\"]} ({s[\"path\"]}) ===')
+    checks = laravel_dev.check_site_health(s['path'], s.get('php') or 'php')
+    for c in checks:
+        icon = '✓' if c['status'] == 'ok' else ('⚠' if c['status'] == 'warn' else '✗')
+        color = '\033[32m' if c['status'] == 'ok' else ('\033[33m' if c['status'] == 'warn' else '\033[31m')
+        reset = '\033[0m'
+        print(f'  {color}{icon}{reset} {c[\"name\"]}: {c[\"message\"]}')
+        if c.get('fix_label'):
+            print(f'     Suggested fix: {c[\"fix_label\"]}')
+    print()
+"
+    ;;
+
+  profiler)
+    ACTION="${ARG1:-}"
+    TARGET="${ARG2:-}"
+    if [[ -z "$ACTION" || -z "$TARGET" || ! "$ACTION" =~ ^(enable|disable|status)$ ]]; then
+      echo "Usage: laravel-dev profiler <enable|disable|status> <project>"
+      exit 1
+    fi
+    validate_project_name "$TARGET"
+    # A linked site is allowed to live outside the configured www directory.
+    # Resolve the registered path first, just like the other project commands.
+    SITE_PATH="$(get_project_field "$TARGET" "PROJECT_PATH" 2>/dev/null || true)"
+    SITE_PATH="${SITE_PATH:-$SITES_DIR/$TARGET}"
+    if [[ ! -d "$SITE_PATH" ]]; then
+      echo "Error: Project path not found: $SITE_PATH"
+      exit 1
+    fi
+    PROFILER_PATH="$BASE_DIR/php/profiler"
+    if [[ ! -d "$PROFILER_PATH" ]]; then
+      _repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+      if [[ -d "$_repo_dir/php/profiler" ]]; then
+        PROFILER_PATH="$_repo_dir/php/profiler"
+      fi
+    fi
+    case "$ACTION" in
+      status)
+        if grep -q "laravel-dev/profiler" "$SITE_PATH/composer.json" 2>/dev/null; then
+          echo "Profiler package: installed"
+        else
+          echo "Profiler package: not installed"
+        fi
+        if grep -qE '^LARAVEL_DEV_PROFILER=(true|1)' "$SITE_PATH/.env" 2>/dev/null; then
+          echo "Profiler env: enabled (LARAVEL_DEV_PROFILER=true)"
+        else
+          echo "Profiler env: disabled"
+        fi
+        ;;
+      enable)
+        if ! command -v composer >/dev/null 2>&1; then
+          echo "Error: composer is not installed."
+          exit 1
+        fi
+        # Keep copies so a failed install leaves the project exactly as it was.
+        cp "$SITE_PATH/composer.json" "$SITE_PATH/composer.json.laravel-dev.bak" 2>/dev/null || true
+        [[ -f "$SITE_PATH/composer.lock" ]] && cp "$SITE_PATH/composer.lock" "$SITE_PATH/composer.lock.laravel-dev.bak"
+        restore_composer_files() {
+          mv -f "$SITE_PATH/composer.json.laravel-dev.bak" "$SITE_PATH/composer.json" 2>/dev/null || true
+          [[ -f "$SITE_PATH/composer.lock.laravel-dev.bak" ]] && mv -f "$SITE_PATH/composer.lock.laravel-dev.bak" "$SITE_PATH/composer.lock"
+        }
+        echo "Configuring local repository for laravel-dev/profiler..."
+        if ! (cd "$SITE_PATH" && composer config repositories.laravel-dev-profiler path "$PROFILER_PATH"); then
+          restore_composer_files
+          echo "Error: could not add the profiler repository to composer.json."
+          exit 1
+        fi
+        echo "Requiring laravel-dev/profiler as dev dependency..."
+        # --no-update + a targeted update touches only the profiler entry in
+        # composer.lock instead of re-resolving every other package.
+        if ! (cd "$SITE_PATH" && composer require --dev "laravel-dev/profiler:@dev" --no-update --no-interaction \
+              && { composer update laravel-dev/profiler --minimal-changes --ignore-platform-reqs --no-interaction 2>/dev/null \
+                   || composer update laravel-dev/profiler --ignore-platform-reqs --no-interaction; }); then
+          restore_composer_files
+          (cd "$SITE_PATH" && composer install --no-interaction >/dev/null 2>&1 || true)
+          echo "Error: composer could not install the profiler. composer.json and composer.lock were restored."
+          exit 1
+        fi
+        rm -f "$SITE_PATH/composer.json.laravel-dev.bak" "$SITE_PATH/composer.lock.laravel-dev.bak"
+        echo "Note: composer.json now points at $PROFILER_PATH (a path on this machine)."
+        echo "      Don't commit that change: run 'laravel-dev profiler disable $TARGET' first, or keep it out of the commit."
+        # Ensure LARAVEL_DEV_PROFILER=true and LARAVEL_DEV_SITE in .env
+        if [[ -f "$SITE_PATH/.env" ]]; then
+          if grep -q '^LARAVEL_DEV_PROFILER=' "$SITE_PATH/.env"; then
+            sed -i 's/^LARAVEL_DEV_PROFILER=.*/LARAVEL_DEV_PROFILER=true/' "$SITE_PATH/.env"
+          else
+            echo -e "\nLARAVEL_DEV_PROFILER=true" >> "$SITE_PATH/.env"
+          fi
+          if grep -q '^LARAVEL_DEV_SITE=' "$SITE_PATH/.env"; then
+            sed -i "s/^LARAVEL_DEV_SITE=.*/LARAVEL_DEV_SITE=$TARGET/" "$SITE_PATH/.env"
+          else
+            echo -e "LARAVEL_DEV_SITE=$TARGET" >> "$SITE_PATH/.env"
+          fi
+        fi
+        echo "Laravel Dev Profiler enabled successfully for $TARGET."
+        ;;
+      disable)
+        echo "Disabling profiler in .env..."
+        if [[ -f "$SITE_PATH/.env" ]]; then
+          sed -i 's/^LARAVEL_DEV_PROFILER=.*/LARAVEL_DEV_PROFILER=false/' "$SITE_PATH/.env"
+        fi
+        echo "Removing laravel-dev/profiler from composer.json..."
+        if ! (cd "$SITE_PATH" && composer remove --dev "laravel-dev/profiler" --no-interaction); then
+          echo "Warning: composer could not remove the package; the profiler is still off through .env."
+        fi
+        (cd "$SITE_PATH" && composer config --unset repositories.laravel-dev-profiler >/dev/null 2>&1 || true)
+        echo "Laravel Dev Profiler disabled successfully for $TARGET."
+        ;;
+    esac
     ;;
 
   app|dashboard)

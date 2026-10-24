@@ -18,17 +18,17 @@
       </div>
 
       <nav class="nav">
-        <button class="nav-item active" data-view="sites"><span data-icon="globe"></span>Sites<span class="nav-count" id="nav-sites-count"></span></button>
-        <button class="nav-item" data-view="database"><span data-icon="database"></span>Database</button>
-        <button class="nav-item" data-view="servers"><span data-icon="cloud"></span>Servers<span class="nav-count" id="nav-servers-count"></span></button>
-        <button class="nav-item" data-view="services"><span data-icon="server"></span>Services</button>
-        <button class="nav-item" data-view="settings"><span data-icon="settings"></span>Settings</button>
+        <button class="nav-item active" data-view="sites"><span data-icon="globe"></span><span data-i18n="sites">Sites</span><span class="nav-count" id="nav-sites-count"></span></button>
+        <button class="nav-item" data-view="database"><span data-icon="database"></span><span data-i18n="database">Database</span></button>
+        <button class="nav-item" data-view="servers"><span data-icon="cloud"></span><span data-i18n="servers">Servers</span><span class="nav-count" id="nav-servers-count"></span></button>
+        <button class="nav-item" data-view="services"><span data-icon="server"></span><span data-i18n="services">Services</span></button>
+        <button class="nav-item" data-view="settings"><span data-icon="settings"></span><span data-i18n="settings">Settings</span></button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="mini-services" id="mini-services"></div>
         <button class="activity-btn" id="activity-toggle">
-          <span data-icon="terminal"></span>Activity
+          <span data-icon="terminal"></span><span data-i18n="activity">Activity</span>
           <span class="badge" id="activity-badge" hidden></span>
         </button>
       </div>
@@ -39,17 +39,22 @@
       <section class="view" id="view-sites">
         <header class="view-header">
           <div>
-            <h1>Sites</h1>
+            <h1 data-i18n="sites">Sites</h1>
             <p class="subtitle" id="sites-subtitle"></p>
           </div>
           <div class="header-actions">
+            <button class="palette-trigger-btn" id="btn-trigger-palette" title="Universal Command Palette (Ctrl + K)">
+              <span data-icon="search"></span>
+              <span>Palette</span>
+              <span class="kbd">Ctrl K</span>
+            </button>
             <div class="search">
               <span data-icon="search"></span>
-              <input id="site-search" type="search" placeholder="Search sites" autocomplete="off">
+              <input id="site-search" type="search" placeholder="Search sites" data-i18n-placeholder="search_sites" autocomplete="off">
               <kbd>Ctrl F</kbd>
             </div>
-            <button class="btn icon-btn" id="refresh-sites" title="Refresh (Ctrl R)"><span data-icon="refresh"></span></button>
-            <button class="btn primary" id="add-site"><span data-icon="plus"></span>Add site</button>
+            <button class="btn icon-btn" id="refresh-sites" title="Refresh (Ctrl R)" aria-label="Refresh sites"><span data-icon="refresh"></span></button>
+            <button class="btn primary" id="add-site"><span data-icon="plus"></span><span data-i18n="add_site">Add site</span></button>
           </div>
         </header>
         <div class="view-body" id="sites-body"></div>
@@ -65,17 +70,17 @@
       <section class="view" id="view-services" hidden>
         <header class="view-header">
           <div>
-            <h1>Services</h1>
-            <p class="subtitle">Everything your sites need to run.</p>
+            <h1 data-i18n="services">Services</h1>
+            <p class="subtitle" data-i18n="services_subtitle">Everything your sites need to run.</p>
           </div>
           <div class="header-actions">
-            <button class="btn" data-services="stop"><span data-icon="stop"></span>Stop all</button>
-            <button class="btn primary" data-services="start"><span data-icon="play"></span>Start all</button>
+            <button class="btn" data-services="stop"><span data-icon="stop"></span><span data-i18n="stop_all">Stop all</span></button>
+            <button class="btn primary" data-services="start"><span data-icon="play"></span><span data-i18n="start_all">Start all</span></button>
           </div>
         </header>
         <div class="view-body">
           <div class="service-grid" id="service-grid"></div>
-          <h2 class="section-title" id="php-section-title">PHP versions</h2>
+          <h2 class="section-title" id="php-section-title" data-i18n="php_versions">PHP versions</h2>
           <div class="php-list" id="php-list"></div>
         </div>
       </section>
@@ -84,17 +89,17 @@
       <section class="view" id="view-settings" hidden>
         <header class="view-header">
           <div>
-            <h1>Settings</h1>
-            <p class="subtitle" id="settings-subtitle">Saved to ~/.config/laravel-dev</p>
+            <h1 data-i18n="settings">Settings</h1>
+            <p class="subtitle" id="settings-subtitle" data-i18n="settings_subtitle">Saved to ~/.config/laravel-dev</p>
           </div>
           <div class="header-actions">
-            <button class="btn primary" id="save-settings"><span data-icon="check"></span>Save</button>
+            <button class="btn primary" id="save-settings"><span data-icon="check"></span><span data-i18n="save">Save</span></button>
           </div>
         </header>
         <div class="view-body">
           <form id="settings-form" class="settings" autocomplete="off">
             <div class="card">
-              <h3>General</h3>
+              <h3 data-i18n="general">General</h3>
               <label class="row">
                 <span><b>www folder</b><small>Your projects live here: new ones are created in it, linked ones can be moved or copied into it, and projects inside it show up automatically. <code>/var/www</code> works too.</small></span>
                 <span class="input-group">
@@ -118,6 +123,13 @@
                   <option value="dark">Dark</option>
                 </select>
               </label>
+              <label class="row">
+                <span><b data-i18n="language">Language / اللغة</b><small data-i18n="language_desc">Interface language and text direction</small></span>
+                <select name="language" id="settings-language">
+                  <option value="en">English (LTR)</option>
+                  <option value="ar">العربية (RTL)</option>
+                </select>
+              </label>
               <label class="row" id="tray-row">
                 <span><b>Keep running in the tray</b><small>Closing the window hides it; quit from the tray icon.</small></span>
                 <input type="checkbox" class="switch" name="close_to_tray" data-pref>
@@ -126,6 +138,51 @@
                 <span><b>Launch at login</b><small>Starts quietly in the tray.</small></span>
                 <input type="checkbox" class="switch" name="autostart" data-pref>
               </label>
+            </div>
+
+            <div class="card">
+              <h3>Desktop Notifications</h3>
+              <p class="muted">Get alerted when critical events occur across your local Laravel sites.</p>
+              <label class="row">
+                <span><b>Queue Worker Failures</b><small>Notify immediately when a queue job fails.</small></span>
+                <input type="checkbox" class="switch" name="notify_failed_jobs" data-pref>
+              </label>
+              <label class="row">
+                <span><b>Application Errors</b><small>Notify when new errors or exceptions are logged in laravel.log.</small></span>
+                <input type="checkbox" class="switch" name="notify_log_errors" data-pref>
+              </label>
+              <label class="row">
+                <span><b>Mailpit Messages</b><small>Notify when new emails are intercepted by Mailpit.</small></span>
+                <input type="checkbox" class="switch" name="notify_mail" data-pref>
+              </label>
+              <label class="row">
+                <span><b>Background Tasks</b><small>Notify when long-running tasks or backups complete or fail.</small></span>
+                <input type="checkbox" class="switch" name="notify_task_fail" data-pref>
+              </label>
+            </div>
+
+            <div class="card" id="vault-settings-card"></div>
+
+            <div class="card" id="updates-settings-card">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                <h3 style="margin:0"><span data-icon="refresh"></span>Software Updates</h3>
+                <button type="button" class="btn sm ghost" id="btn-check-updates"><span data-icon="refresh"></span>Check for updates</button>
+              </div>
+              <div id="updates-card-body">
+                <p class="muted sm" style="margin:0">Checking version status…</p>
+              </div>
+            </div>
+
+            <div class="card" id="backup-config-settings-card">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                <h3 style="margin:0"><span data-icon="settings"></span>Configuration &amp; Portable Backup</h3>
+              </div>
+              <p class="muted sm" style="margin:0 0 12px">Export your sites configuration, remote server profiles, and preferences into a portable JSON file to easily migrate or share your setup.</p>
+              <div class="btn-row">
+                <button type="button" class="btn sm" id="btn-settings-export"><span data-icon="download"></span>Export Settings</button>
+                <button type="button" class="btn sm ghost" id="btn-settings-import"><span data-icon="upload"></span>Import Settings</button>
+                <input type="file" id="settings-import-file" accept=".json" style="display:none">
+              </div>
             </div>
 
             <div class="card">
@@ -152,15 +209,14 @@
     </main>
   </div>
 
-  <!-- Site drawer -->
-  <div class="scrim" id="drawer-scrim" hidden></div>
-  <aside class="drawer" id="site-drawer" aria-hidden="true"></aside>
+  <!-- Full site workspace (the legacy id keeps existing tool modules compatible). -->
+  <section class="drawer" id="site-drawer" aria-label="Site workspace" aria-hidden="true"></section>
 
   <!-- Activity panel -->
   <section class="activity" id="activity" aria-hidden="true">
     <header class="activity-header">
       <h3><span data-icon="terminal"></span>Activity</h3>
-      <button class="btn icon-btn ghost" id="activity-close" title="Close"><span data-icon="x"></span></button>
+      <button class="btn icon-btn ghost" id="activity-close" title="Close" aria-label="Close activity panel"><span data-icon="x"></span></button>
     </header>
     <div class="activity-body">
       <ul class="task-list" id="task-list"></ul>
@@ -174,9 +230,14 @@
   <div class="modal-root" id="modal-root" hidden></div>
   <div class="toasts" id="toasts"></div>
 
+  <script src="i18n.js"></script>
+  <script src="qrcode.js"></script>
   <script src="app.js"></script>
   <script src="env.js"></script>
+  <script src="inspector.js"></script>
+  <script src="laravel_dev.js"></script>
   <script src="database.js"></script>
   <script src="servers.js"></script>
+  <script src="productivity.js"></script>
 </body>
 </html>

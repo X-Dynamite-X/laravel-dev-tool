@@ -107,3 +107,121 @@ get_php_socket() {
 
   echo "/run/php/php${version}-fpm.sock"
 }
+
+php_fpm_unit() {
+  local version="$1"
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl list-unit-files --type=service 2>/dev/null | grep -q "php${version}-fpm\.service"; then
+      echo "php${version}-fpm"
+      return 0
+    elif systemctl list-unit-files --type=service 2>/dev/null | grep -q "php-fpm\.service"; then
+      echo "php-fpm"
+      return 0
+    fi
+  fi
+  echo "php${version}-fpm"
+}
+
+restart_php_fpm() {
+  local version="$1"
+  local unit
+  unit="$(php_fpm_unit "$version")"
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo_cmd systemctl restart "$unit" >/dev/null 2>&1 || sudo_cmd service "$unit" restart >/dev/null 2>&1 || true
+  fi
+}
+
+php_xdebug_status() {
+  local version="$1"
+  local bin="php${version}"
+  command -v "$bin" >/dev/null 2>&1 || bin="php"
+  if "$bin" -m 2>/dev/null | grep -qi "xdebug"; then
+    echo "on"
+  else
+    echo "off"
+  fi
+}
+
+php_xdebug_toggle() {
+  local version="$1"
+  local state="$2" # on | off
+  require_system_access
+
+  if command -v phpenmod >/dev/null 2>&1 && command -v phpdismod >/dev/null 2>&1; then
+    if [[ "$state" == "on" ]]; then
+      sudo_cmd phpenmod -v "$version" xdebug || true
+    else
+      sudo_cmd phpdismod -v "$version" xdebug || true
+    fi
+  else
+    local inis=(
+      "/etc/php/${version}/mods-available/xdebug.ini"
+      "/etc/php/${version}/conf.d/xdebug.ini"
+    )
+    local extra
+    for extra in /etc/php.d/*xdebug.ini /etc/php/conf.d/*xdebug.ini; do  # Fedora / Arch
+      inis+=("$extra")
+    done
+    for f in "${inis[@]}"; do
+      if [[ -f "$f" ]]; then
+        if [[ "$state" == "on" ]]; then
+          sudo_cmd sed -i 's/^;zend_extension/zend_extension/' "$f"
+        else
+          sudo_cmd sed -i 's/^zend_extension/;zend_extension/' "$f"
+        fi
+      fi
+    done
+  fi
+  restart_php_fpm "$version"
+  echo "Xdebug is now $state for PHP $version"
+}
+
+php_ini_get() {
+  local version="$1"
+  local key="$2"
+  local bin="php${version}"
+  command -v "$bin" >/dev/null 2>&1 || bin="php"
+  "$bin" -r "echo ini_get('$key');" 2>/dev/null || true
+}
+
+php_ini_set() {
+  local version="$1"
+  local key="$2"
+  local value="$3"
+  require_system_access
+
+  local targets=(
+    "/etc/php/${version}/fpm/conf.d/99-laravel-dev.ini"
+    "/etc/php/${version}/cli/conf.d/99-laravel-dev.ini"
+  )
+  for t in "${targets[@]}"; do
+    local dir="${t%/*}"
+    if [[ -d "$dir" ]]; then
+      sudo_cmd mkdir -p "$dir"
+      if sudo_cmd grep -qE "^${key}\s*=" "$t" 2>/dev/null; then
+        sudo_cmd sed -i "s|^${key}\s*=.*|${key} = ${value}|" "$t"
+      else
+        echo "${key} = ${value}" | sudo_cmd tee -a "$t" >/dev/null
+      fi
+    fi
+  done
+  restart_php_fpm "$version"
+  echo "Updated $key = $value for PHP $version"
+}
+
+php_ext_install() {
+  local version="$1"
+  local ext="$2"
+  require_system_access
+
+  if command -v apt-get >/dev/null 2>&1; then
+    sudo_cmd apt-get update -qq
+    sudo_cmd apt-get install -y "php${version}-${ext}" || sudo_cmd apt-get install -y "php-${ext}"
+  elif command -v dnf >/dev/null 2>&1; then
+    sudo_cmd dnf install -y "php-${ext}" || sudo_cmd dnf install -y "php${version}-${ext}"
+  elif command -v pacman >/dev/null 2>&1; then
+    sudo_cmd pacman -S --noconfirm "php-${ext}"
+  fi
+  restart_php_fpm "$version"
+  echo "Installed extension $ext for PHP $version"
+}

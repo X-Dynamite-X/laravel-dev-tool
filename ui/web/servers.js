@@ -767,6 +767,10 @@ const Servers = (() => {
   }
 
   return {
+    closeSite() {
+      S.site = null;
+      clearInterval(logTimer);
+    },
     async show() {
       if (!S.loaded) await loadList();
       render();

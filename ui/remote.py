@@ -685,7 +685,7 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
         server = self.get(p.get("server", ""))
         label = server["name"]
         path = (p.get("path") or "").strip()
-        if action in ("remote-deploy", "remote-git", "remote-composer", "remote-artisan", "remote-maintenance"):
+        if action in ("remote-deploy", "remote-rollback", "remote-git", "remote-composer", "remote-artisan", "remote-maintenance"):
             if not path.startswith("/"):
                 raise RemoteError("Invalid project path")
         php = (p.get("php") or "").strip()
@@ -703,13 +703,41 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
             return self._app_task(server, action, kind, path, p)
 
         if action == "remote-deploy":
-            script = prelude + (
-                'if [ -d .git ]; then run git pull --ff-only; fi; '
+            down = bool(p.get("down"))
+            maint_enter = 'trap \'run "$PHP" artisan up || true\' EXIT ERR; run "$PHP" artisan down --retry=60; ' if down else ""
+            maint_exit = 'run "$PHP" artisan up; trap - EXIT ERR; ' if down else ""
+            script = prelude + maint_enter + (
+                'if [ -d .git ]; then '
+                '  git rev-parse HEAD > .ld-last-deploy 2>/dev/null || true; '
+                '  run git pull --ff-only; '
+                'fi; '
                 '[ -n "$COMPOSER" ] && run "$PHP" "$COMPOSER" install --no-dev --optimize-autoloader; '
-                'run "$PHP" artisan migrate --force; run "$PHP" artisan optimize; '
-                'run "$PHP" artisan queue:restart; echo; echo "Deployed."'
-            )
+                'run "$PHP" artisan migrate --force; '
+                'run "$PHP" artisan optimize; '
+                'run "$PHP" artisan queue:restart; '
+            ) + maint_exit + 'echo; echo "Deployed successfully."'
             return f"Deploy {name} · {label}", self.command(server, script, path, php, login=True), self.env(), None
+
+        if action == "remote-rollback":
+            down = bool(p.get("down"))
+            rollback_mig = bool(p.get("rollback_migration"))
+            maint_enter = 'trap \'run "$PHP" artisan up || true\' EXIT ERR; run "$PHP" artisan down --retry=60; ' if down else ""
+            maint_exit = 'run "$PHP" artisan up; trap - EXIT ERR; ' if down else ""
+            mig_cmd = 'run "$PHP" artisan migrate:rollback --force || true; ' if rollback_mig else ""
+            script = prelude + (
+                'if [ ! -f .ld-last-deploy ]; then echo "No previous deployment found (.ld-last-deploy missing)"; exit 1; fi; '
+                'OLD_COMMIT=$(cat .ld-last-deploy | tr -d "\\r\\n"); '
+                'if [ -z "$OLD_COMMIT" ]; then echo "Empty commit hash in .ld-last-deploy"; exit 1; fi; '
+                'CURRENT_HEAD=$(git rev-parse HEAD 2>/dev/null || true); '
+                'echo "Rolling back to previous commit: $OLD_COMMIT"; '
+            ) + maint_enter + mig_cmd + (
+                'run git reset --hard "$OLD_COMMIT"; '
+                '[ -n "$CURRENT_HEAD" ] && echo "$CURRENT_HEAD" > .ld-last-deploy; '
+                '[ -n "$COMPOSER" ] && run "$PHP" "$COMPOSER" install --no-dev --optimize-autoloader; '
+                'run "$PHP" artisan optimize; '
+                'run "$PHP" artisan queue:restart; '
+            ) + maint_exit + 'echo; echo "Rollback complete."'
+            return f"Rollback {name} · {label}", self.command(server, script, path, php, login=True), self.env(), None
 
         if action == "remote-git":
             op = p.get("op")

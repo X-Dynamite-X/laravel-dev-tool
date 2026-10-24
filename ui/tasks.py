@@ -6,6 +6,7 @@ commands run on a pseudo-terminal so sudo can cache its credentials for the
 whole command and tools print progress the way they do in a shell.
 """
 
+import inspect
 import os
 import re
 import subprocess
@@ -81,7 +82,15 @@ class TaskRunner:
                 break
             try:
                 if step[0] == "py":
-                    step[1](lambda text: self._out(task, text))
+                    try:
+                        sig = inspect.signature(step[1])
+                        has_cancel = len(sig.parameters) >= 2
+                    except Exception:
+                        has_cancel = False
+                    if has_cancel:
+                        step[1](lambda text: self._out(task, text), lambda: task.status == "cancelled")
+                    else:
+                        step[1](lambda text: self._out(task, text))
                     code = 0
                 else:
                     _, argv, cwd, env_extra, stdin_data = (*step, None, None, None, None)[:5]
@@ -100,6 +109,11 @@ class TaskRunner:
         task.code = code
         if task.status == "running":
             task.status = "success" if code == 0 else "error"
+        if getattr(task, "on_done", None):
+            try:
+                task.on_done(task)
+            except Exception:
+                pass
         self.post(self.emit, {"type": "task", "task": task.summary(), "done": True})
 
     def _env(self, env_extra):

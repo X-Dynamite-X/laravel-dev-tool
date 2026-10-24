@@ -10,6 +10,7 @@ load_config() {
   DB_USER="root"
   DB_PASSWORD=""
   DB_TYPE="mysql"
+  AUTO_QUEUE_WORKER="0"
 
   # System-level defaults (installed with the app).
   local config_file="$BASE_DIR/config/config.env"

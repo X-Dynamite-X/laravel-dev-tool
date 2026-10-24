@@ -9,6 +9,7 @@ Two modes:
             localhost port (php artisan serve, npm run dev, manage.py runserver).
 """
 
+import datetime
 import json
 import os
 import re
@@ -16,7 +17,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import apps
@@ -41,15 +44,18 @@ NEW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 REPO_RE = re.compile(r"^(https?://|ssh://|git@)\S+$")
-UNIT_RE = re.compile(r"^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|mailpit|php[0-9.]*-fpm)$")
+UNIT_RE = re.compile(r"^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|cron|cronie|crond|mailpit|meilisearch|minio|php[0-9.]*-fpm)$")
 PLACEMENTS = ("keep", "move", "copy", "symlink")
 
 SERVICES = [
     (("nginx",), "Nginx", "Web server"),
     (("mysql", "mariadb"), "Database", "MySQL / MariaDB"),
-    (("redis-server", "redis"), "Redis", "Cache & queues"),
+    (("redis-server", "redis"), "Redis", "Cache & queues (:6379)"),
     (("supervisor", "supervisord"), "Supervisor", "Queue workers"),
+    (("cron", "cronie", "crond"), "Cron", "Laravel scheduler"),
     (("mailpit",), "Mailpit", "Email testing (SMTP :1025, Web UI :8025)"),
+    (("meilisearch",), "Meilisearch", "Full-text search engine (:7700)"),
+    (("minio",), "MinIO", "Object storage (API :9000, Console :9001)"),
 ]
 TOOLS = [  # what portable mode needs on PATH
     ("php", "PHP", ("-r", "echo PHP_VERSION;")), ("composer", "Composer", ("--version",)),
@@ -58,7 +64,16 @@ TOOLS = [  # what portable mode needs on PATH
     ("mysql", "MySQL client", ("--version",)),
 ]
 
-DEFAULT_PREFS = {"editor": "", "theme": "system", "close_to_tray": True, "default_php": ""}
+DEFAULT_PREFS = {
+    "editor": "",
+    "theme": "system",
+    "close_to_tray": True,
+    "default_php": "",
+    "notify_failed_jobs": True,
+    "notify_log_errors": True,
+    "notify_mail": True,
+    "notify_task_fail": True,
+}
 
 PROCESSES = apps.AppProcesses(CONFIG_DIR / "runtime")
 
@@ -198,6 +213,43 @@ def php_binary(version):
     return shutil.which("php") or "php"
 
 
+def php_config_info(version: str) -> dict:
+    """Read xdebug status and key php.ini directives for a given PHP version."""
+    bin_name = f"php{version}"
+    php_path = shutil.which(bin_name) or shutil.which("php") or "php"
+
+    script = """
+    $xdebug = extension_loaded('xdebug');
+    $exts = get_loaded_extensions();
+    sort($exts);
+    echo json_encode([
+        'xdebug' => $xdebug,
+        'memory_limit' => ini_get('memory_limit') ?: '128M',
+        'upload_max_filesize' => ini_get('upload_max_filesize') ?: '2M',
+        'max_execution_time' => ini_get('max_execution_time') ?: '30',
+        'post_max_size' => ini_get('post_max_size') ?: '8M',
+        'extensions' => $exts,
+    ]);
+    """
+    try:
+        proc = subprocess.run([php_path, "-r", script], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            data["version"] = version
+            return data
+    except Exception:
+        pass
+    return {
+        "version": version,
+        "xdebug": False,
+        "memory_limit": "128M",
+        "upload_max_filesize": "2M",
+        "max_execution_time": "30",
+        "post_max_size": "8M",
+        "extensions": [],
+    }
+
+
 def nginx_sites():
     """Index every nginx site config by file name, server_name and project root,
     so sites created before the registry existed are still recognised."""
@@ -301,7 +353,154 @@ def running_workers():
     if not MANAGED:
         return []
     code, out = run_quiet(["ps", "-eo", "args"])
-    return [line for line in out.splitlines() if "artisan queue:work" in line] if code == 0 else []
+    return [line for line in out.splitlines() if "artisan queue:work" in line or "artisan horizon" in line] if code == 0 else []
+
+
+def worker_running(path, workers):
+    return any(f"{path}/artisan queue:work" in line or line.endswith(f"{path}/artisan horizon") for line in workers)
+
+
+# Same defaults as get_queue_config in core/SupervisorManager.sh.
+WORKER_DEFAULTS = {"queues": "default", "processes": "1", "tries": "3", "timeout": "90", "sleep": "3"}
+WORKER_KEYS = {"mode": "QUEUE_WORKER_MODE", "queues": "QUEUE_WORKER_QUEUES", "processes": "QUEUE_WORKER_NUMPROCS",
+               "tries": "QUEUE_WORKER_TRIES", "timeout": "QUEUE_WORKER_TIMEOUT", "sleep": "QUEUE_WORKER_SLEEP"}
+LOG_DIR = HOME / ".local" / "log" / "laravel-dev"
+CRON_MARKER = "# laravel-dev:"
+
+
+def worker_settings(name, path):
+    record = parse_env_file(REGISTRY_DIR / f"{name}.env")
+    settings = {key: record.get(env_key) or WORKER_DEFAULTS.get(key, "") for key, env_key in WORKER_KEYS.items()}
+    try:
+        has_horizon = "laravel/horizon" in (Path(path) / "composer.json").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        has_horizon = False
+    settings["has_horizon"] = has_horizon
+    settings["effective_mode"] = settings["mode"] or ("horizon" if has_horizon else "queue")
+    return settings
+
+
+def scheduler_status(name):
+    """Whether the user's crontab runs this project's schedule:run (see core/CronManager.sh)."""
+    if not MANAGED or not shutil.which("crontab"):
+        return {"installed": False, "enabled": False, "service": "missing"}
+    _code, out = run_quiet(["crontab", "-l"])
+    enabled = any(line.rstrip().endswith(f"{CRON_MARKER}{name}") for line in out.splitlines())
+    service, service_unit = "missing", "cron"
+    for unit in ("cron", "cronie", "crond"):
+        _code, state = run_quiet(["systemctl", "is-active", unit])
+        if state in ("active", "inactive", "failed"):
+            service, service_unit = state, unit
+            if state == "active":
+                break
+    return {"installed": True, "enabled": enabled, "service": service, "unit": service_unit}
+
+
+def crontab_active_sites() -> set[str]:
+    """Read crontab once for the whole sites list to check active schedule:run jobs."""
+    if not MANAGED or not shutil.which("crontab"):
+        return set()
+    code, out = run_quiet(["crontab", "-l"])
+    if code != 0:
+        return set()
+    active = set()
+    for line in out.splitlines():
+        if CRON_MARKER in line:
+            parts = line.split(CRON_MARKER, 1)
+            if len(parts) == 2 and parts[1].strip():
+                active.add(parts[1].strip())
+    return active
+
+
+def configured_worker_sites() -> set[str]:
+    """Check supervisor configurations once for all sites."""
+    conf_dir = Path("/etc/supervisor/conf.d")
+    if not conf_dir.is_dir():
+        return set()
+    try:
+        return {p.name.removeprefix("laravel-dev-").removesuffix(".conf")
+                for p in conf_dir.glob("laravel-dev-*.conf")}
+    except OSError:
+        return set()
+
+
+def log_errors_today(path: Path) -> int:
+    """Fast check for error count in today's Laravel log (reading at most last 128KB)."""
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    log_dir = path / "storage" / "logs"
+    if not log_dir.is_dir():
+        return 0
+    daily_file = log_dir / f"laravel-{today_str}.log"
+    target_file = daily_file if daily_file.is_file() else (log_dir / "laravel.log")
+    if not target_file.is_file():
+        return 0
+    try:
+        size = target_file.stat().st_size
+        if size == 0:
+            return 0
+        read_bytes = min(size, 128 * 1024)
+        with open(target_file, "rb") as f:
+            if size > read_bytes:
+                f.seek(size - read_bytes)
+            chunk = f.read(read_bytes).decode("utf-8", errors="replace")
+        count = 0
+        for line in chunk.splitlines():
+            if line.startswith(f"[{today_str}") and any(lvl in line for lvl in (".ERROR:", ".CRITICAL:", ".ALERT:", ".EMERGENCY:")):
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
+def nginx_perf_chip(site_name: str) -> dict | None:
+    """Fast check for recent Nginx p95 latency and 5xx errors from /var/log/nginx/laravel-dev/<name>.json."""
+    log_file = Path(f"/var/log/nginx/laravel-dev/{site_name}.json")
+    if not log_file.is_file():
+        return None
+    try:
+        size = log_file.stat().st_size
+        if size == 0:
+            return None
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            if size > 16384:
+                f.seek(size - 16384)
+                f.readline()
+            lines = f.readlines()
+        durations = []
+        errors_5xx = 0
+        for line in reversed(lines[-50:]):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                data = json.loads(line)
+                rt = float(data.get("rt") or 0.0) * 1000.0
+                durations.append(rt)
+                if int(data.get("s") or 200) >= 500:
+                    errors_5xx += 1
+            except Exception:
+                continue
+        if not durations:
+            return None
+        durations.sort()
+        idx = int(len(durations) * 0.95)
+        p95 = round(durations[min(idx, len(durations) - 1)], 1)
+        return {"p95": p95, "errors_5xx": errors_5xx}
+    except Exception:
+        return None
+
+
+def log_tail(path):
+    text = tail_file(path)
+    return {"exists": text is not None, "text": text or ""}
+
+
+def worker_log(name):
+    return log_tail(LOG_DIR / f"laravel-dev-{name}.log")
+
+
+def scheduler_log(name):
+    return log_tail(LOG_DIR / f"laravel-dev-{name}-schedule.log")
 
 
 # ── registry ─────────────────────────────────────────────────────────────────
@@ -347,6 +546,8 @@ def list_sites():
     workers = running_workers()
     reverb_map = find_reverb_processes()
     nginx = nginx_sites()
+    cron_sites = crontab_active_sites()
+    configured_workers = configured_worker_sites()
     sites = []
     known_paths = set()
 
@@ -359,8 +560,12 @@ def list_sites():
         conf = nginx_lookup(nginx, name, domain, path) or {}
         raw_type = record.get("PROJECT_TYPE") or "laravel"
         kind = raw_type if raw_type in ("laravel", *apps.APP_TYPES) else "node"  # e.g. nest, express
-        site = site_entry(name, path, domain, True, workers, conf.get("php", ""), kind, bool(conf.get("ssl")), reverb_map)
+        site = site_entry(name, path, domain, True, workers, conf.get("php", ""), kind, bool(conf.get("ssl")),
+                          reverb_map, cron_sites=cron_sites, configured_workers=configured_workers)
         site["type_label"] = apps.TYPE_LABELS.get(raw_type, raw_type.capitalize())
+        aliases_raw = record.get("ALIASES") or record.get("PROJECT_ALIASES") or ""
+        site["aliases"] = [a.strip() for a in aliases_raw.replace(",", " ").split() if a.strip()]
+        site["wildcard"] = record.get("WILDCARD", "1") != "0"
         if site["process"]:
             site.update(app_state(name, path, site["type"], record))
             if not MANAGED:
@@ -382,7 +587,7 @@ def list_sites():
             conf = nginx_lookup(nginx, child.name, f"{child.name.lower()}.test", str(child)) if kind == "laravel" and MANAGED else None
             domain = conf["domain"] if conf and conf["domain"] else f"{child.name.lower()}.test"
             site = site_entry(child.name, str(child), domain, bool(conf), workers, (conf or {}).get("php", ""), kind,
-                              bool((conf or {}).get("ssl")), reverb_map)
+                              bool((conf or {}).get("ssl")), reverb_map, cron_sites=cron_sites, configured_workers=configured_workers)
             if not MANAGED:
                 site["domain"] = child.name
             sites.append(site)
@@ -391,10 +596,16 @@ def list_sites():
     return sites
 
 
-def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=False, reverb_map=None):
+def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=False, reverb_map=None,
+               cron_sites=None, configured_workers=None):
     exists = Path(path).is_dir()
     scheme = "https" if ssl else "http"
     reverb = reverb_info(path, reverb_map or {}) if kind == "laravel" and exists else None
+    worker_on = worker_running(path, workers)
+    worker_cfg = (name in configured_workers) if configured_workers is not None else (MANAGED and Path(f"/etc/supervisor/conf.d/laravel-dev-{name}.conf").exists())
+    cron_on = (name in cron_sites) if cron_sites is not None else False
+    err_count = log_errors_today(Path(path)) if (kind == "laravel" and exists) else 0
+
     return {
         "type": kind,
         "type_label": apps.TYPE_LABELS.get(kind, kind.capitalize()),
@@ -408,11 +619,17 @@ def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=
         "exists": exists,
         "php": php,
         "branch": git_branch(path) if exists else "",
-        "worker": any(f"{path}/artisan queue:work" in line for line in workers),
+        "worker": worker_on,
+        "worker_configured": worker_cfg,
+        "cron": cron_on,
+        "log_errors_today": err_count,
+        "perf": nginx_perf_chip(name) if exists else None,
         "reverb": reverb,
         # Runs its own server process (start/stop in the UI) instead of nginx + php-fpm.
         "process": kind != "laravel" or not MANAGED,
         "in_www": os.path.realpath(os.path.dirname(os.path.abspath(path))) == os.path.realpath(sites_dir()),
+        "aliases": [],
+        "wildcard": True,
     }
 
 
@@ -441,14 +658,29 @@ def site_details(name):
     path = Path(site["path"])
     details = dict(site)
     details["laravel"] = ""
+    packages_installed = set()
     try:
-        lock = json.loads((path / "composer.lock").read_text())
-        for package in lock.get("packages", []):
+        lock = json.loads((path / "composer.lock").read_text(encoding="utf-8", errors="replace"))
+        for package in lock.get("packages", []) + lock.get("packages-dev", []):
             if package.get("name") == "laravel/framework":
                 details["laravel"] = package.get("version", "").lstrip("v")
-                break
+            packages_installed.add(package.get("name"))
     except (OSError, ValueError):
         pass
+
+    if not packages_installed and (path / "composer.json").is_file():
+        try:
+            cj = json.loads((path / "composer.json").read_text(encoding="utf-8", errors="replace"))
+            packages_installed.update((cj.get("require") or {}).keys())
+            packages_installed.update((cj.get("require-dev") or {}).keys())
+        except Exception:
+            pass
+
+    details["dev_tools"] = {
+        "horizon": "laravel/horizon" in packages_installed,
+        "telescope": "laravel/telescope" in packages_installed,
+        "pulse": "laravel/pulse" in packages_installed,
+    }
 
     if site["type"] != "laravel":
         details["scripts"] = apps.scripts(path) if site["type"] != "django" else {}
@@ -459,6 +691,9 @@ def site_details(name):
     if site["process"]:
         details["default_commands"] = {m: apps.default_command(site["type"], m, path) for m in ("dev", "prod")}
     details["worker_configured"] = MANAGED and Path(f"/etc/supervisor/conf.d/laravel-dev-{name}.conf").exists()
+    if site["type"] == "laravel":
+        details["worker_settings"] = worker_settings(name, path)
+        details["scheduler"] = scheduler_status(name)
     details["reverb"] = reverb_info(path, find_reverb_processes()) if site["type"] == "laravel" else None
     details["has_env"] = (path / ".env").is_file()
     details["git"] = None
@@ -479,6 +714,60 @@ def site_details(name):
     return details
 
 
+def git_extended_info(site_name: str) -> dict:
+    site = find_site(site_name)
+    path = Path(site["path"])
+    if not (path / ".git").exists():
+        return {"is_git": False, "branch": "", "branches": [], "files": [], "stashes": []}
+
+    code, out = run_quiet(["git", "-C", str(path), "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])
+    branches = []
+    for ref in (out.splitlines() if code == 0 else []):
+        if ref.startswith("refs/remotes/") and ref.endswith("/HEAD"):
+            continue  # origin/HEAD shortens to a bare "origin", which is not a branch
+        branches.append(ref.removeprefix("refs/heads/").removeprefix("refs/remotes/"))
+
+    code, curr = run_quiet(["git", "-C", str(path), "branch", "--show-current"])
+    current_branch = curr.strip() if code == 0 else ""
+
+    code, out = run_quiet(["git", "-C", str(path), "status", "--porcelain=v1"])
+    files = []
+    if code == 0 and out:
+        for line in out.splitlines():
+            if len(line) >= 4:
+                status = line[:2].strip()
+                fname = line[3:].strip()
+                files.append({"status": status, "file": fname})
+
+    code, out = run_quiet(["git", "-C", str(path), "stash", "list"])
+    stashes = [s.strip() for s in out.splitlines() if s.strip()] if code == 0 else []
+
+    return {
+        "is_git": True,
+        "branch": current_branch,
+        "branches": branches,
+        "files": files,
+        "stashes": stashes,
+    }
+
+
+def git_file_diff(site_name: str, file_path: str = "") -> dict:
+    site = find_site(site_name)
+    path = Path(site["path"])
+    cmd = ["git", "-C", str(path), "diff", "HEAD"]
+    if file_path:
+        cmd.extend(["--", file_path])
+    code, out = run_quiet(cmd)
+    if not out and file_path:
+        f = path / file_path
+        if f.is_file():
+            try:
+                out = f.read_text(encoding="utf-8", errors="replace")[:10000]
+            except Exception:
+                pass
+    return {"diff": out}
+
+
 def list_services():
     if not MANAGED:
         return []
@@ -486,20 +775,99 @@ def list_services():
     units = {line.split()[0].removesuffix(".service") for line in out.splitlines() if line.strip()} if code == 0 else set()
 
     rows = []
+    installed_units = []
     for candidates, label, description in SERVICES:
         unit = next((u for u in candidates if u in units), None)
         if unit:
-            rows.append({"unit": unit, "label": label, "description": description, "kind": "core" if label in ("Nginx", "Database") else "extra"})
+            row = {"unit": unit, "label": label, "description": description, "kind": "core" if label in ("Nginx", "Database") else "extra", "installed": True}
+            rows.append(row)
+            installed_units.append(row)
+        elif label in ("Mailpit", "Redis", "Meilisearch", "MinIO"):
+            rows.append({"unit": candidates[0], "label": label, "description": description, "kind": "extra", "status": "not_installed", "installed": False})
+
     for unit in sorted(u for u in units if re.fullmatch(r"php[0-9.]*-fpm", u)):
         version = unit.removeprefix("php").removesuffix("-fpm") or "default"
-        rows.append({"unit": unit, "label": f"PHP {version} FPM", "description": "PHP FastCGI", "kind": "core"})
+        row = {"unit": unit, "label": f"PHP {version} FPM", "description": "PHP FastCGI", "kind": "core", "installed": True}
+        rows.append(row)
+        installed_units.append(row)
 
-    if rows:
-        code, out = run_quiet(["systemctl", "is-active", *[row["unit"] for row in rows]])
+    if installed_units:
+        code, out = run_quiet(["systemctl", "is-active", *[row["unit"] for row in installed_units]])
         states = out.splitlines()
-        for index, row in enumerate(rows):
+        for index, row in enumerate(installed_units):
             row["status"] = states[index].strip() if index < len(states) else "unknown"
     return rows
+
+
+def list_supervisor_programs(site_name: str) -> list[dict]:
+    """Scan supervisor config files for this project and report status."""
+    conf_dir = Path("/etc/supervisor/conf.d")
+    if not conf_dir.is_dir() or not MANAGED:
+        return []
+
+    # supervisorctl needs root (the socket is 0700 root) and fails for the desktop user;
+    # then fall back to matching each program's command line in the process list.
+    code, out = run_quiet(["supervisorctl", "status"])
+    status_map = {}
+    if code in (0, 3):  # 3 = some programs not running
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                group = parts[0].split(":")[0]
+                if status_map.get(group) != "running":
+                    status_map[group] = parts[1].lower()
+    _ps_code, ps_out = run_quiet(["ps", "-eo", "args"])
+    processes = ps_out.splitlines()
+
+    other_sites = {f.stem for f in REGISTRY_DIR.glob("*.env")} - {site_name}
+    programs = []
+    for conf_file in conf_dir.glob(f"laravel-dev-{site_name}*.conf"):
+        fname = conf_file.name
+        stem = fname.removeprefix("laravel-dev-").removesuffix(".conf")
+        if stem != site_name and (not stem.startswith(f"{site_name}-") or stem in other_sites):
+            continue  # another project's program, e.g. "back-end" when looking at "back"
+        prog_name = "worker"
+        if fname != f"laravel-dev-{site_name}.conf":
+            prog_name = fname.removeprefix(f"laravel-dev-{site_name}-").removesuffix(".conf")
+
+        command = ""
+        user = ""
+        numprocs = 1
+        try:
+            content = conf_file.read_text(encoding="utf-8", errors="replace")
+            for line in content.splitlines():
+                if line.strip().startswith("command="):
+                    command = line.strip().split("=", 1)[1]
+                elif line.strip().startswith("user="):
+                    user = line.strip().split("=", 1)[1].strip()
+                elif line.strip().startswith("numprocs="):
+                    try:
+                        numprocs = int(line.strip().split("=", 1)[1])
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+
+        supervisor_tag = f"laravel-dev-{site_name}" if prog_name == "worker" else f"laravel-dev-{site_name}-{prog_name}"
+        if status_map:
+            status = status_map.get(supervisor_tag, "stopped")
+        else:
+            status = "running" if command and any(line.strip() == command.strip() for line in processes) else "stopped"
+
+        programs.append({
+            "name": prog_name,
+            "tag": supervisor_tag,
+            "command": command,
+            "user": user,
+            "is_root": user == "root",
+            "numprocs": numprocs,
+            "status": status,
+            "is_worker": prog_name == "worker",
+            "log": f"laravel-dev-{site_name}.log" if prog_name == "worker" else f"laravel-dev-{site_name}-{prog_name}.log",
+        })
+
+    programs.sort(key=lambda x: (0 if x["is_worker"] else 1, x["name"]))
+    return programs
 
 
 def list_tools():
@@ -606,6 +974,86 @@ def register_step(name, path_getter, kind, port, domain=""):
     return ("py", work)
 
 
+def parse_semver(v: str) -> tuple[int, ...]:
+    clean = re.sub(r"^[vV]", "", v.strip())
+    parts = []
+    for token in clean.split("."):
+        m = re.match(r"^(\d+)", token)
+        parts.append(int(m.group(1)) if m else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def check_for_updates(config_dir: Path, current_version: str, force: bool = False) -> dict:
+    cache_file = config_dir / "version-check.json"
+    now = time.time()
+    if not force and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if now - cached.get("checked_at", 0) < 86400:
+                return cached
+        except Exception:
+            pass
+
+    res_data = {
+        "checked_at": now,
+        "current_version": current_version,
+        "latest_version": current_version,
+        "has_update": False,
+        "release_url": "",
+        "release_notes": "",
+        "download_url": "",
+        "error": None,
+    }
+
+    repo = "dynamite/laravel-dev-tool"
+    for env_path in (config_dir / "config.env", BASE_DIR / "config" / "config.env"):
+        if env_path.is_file():
+            try:
+                env_vals = parse_env_file(env_path)
+                if env_vals.get("UPDATE_REPO"):
+                    repo = env_vals["UPDATE_REPO"].strip().strip('"').strip("'")
+                    break
+            except Exception:
+                pass
+
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"laravel-dev-tool/{current_version}",
+                "Accept": "application/vnd.github.v3+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                tag = payload.get("tag_name", "").lstrip("v")
+                latest_tuple = parse_semver(tag)
+                current_tuple = parse_semver(current_version)
+                has_update = latest_tuple > current_tuple
+
+                res_data.update({
+                    "latest_version": tag,
+                    "has_update": has_update,
+                    "release_url": payload.get("html_url", ""),
+                    "release_notes": (payload.get("body") or "")[:1000],
+                    "download_url": payload.get("tarball_url", ""),
+                })
+    except Exception as exc:
+        res_data["error"] = str(exc)
+
+    if res_data.get("error") is None:
+        try:
+            cache_file.write_text(json.dumps(res_data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return res_data
+
+
 def build_action(action, p):
     """Translate a UI request into {"title", "steps", "site"}. All input is validated here."""
     versions = php_versions()
@@ -642,7 +1090,12 @@ def build_action(action, p):
         if MANAGED:
             if kind != "laravel":
                 return task(label, [run_step([CLI, "create-app", kind, name, port, custom_domain])], name)
-            return task(label, [run_step([CLI, "create", name, php()] + ([custom_domain] if custom_domain else []))], name)
+            worker_flag = ["--worker"] if p.get("worker") else []
+            starter = (p.get("starter") or "none").strip()
+            db_choice = (p.get("db") or "sqlite").strip()
+            pest_flag = "1" if p.get("pest") else "0"
+            domain_arg = custom_domain if custom_domain else ""
+            return task(label, [run_step([CLI, "create", name, php(), domain_arg, starter, db_choice, pest_flag] + worker_flag)], name)
         dest = root / name
         if dest.exists():
             raise ValueError(f"{dest} already exists")
@@ -692,7 +1145,8 @@ def build_action(action, p):
             if kind != "laravel":
                 steps.append(run_step([CLI, "link-app", name, target, kind, port, domain()]))
             else:
-                steps.append(run_step([CLI, "link", name, target, php(), domain()]))
+                worker_flag = ["--worker"] if p.get("worker") else []
+                steps.append(run_step([CLI, "link", name, target, php(), domain()] + worker_flag))
         else:
             if placement != "keep":
                 steps.append(place_project(path, dest, placement))
@@ -769,7 +1223,8 @@ def build_action(action, p):
             log(f"{'Deleted' if action == 'delete' else 'Unlinked'} {name}.\n")
         return task(f"{action.capitalize()} {name}", [("py", remove)], name)
 
-    if not MANAGED and action in ("repair", "secure", "diagnose", "worker-setup", "worker", "reverb", "service", "services"):
+    if not MANAGED and action in ("repair", "secure", "diagnose", "worker-setup", "worker", "worker-config", "cron",
+                                  "reverb", "service", "services", "profiler"):
         raise ValueError("Not available on this system — on macOS and Windows each site runs its own server.")
 
     if action in ("repair", "secure", "unlink", "delete", "diagnose", "worker-setup"):
@@ -787,6 +1242,144 @@ def build_action(action, p):
         name = require(NAME_RE, p.get("name"), "site name")
         op = require(re.compile(r"start|stop|restart"), p.get("op"), "worker action")
         return task(f"{op.capitalize()} worker · {name}", [run_step([CLI, "worker", op, name])], name)
+
+    if action == "worker-config":
+        name = require(NAME_RE, p.get("name"), "site name")
+        opts = []
+        mode = (p.get("mode") or "auto").strip()
+        opts.append(f"mode={require(re.compile(r'auto|queue|horizon'), mode, 'worker mode')}")
+        checks = {"queues": r"[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*", "processes": r"[1-9]|1[0-9]|20",
+                  "tries": r"[0-9]{1,3}", "timeout": r"[0-9]{1,5}", "sleep": r"[0-9]{1,3}"}
+        for key, pattern in checks.items():
+            value = str(p.get(key) or "").replace(" ", "")
+            if value:
+                opts.append(f"{key}={require(re.compile(pattern), value, key)}")
+        return task(f"Worker settings · {name}", [run_step([CLI, "worker-config", name, *opts])], name)
+
+    if action == "cron":
+        name = require(NAME_RE, p.get("name"), "site name")
+        op = require(re.compile(r"enable|disable"), p.get("op"), "scheduler action")
+        site = find_site(name)
+        argv = [CLI, "cron", op, name]
+        if op == "enable" and site.get("php"):
+            argv.append(site["php"])
+        return task(f"{'Enable' if op == 'enable' else 'Disable'} scheduler · {name}", [run_step(argv)], name)
+
+    if action == "profiler":
+        # composer can take minutes, so this runs as a task with live output
+        # instead of a request that would time out.
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        if site.get("type") != "laravel":
+            raise ValueError("The SQL profiler needs a Laravel project.")
+        op = require(re.compile(r"enable|disable"), p.get("op"), "profiler action")
+        return task(f"{'Enable' if op == 'enable' else 'Disable'} profiler · {site['name']}",
+                    [run_step([CLI, "profiler", op, site["name"]])], site["name"])
+
+    if action == "schedule-run":
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = php_binary(site.get("php"))
+        index = p.get("index")
+        cmd = p.get("command") or ""
+        desc = p.get("description") or cmd or (f"task #{index}" if index is not None else "schedule:run")
+
+        def run_schedule_step(log):
+            log(f"Running scheduled task: {desc}...\n")
+            import laravel_dev
+            res = laravel_dev.run_scheduled_task(
+                site["path"],
+                php_bin=php_bin,
+                command=cmd,
+                task_index=index,
+            )
+            if res.get("output"):
+                log(res["output"] + "\n")
+            if not res.get("ok"):
+                err = res.get("error") or "Execution failed"
+                log(f"Error: {err}\n")
+                raise TaskError(err)
+            log("Task completed successfully.\n")
+
+        return task(f"Schedule: {desc} · {site['name']}", [("py", run_schedule_step)], site["name"])
+
+    if action == "backup":
+        name = require(NAME_RE, p.get("name"), "site name")
+        site = find_site(name)
+        btype = (p.get("type") or "full").strip()
+        if btype not in ("db", "storage", "full"):
+            raise ValueError(f"Unknown backup type: {btype}")
+        custom_name = (p.get("custom_name") or "").strip() or None
+        if custom_name and not re.match(r"^[A-Za-z0-9._-]+$", custom_name):
+            raise ValueError("Backup filename can only contain letters, numbers, dashes, dots, and underscores")
+
+        def run_backup_step(log, is_cancelled=None):
+            log(f"Starting {btype} snapshot for {name}...\n")
+            import laravel_dev
+            res = laravel_dev.create_backup(site["path"], backup_type=btype, custom_name=custom_name, log_fn=log, is_cancelled=is_cancelled)
+            if not res.get("ok"):
+                err = res.get("error") or "Backup failed"
+                log(f"Error: {err}\n")
+                raise TaskError(err)
+            log(f"Snapshot created: {res.get('filename')} ({res.get('size_human')}) in {res.get('duration_ms')}ms\n")
+
+        return task(f"Backup ({btype}) · {name}", [("py", run_backup_step)], name)
+
+    if action == "backup-restore":
+        name = require(NAME_RE, p.get("name"), "site name")
+        site = find_site(name)
+        filename = (p.get("filename") or "").strip()
+        if not filename or not re.match(r"^[A-Za-z0-9._-]+$", filename):
+            raise ValueError("Invalid backup filename")
+
+        def run_restore_step(log):
+            log(f"Restoring snapshot {filename} for {name}...\n")
+            import laravel_dev
+            res = laravel_dev.restore_backup(site["path"], filename=filename)
+            if not res.get("ok"):
+                err = res.get("error") or "Restore failed"
+                log(f"Error: {err}\n")
+                raise TaskError(err)
+            log(f"{res.get('message', 'Restore completed.')}\n")
+
+        return task(f"Restore {filename} · {name}", [("py", run_restore_step)], name)
+
+    if action == "backup-upload":
+        name = require(NAME_RE, p.get("name"), "site name")
+        site = find_site(name)
+        filename = require(re.compile(r"^[A-Za-z0-9._-]+$"), p.get("filename"), "backup filename")
+        remote_id = require(re.compile(r"^[A-Za-z0-9._-]+$"), p.get("remote"), "remote server ID")
+        remote_dir = str(p.get("remote_dir") or "").strip()
+
+        def run_upload_step(log):
+            log(f"Uploading snapshot {filename} to remote server {remote_id}...\n")
+            import laravel_dev
+            res = laravel_dev.upload_backup_remote(site["path"], filename=filename, remote_server_id=remote_id, remote_path=remote_dir, log_fn=log)
+            if not res.get("ok"):
+                err = res.get("error") or "Upload failed"
+                log(f"Error: {err}\n")
+                raise TaskError(err)
+            log(f"{res.get('message', 'Upload completed.')}\n")
+
+        return task(f"Upload backup {filename} · {name}", [("py", run_upload_step)], name)
+
+    if action == "backup-prune":
+        name = require(NAME_RE, p.get("name"), "site name")
+        site = find_site(name)
+        keep = int(p.get("keep") or 5)
+
+        def run_prune_step(log):
+            log(f"Pruning snapshots for {name} (keeping last {keep})...\n")
+            import laravel_dev
+            res = laravel_dev.prune_backups(site["path"], keep=keep)
+            deleted = res.get("deleted", 0)
+            log(f"Prune completed: kept {res.get('kept', 0)}, deleted {deleted} snapshot(s).\n")
+
+        return task(f"Prune backups · {name}", [("py", run_prune_step)], name)
+
+    if action == "app-update":
+        install_script = BASE_DIR / "install.sh"
+        if not install_script.is_file():
+            raise ValueError(f"install.sh not found at {install_script}")
+        return task("Update Laravel Dev Tool", [run_step(["bash", str(install_script)], str(BASE_DIR))])
 
     if action == "reverb":
         name = require(NAME_RE, p.get("name"), "site name")
@@ -808,6 +1401,38 @@ def build_action(action, p):
         argv = [CLI, f"git-{op}", site["path"]] if MANAGED else [tool("git"), op, *(["--ff-only"] if op == "pull" else [])]
         return task(f"Git {op} · {site['name']}", [run_step(argv, None if MANAGED else site["path"])], site["name"])
 
+    if action == "git-checkout":
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        branch = require(re.compile(r"^[a-zA-Z0-9._/-]+$"), p.get("branch"), "branch name")
+        git_bin = tool("git") or "git"
+        if p.get("new"):
+            argv = [git_bin, "checkout", "-b", branch]
+        elif "/" in branch and not branch.startswith("refs/"):
+            local_name = branch.split("/", 1)[1]
+            argv = [git_bin, "checkout", "-B", local_name, "--track", branch]
+        else:
+            argv = [git_bin, "checkout", branch]
+        return task(f"Git checkout {branch} · {site['name']}", [run_step(argv, site["path"])], site["name"])
+
+    if action == "git-commit":
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        msg = str(p.get("message") or "").strip()
+        if not msg:
+            raise ValueError("Commit message cannot be empty")
+        git_bin = tool("git") or "git"
+        steps = [
+            run_step([git_bin, "add", "-A"], site["path"]),
+            run_step([git_bin, "commit", "-m", msg], site["path"]),
+        ]
+        return task(f"Git commit · {site['name']}", steps, site["name"])
+
+    if action == "git-stash":
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        op = require(re.compile(r"^(push|pop|drop|clear)$"), p.get("op"), "stash operation")
+        git_bin = tool("git") or "git"
+        args = ["push", "-u"] if op == "push" else [op]
+        return task(f"Git stash {op} · {site['name']}", [run_step([git_bin, "stash", *args], site["path"])], site["name"])
+
     if action in ("artisan", "composer"):
         site = find_site(require(NAME_RE, p.get("name"), "site name"))
         args = shlex.split(p.get("args") or "")
@@ -824,7 +1449,107 @@ def build_action(action, p):
             argv = [composer, *(args or ["install"])] if IS_WINDOWS else [binary, composer, *(args or ["install"])]
         return task(f"{action} {' '.join(args) or 'install'} · {site['name']}", [run_step(argv, site["path"])], site["name"])
 
+    if action == "php-xdebug":
+        version = (p.get("version") or "").strip()
+        if version not in versions:
+            raise ValueError(f"Unknown PHP version: {version}")
+        state = "on" if p.get("enable") else "off"
+        return task(f"Xdebug {state} · PHP {version}", [run_step([CLI, "php", version, "xdebug", state])])
+
+    if action == "php-ini":
+        version = (p.get("version") or "").strip()
+        if version not in versions:
+            raise ValueError(f"Unknown PHP version: {version}")
+        key = require(re.compile(r"memory_limit|upload_max_filesize|post_max_size|max_execution_time|max_input_time"
+                                 r"|max_input_vars|display_errors|date\.timezone"), p.get("key"), "ini directive")
+        val = require(re.compile(r"[A-Za-z0-9._/+-]{1,64}"), str(p.get("value") or ""), f"value for {key}")
+        return task(f"php.ini {key}={val} · PHP {version}", [run_step([CLI, "php-ini", version, key, val])])
+
+    if action == "php-ext":
+        version = (p.get("version") or "").strip()
+        if version not in versions:
+            raise ValueError(f"Unknown PHP version: {version}")
+        ext = require(re.compile(r"^[a-zA-Z0-9_-]+$"), p.get("ext"), "extension name")
+        return task(f"Install PHP {version} {ext}", [run_step([CLI, "php-ext", version, "install", ext])])
+
+    if action == "service-install":
+        name = require(re.compile(r"^(mailpit|redis|redis-server|meilisearch|minio)$"), p.get("name"), "service name")
+        return task(f"Install {name}", [run_step([CLI, "service-install", name])])
+
+    if action == "service-env":
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        service = require(re.compile(r"^(mailpit|redis|meilisearch|minio)$"), p.get("service"), "service name")
+        apply_service_to_site(site_name, service)
+        return task(f"Configure {service} in {site_name}", [run_step(["echo", f"Configured {service} in {site_name} .env"])], site_name)
+
+    if action == "npm":
+        cmd = str(p.get("cmd") or "install").strip()
+        npm_bin = shutil.which("npm") or "npm"
+        return task(f"npm {cmd} · {site['name']}", [run_step([npm_bin, *cmd.split()], site["path"])], site["name"])
+
+    if action == "supervisor-program":
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        program = require(re.compile(r"^[a-zA-Z0-9_-]+$"), p.get("program"), "program name")
+        op = require(re.compile(r"^(start|stop|restart|remove)$"), p.get("op"), "operation")
+        return task(f"Supervisor {op} {program} · {site_name}", [run_step([CLI, "supervisor-program", site_name, program, op])], site_name)
+
+    if action == "supervisor-create":
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        program = require(re.compile(r"^[a-zA-Z0-9_-]+$"), p.get("program"), "program name")
+        command = str(p.get("command") or "").strip()
+        if not command:
+            raise ValueError("Command is required for supervisor program")
+        numprocs = str(int(p.get("numprocs") or 1))
+        return task(f"Add supervisor program {program} · {site_name}", [run_step([CLI, "supervisor-create", site_name, program, command, numprocs])], site_name)
+
     raise ValueError(f"Unknown action: {action}")
+
+
+def apply_service_to_site(site_name: str, service: str):
+    site = find_site(site_name)
+    env_path = Path(site["path"]) / ".env"
+    if not env_path.is_file():
+        raise ValueError(f".env file not found in {site['path']}")
+
+    # Written by `laravel-dev service-install/service-repair minio`.
+    minio_creds = parse_env_file(CONFIG_DIR / "minio.env") if (CONFIG_DIR / "minio.env").is_file() else {}
+    configs = {
+        "mailpit": {
+            "MAIL_MAILER": "smtp",
+            "MAIL_HOST": "127.0.0.1",
+            "MAIL_PORT": "1025",
+            "MAIL_ENCRYPTION": "null",
+        },
+        "redis": {
+            "CACHE_STORE": "redis",
+            "CACHE_DRIVER": "redis",
+            "QUEUE_CONNECTION": "redis",
+            "SESSION_DRIVER": "redis",
+            "REDIS_HOST": "127.0.0.1",
+            "REDIS_PORT": "6379",
+        },
+        "meilisearch": {
+            "SCOUT_DRIVER": "meilisearch",
+            "MEILISEARCH_HOST": "http://127.0.0.1:7700",
+        },
+        "minio": {
+            "FILESYSTEM_DISK": "s3",
+            "AWS_ACCESS_KEY_ID": minio_creds.get("MINIO_ROOT_USER") or "minioadmin",
+            "AWS_SECRET_ACCESS_KEY": minio_creds.get("MINIO_ROOT_PASSWORD") or "minioadmin",
+            "AWS_DEFAULT_REGION": "us-east-1",
+            "AWS_BUCKET": "local",
+            "AWS_ENDPOINT": "http://127.0.0.1:9000",
+            "AWS_USE_PATH_STYLE_ENDPOINT": "true",
+        },
+    }
+    if service not in configs:
+        raise ValueError(f"Unknown service for .env configuration: {service}")
+
+    changes = configs[service]
+    text = env_path.read_text(encoding="utf-8", errors="replace")
+    new_text = envfile.apply(text, envfile.validate_changes(changes))
+    env_path.write_text(new_text, encoding="utf-8")
+    return True
 
 
 # ── environment variables (.env) ─────────────────────────────────────────────
@@ -904,6 +1629,126 @@ def write_local_env(site_name, file_name, changes, base_hash):
     tmp = target.with_name(target.name + ".ld-tmp")
     tmp.write_text(new_text, encoding="utf-8")
     if target.exists() and not IS_WINDOWS:
-        os.chmod(tmp, target.stat().st_mode & 0o777)
+        try:
+            os.chmod(tmp, target.stat().st_mode & 0o777)
+        except OSError:
+            pass
     os.replace(tmp, target)
     return read_local_env(site_name, target.name)
+
+
+_uptime_status = {}
+_uptime_lock = threading.Lock()
+_uptime_thread = None
+
+
+def get_sites_uptime():
+    with _uptime_lock:
+        return dict(_uptime_status)
+
+
+def start_uptime_monitor():
+    global _uptime_thread
+    if _uptime_thread and _uptime_thread.is_alive():
+        return
+
+    def _loop():
+        while True:
+            try:
+                all_s = list_sites()
+                for s in all_s:
+                    if not s.get("linked"):
+                        continue
+                    dom = s.get("domain") or f"{s['name']}.test"
+                    url = f"http://{dom}/up"
+                    t0 = time.perf_counter()
+                    code = 0
+                    up = False
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": "LaravelDev-Uptime/1.0"})
+                        with urllib.request.urlopen(req, timeout=3.0) as resp:
+                            code = resp.status
+                            up = 200 <= code < 400
+                    except urllib.error.HTTPError as he:
+                        code = he.code
+                        if code == 404:
+                            try:
+                                req2 = urllib.request.Request(f"http://{dom}/", headers={"User-Agent": "LaravelDev-Uptime/1.0"})
+                                with urllib.request.urlopen(req2, timeout=3.0) as resp2:
+                                    code = resp2.status
+                                    up = 200 <= code < 400
+                            except urllib.error.HTTPError as he2:
+                                code = he2.code
+                                up = code < 500
+                            except Exception:
+                                up = False
+                        else:
+                            up = code < 500
+                    except Exception:
+                        code = 0
+                        up = False
+                    lat = round((time.perf_counter() - t0) * 1000, 1)
+
+                    with _uptime_lock:
+                        prev = _uptime_status.get(s["name"])
+                        _uptime_status[s["name"]] = {
+                            "up": up,
+                            "status": code,
+                            "latency_ms": lat,
+                            "checked_at": datetime.datetime.now().isoformat(),
+                        }
+                    if prev and prev.get("up") and not up:
+                        osutil.notify_desktop(f"Site Down: {s['name']}", f"{dom} is unreachable (HTTP {code})")
+            except Exception:
+                pass
+            time.sleep(60)
+
+    _uptime_thread = threading.Thread(target=_loop, daemon=True, name="laravel-dev-uptime")
+    _uptime_thread.start()
+
+
+# ── Multi-Domain & Wildcard Subdomains (Feature 6) ─────────────────────────
+
+def get_site_domains(name: str) -> dict:
+    site = find_site(name)
+    record = parse_env_file(REGISTRY_DIR / f"{name}.env")
+    aliases_raw = record.get("ALIASES") or record.get("PROJECT_ALIASES") or ""
+    aliases = [a.strip() for a in aliases_raw.replace(",", " ").split() if a.strip()]
+    wildcard = record.get("WILDCARD", "1") != "0"
+    return {
+        "ok": True,
+        "name": name,
+        "primary_domain": site.get("domain") or f"{name}.test",
+        "aliases": aliases,
+        "wildcard": wildcard,
+        "ssl": bool(site.get("ssl", False)),
+    }
+
+
+def update_site_domains(name: str, aliases: list[str] | None = None, wildcard: bool = True) -> dict:
+    site = find_site(name)
+    if aliases is None:
+        aliases = []
+    clean_aliases = []
+    for a in aliases:
+        a = str(a).strip().lower()
+        if a and a != site["domain"] and re.match(r"^(\*\.)?[a-z0-9][a-z0-9.-]*\.[a-z0-9-]+$", a):
+            clean_aliases.append(a)
+    clean_aliases = list(dict.fromkeys(clean_aliases))
+
+    update_record(name, {
+        "ALIASES": " ".join(clean_aliases),
+        "WILDCARD": "1" if wildcard else "0",
+    })
+
+    # The nginx config is regenerated by the caller as a visible `repair` task
+    # (it needs sudo and can take longer than a request should block).
+    return {
+        "ok": True,
+        "needs_repair": MANAGED,
+        "name": name,
+        "primary_domain": site.get("domain") or f"{name}.test",
+        "aliases": clean_aliases,
+        "wildcard": wildcard,
+    }
+

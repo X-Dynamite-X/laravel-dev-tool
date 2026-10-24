@@ -362,10 +362,26 @@ create_nginx() {
 
   sudo_cmd cp "$BASE_DIR/config/nginx-template.conf" "$config"
 
+  # Build server_name with domain, wildcard, and any extra aliases
+  local aliases=""
+  local wildcard="1"
+  if declare -F get_project_field >/dev/null 2>&1; then
+    aliases="$(get_project_field "$name" "ALIASES" 2>/dev/null || true)"
+    wildcard="$(get_project_field "$name" "WILDCARD" 2>/dev/null || echo "1")"
+  fi
+  local server_names="$domain"
+  if [[ "$wildcard" != "0" ]]; then
+    server_names="$server_names *.$domain"
+  fi
+  if [[ -n "$aliases" ]]; then
+    server_names="$server_names $aliases"
+  fi
+
   # Replace longer placeholders first to avoid partial replacement bugs
   # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
   sudo_cmd sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
   sudo_cmd sed -i "s#PHP_SOCKET#$socket#g" "$config"
+  sudo_cmd sed -i "s/server_name PROJECT_DOMAIN \*\.PROJECT_DOMAIN;/server_name $server_names;/g" "$config"
   sudo_cmd sed -i "s/PROJECT_DOMAIN/$domain/g" "$config"
   sudo_cmd sed -i "s/PROJECT/$name/g" "$config"
   # Backward compatibility with old template placeholder.
@@ -384,12 +400,35 @@ create_nginx() {
   activate_nginx_site "$name" "$config" "$domain"
 }
 
+ensure_nginx_perf_logging() {
+  # The format must live in a directory nginx.conf really includes (Arch has no
+  # conf.d include), and sort before the site files that reference it.
+  local include_dir
+  include_dir="$(dirname "$(get_nginx_include_glob)")"
+  if [[ -n "$include_dir" ]]; then
+    sudo_cmd mkdir -p "$include_dir"
+    local fmt_file="$include_dir/00-laravel-dev-log-format.conf"
+    local legacy="/etc/nginx/conf.d/laravel-dev-log-format.conf"
+    # A second definition of the same format makes `nginx -t` fail.
+    [[ "$legacy" != "$fmt_file" ]] && sudo_cmd rm -f "$legacy"
+    # Update the owned format file so existing sites receive new request
+    # metadata too. Bodies, cookies and authorization headers are never logged.
+    echo 'log_format laravel_dev_json escape=json '\''{"t":"$time_iso8601","m":"$request_method","u":"$request_uri","h":"$host","s":$status,"b":$body_bytes_sent,"rt":$request_time,"ut":"$upstream_response_time","uht":"$upstream_header_time","uct":"$upstream_connect_time","us":"$upstream_status","uaddr":"$upstream_addr","ip":"$remote_addr","ref":"$http_referer","ua":"$http_user_agent"}'\'';' | sudo_cmd tee "$fmt_file" >/dev/null
+    # The app's once-a-minute uptime ping would otherwise drown out real traffic.
+    printf '%s\n' 'map $http_user_agent $laravel_dev_loggable {' '    ~LaravelDev-Uptime 0;' '    default 1;' '}' \
+      | sudo_cmd tee -a "$fmt_file" >/dev/null
+  fi
+  sudo_cmd mkdir -p /var/log/nginx/laravel-dev
+  sudo_cmd chmod 755 /var/log/nginx/laravel-dev 2>/dev/null || true
+}
+
 # Enable a site config, map its domain in /etc/hosts and reload nginx.
 activate_nginx_site() {
   local name="$1"
   local config="$2"
   local domain="$3"
 
+  ensure_nginx_perf_logging
   ensure_domain_ssl "$domain" "${FORCE_SSL_RENEW:-0}"
   sudo_cmd sed -i "s#SSL_CERT#$SSL_CERT_FILE#g" "$config"
   sudo_cmd sed -i "s#SSL_KEY#$SSL_KEY_FILE#g" "$config"
@@ -416,6 +455,15 @@ activate_nginx_site() {
   fi
 
   ensure_domain_mapping "$name" "$domain"
+  local site_aliases=""
+  if declare -F get_project_field >/dev/null 2>&1; then
+    site_aliases="$(get_project_field "$name" "ALIASES" 2>/dev/null || true)"
+  fi
+  for alias_host in $site_aliases; do
+    if [[ "$alias_host" != \** ]]; then
+      ensure_domain_mapping "$name" "$alias_host"
+    fi
+  done
 
   sudo_cmd nginx -t
   if ! nginx_loads_path "$config"; then

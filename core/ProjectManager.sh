@@ -108,6 +108,20 @@ configure_project_env() {
   # Every site is served over HTTPS now; keep generated URLs in sync so
   # assets/redirects don't fall back to http:// (mixed content).
   update_env_key "$env_file" "APP_URL" "https://${domain:-$(project_env_domain "$name")}"
+
+  # If Mailpit is installed, route local development emails to Mailpit SMTP
+  if command -v mailpit >/dev/null 2>&1; then
+    local cur_mailer
+    cur_mailer="$(sed -nE 's/^[[:space:]]*MAIL_MAILER=([^#;]+).*/\1/p' "$env_file" | head -n1 | tr -d '\042\047' | xargs)"
+    if [[ "$mode" != "preserve" || -z "$cur_mailer" || "$cur_mailer" == "log" || "$cur_mailer" == "smtp" ]]; then
+      update_env_key "$env_file" "MAIL_MAILER" "smtp"
+      update_env_key "$env_file" "MAIL_HOST" "127.0.0.1"
+      update_env_key "$env_file" "MAIL_PORT" "1025"
+      update_env_key "$env_file" "MAIL_USERNAME" "null"
+      update_env_key "$env_file" "MAIL_PASSWORD" "null"
+      update_env_key "$env_file" "MAIL_ENCRYPTION" "null"
+    fi
+  fi
 }
 
 detect_nginx_user() {
@@ -251,6 +265,9 @@ create_project() {
   local name="$1"
   local php_version="$2"
   local custom_domain="${3:-}"
+  local starter="${4:-none}"
+  local db_engine="${5:-sqlite}"
+  local pest_flag="${6:-0}"
   local dir="$LARAVEL_SITES_DIR/$name"
   local php_bin=""
   local domain="${custom_domain:-${name}.test}"
@@ -271,6 +288,39 @@ create_project() {
 
   "$php_bin" "$(command -v composer)" create-project --no-interaction laravel/laravel "$dir"
   fix_project_permissions "$dir"
+
+  # 1. Configure DB connection in .env if requested
+  if [[ -f "$dir/.env" ]]; then
+    if [[ "$db_engine" == "sqlite" ]]; then
+      sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=sqlite/' "$dir/.env"
+      sed -i 's/^DB_HOST=/#DB_HOST=/' "$dir/.env"
+      sed -i 's/^DB_PORT=/#DB_PORT=/' "$dir/.env"
+      sed -i 's/^DB_DATABASE=/#DB_DATABASE=/' "$dir/.env"
+      sed -i 's/^DB_USERNAME=/#DB_USERNAME=/' "$dir/.env"
+      sed -i 's/^DB_PASSWORD=/#DB_PASSWORD=/' "$dir/.env"
+      mkdir -p "$dir/database" && touch "$dir/database/database.sqlite" || true
+    elif [[ "$db_engine" == "pgsql" ]]; then
+      sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=pgsql/' "$dir/.env"
+      sed -i 's/^DB_PORT=.*/DB_PORT=5432/' "$dir/.env"
+    fi
+  fi
+
+  # 2. Testing framework (Pest)
+  if [[ "$pest_flag" == "1" ]]; then
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require pestphp/pest --dev --no-interaction && "$php_bin" ./vendor/bin/pest --init --no-interaction || true)
+  fi
+
+  # 3. Starter kits (Breeze)
+  if [[ "$starter" == "breeze-blade" ]]; then
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install blade --no-interaction || true)
+  elif [[ "$starter" == "breeze-react" ]]; then
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install react --no-interaction || true)
+  elif [[ "$starter" == "breeze-vue" ]]; then
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install vue --no-interaction || true)
+  elif [[ "$starter" == "breeze-api" || "$starter" == "api" ]]; then
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install api --no-interaction || true)
+  fi
+  fix_project_permissions "$dir"
   if declare -F write_project_record >/dev/null 2>&1; then
     write_project_record "$name" \
       "PROJECT_TYPE" "laravel" \
@@ -287,8 +337,8 @@ create_project() {
       "PUBLIC_URL" ""
   fi
 
-  # Setup Supervisor queue worker
-  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+  # Setup Supervisor queue worker (only if AUTO_QUEUE_WORKER=1)
+  if [[ "${AUTO_QUEUE_WORKER:-0}" == "1" ]] && declare -F supervisor_is_installed >/dev/null 2>&1; then
     if supervisor_is_installed || ensure_supervisor_installed; then
       create_supervisor_config "$name" "$dir" "$php_bin"
       reload_supervisor
@@ -346,6 +396,13 @@ delete_project() {
       remove_supervisor_config "$name"
       reload_supervisor
     fi
+  fi
+
+  if declare -F disable_project_cron >/dev/null 2>&1; then
+    disable_project_cron "$name" >/dev/null || true
+  fi
+  if declare -F disable_backup_cron >/dev/null 2>&1; then
+    disable_backup_cron "$name" >/dev/null || true
   fi
 
   sudo_cmd systemctl restart nginx || sudo_cmd service nginx restart || true
@@ -421,6 +478,13 @@ unlink_project() {
     fi
   fi
 
+  if declare -F disable_project_cron >/dev/null 2>&1; then
+    disable_project_cron "$name" >/dev/null || true
+  fi
+  if declare -F disable_backup_cron >/dev/null 2>&1; then
+    disable_backup_cron "$name" >/dev/null || true
+  fi
+
   # Restart nginx
   sudo_cmd systemctl restart nginx 2>/dev/null || sudo_cmd service nginx restart 2>/dev/null || true
 
@@ -481,8 +545,8 @@ link_project() {
   configure_project_env "$path" "$name" preserve "$domain"
   fix_project_permissions "$path"
 
-  # Setup Supervisor queue worker
-  if declare -F supervisor_is_installed >/dev/null 2>&1; then
+  # Setup Supervisor queue worker (only if AUTO_QUEUE_WORKER=1)
+  if [[ "${AUTO_QUEUE_WORKER:-0}" == "1" ]] && declare -F supervisor_is_installed >/dev/null 2>&1; then
     local link_php_bin=""
     link_php_bin="$(resolve_php_binary "$php_version")"
     if [[ -n "$link_php_bin" ]]; then

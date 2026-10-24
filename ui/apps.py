@@ -136,9 +136,12 @@ class AppProcesses:
         self.children = {}  # pid -> Popen for servers started by this run of the app
 
     def _files(self, name):
-        self.dir.mkdir(parents=True, exist_ok=True)
-        if not IS_WINDOWS:
-            os.chmod(self.dir, 0o700)
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            if not IS_WINDOWS:
+                os.chmod(self.dir, 0o700)
+        except OSError:
+            pass
         return self.dir / f"{name}.pid", self.dir / f"{name}.log"
 
     def _gone(self, pid):
@@ -162,7 +165,10 @@ class AppProcesses:
                 raise ProcessLookupError
             return pid
         except (OSError, ValueError):
-            pid_file.unlink(missing_ok=True)
+            try:
+                pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
             return None
 
     def running(self, name, path):

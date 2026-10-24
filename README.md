@@ -1,261 +1,680 @@
-# Laravel Dev - Private Source Repository
+# Laravel Dev 2.0
 
-This repository is the private source code workspace for `Laravel Dev`.
+**A local development environment for Laravel on Linux, in the spirit of Laravel Herd.**
 
-The project is maintained with two separate repositories:
+Laravel Dev is a desktop app that runs your Laravel projects on your own machine. Each project gets
+its own `.test` address, such as `http://shop.test`, served by nginx and PHP-FPM. The app also
+includes tools for the daily work around a project: logs, a live SQL profiler, a database manager,
+queues, mail, tests, backups and deploys to your servers.
 
-- Private repo:
-  Contains the full source code, build scripts, UI, assets, and release workflow.
-- Public repo:
-  Contains only the downloadable release files prepared from `github-release/`.
+It also runs **Next.js, Nuxt, Vite, Node and Django** projects next to your Laravel sites.
 
-This separation keeps development work in the private repository while the public repository stays focused on installation assets for end users.
+- **Linux:** full support (nginx, `.test` domains, PHP-FPM, services).
+- **macOS and Windows:** "portable mode". Nothing on your system is changed, and each project runs
+  its own server on a `localhost` port.
 
-## What Laravel Dev Is
+---
 
-Laravel Dev is a local development tool for Laravel projects (Linux first, with macOS and
-Windows support). It provides:
+## Contents
 
-- A desktop app (in the spirit of Laravel Herd) for managing sites: create, link, clone,
-  switch PHP version, run artisan, tail logs, control queue workers and Git
-- Next.js, Nuxt, Vite, Node and Django apps next to Laravel: each gets a `.test` domain
-  (nginx reverse proxy), and the app starts/stops its dev server, shows its output and runs
-  npm scripts or `manage.py`
-- Remote servers over SSH (nothing installed on the server): health overview, service control,
-  Laravel site discovery with one-click deploy / artisan / logs, and a file manager whose files
-  open in your local editor and upload back on save
-- A Navicat-style database manager inside the app: MySQL / MariaDB, PostgreSQL and SQLite,
-  connections read from each project's `.env`, server databases through an SSH tunnel, editable
-  grid with one-transaction saves, SQL editor, structure / DDL, streamed export and import
-- An environment-variables editor (Cloudflare / Vercel style) for local and server `.env` files
-- A "www folder": linking a project can move it, copy it or add a shortcut to it there
-- A tray icon with quick access to every site and to the services
-- A CLI for creating, linking, repairing, listing, and diagnosing Laravel projects
-- Local service management for Nginx, database, PHP-FPM, Redis and Supervisor
+1. [What's new in 2.0](#whats-new-in-20)
+2. [Requirements](#requirements)
+3. [Installation](#installation)
+4. [First start](#first-start)
+5. [Adding your projects](#adding-your-projects)
+6. [The site panel](#the-site-panel)
+7. [Requests & Queries (Live SQL profiler)](#requests--queries-live-sql-profiler)
+8. [Database manager](#database-manager)
+9. [Remote servers (SSH)](#remote-servers-ssh)
+10. [Services and PHP versions](#services-and-php-versions)
+11. [Settings](#settings)
+12. [Keyboard shortcuts](#keyboard-shortcuts)
+13. [Command line (CLI)](#command-line-cli)
+14. [Where your data is stored](#where-your-data-is-stored)
+15. [Updating](#updating)
+16. [Uninstalling](#uninstalling)
+17. [Troubleshooting](#troubleshooting)
 
-## Main Repository Structure
+---
 
-- `bin/laravel-dev`
-  Main CLI entrypoint.
-- `core/`
-  Bash managers for project setup, registry, Nginx, database, PHP, and config logic.
-- `ui/app.py`
-  Entry point: picks the window for the platform.
-- `ui/shell_gtk.py` / `ui/shell_webview.py`
-  The window: GTK + WebKitGTK with a tray icon on Linux; the system web view through pywebview
-  (WKWebView / Edge WebView2) on macOS and Windows. Both only carry messages.
-- `ui/backend.py`
-  Every call the interface can make (`api_*`), the task runner and the dialogs.
-- `ui/sites.py`
-  Settings, the project registry, site discovery and turning UI requests into tasks
-  (the `laravel-dev` CLI on Linux, plain commands / Python steps in portable mode).
-- `ui/database.py`
-  Database manager backend: drivers loaded on demand, pooled connections closed after 2 idle
-  minutes, row/structure/DDL queries, staged edits, SQL splitting, streamed export/import.
-- `ui/envfile.py`
-  `.env` parsing and editing that keeps comments, order and quoting of untouched lines.
-- `ui/osutil.py` / `ui/tasks.py`
-  Platform differences (folders, opening things, terminals, process control) and the
-  background task runner (pty on Linux/macOS, pipes on Windows).
-- `ui/apps.py`
-  Local Next.js / Nuxt / Vite / Node / Django apps: type detection, default commands, dev-server processes.
-- `core/AppManager.sh` + `config/nginx-proxy-template.conf`
-  `link-app` / `create-app`: nginx reverse proxy from `<name>.test` to the app's port.
-- `ui/remote.py`
-  SSH backend for the Servers page (system `ssh` + ControlMaster, file sync, remote tasks).
-- `ui/web/`
-  The app's interface (plain HTML/CSS/JS, no build step); `servers.js` is the Servers page,
-  `database.js` the Database page and `env.js` the environment editor.
-- `assets/`
-  Desktop launcher, project icon, and branding assets.
-- `install.sh`
-  Full installer used locally and inside release packages.
-- `uninstall.sh`
-  Removes the installed application from the target machine.
-- `release/build-release.sh`
-  Builds the downloadable release files.
-- `dist/`
-  Generated build output.
-- `github-release/`
-  Public-release staging directory for the separate public repository.
+## What's new in 2.0
 
-## Local Development
+- **Requests & Queries inspector.** Click any request to see it the way the browser's Network panel
+  shows it: headers, payload, response, cookies, a timing waterfall, its SQL queries and a ready
+  `cURL` command. Click any query to see every time it ran, which request ran it, which line of
+  code called it, and its `EXPLAIN` plan.
+- **Opt-in Live SQL profiler.** You turn it on per project. The progress shows in the Activity panel.
+- **Grouped site panel.** The tabs are now grouped into Overview, Debug, Code, Runtime and Ship.
+- **New tools in the site panel:** Models, Routes, Translations, Cache & Redis, Vite & Assets,
+  Storage Gallery, Dumps, Tests, Time Machine (checkpoints), HTTP mocks and Packages.
+- **Queue workers and the scheduler.** Supervisor workers (`queue:work` or Horizon) with live output,
+  and the Laravel scheduler (`schedule:run`) through your own crontab.
+- **Extra services.** One-click Mailpit, Redis, Meilisearch and MinIO.
+- **Backups.** Manual and scheduled backups, with optional upload to a server over SSH.
+- **Doctor.** Health checks with one-click fixes.
+- **Local HTTPS** with `mkcert`, sharing over Wi-Fi with a QR code, and public tunnels through Cloudflare.
+- **Command palette** (`Ctrl+K`), an encrypted credential vault, and an Arabic interface with
+  right-to-left layout.
 
-Install the project locally from the repository root:
+---
+
+## Requirements
+
+### Linux (recommended)
+
+The Linux installer installs everything below automatically on these systems:
+
+| Family | Package manager | For example |
+|---|---|---|
+| Debian | `apt` | Ubuntu, Debian, Kali, Linux Mint |
+| Arch | `pacman` | Arch, Manjaro, EndeavourOS |
+| Red Hat | `dnf` / `yum` | Fedora, RHEL, AlmaLinux, Rocky |
+| SUSE | `zypper` | openSUSE |
+
+You need:
+
+- a user account that can use `sudo`;
+- an internet connection during installation;
+- a desktop session (GNOME, KDE, XFCE and others) to open the app window.
+
+**What gets installed for you:**
+
+| Purpose | Packages |
+|---|---|
+| Web server | `nginx` |
+| Database | `mariadb` (or `mysql` if it's already there) |
+| PHP | `php`, `php-cli`, `php-fpm`, `php-mysql`, `php-xml`, `php-mbstring`, `php-curl`, `php-zip` |
+| Composer | `composer` |
+| Desktop app | `python3`, `python3-gi`, GTK 3, WebKitGTK (`gir1.2-webkit2-4.1` or `4.0`) |
+| Database page | `python3-pymysql` (MySQL/MariaDB), `python3-psycopg2` (PostgreSQL), `python3-cryptography` |
+| Password prompts | `zenity`, `ssh-askpass` |
+| General | `git`, `curl`, `unzip`, `acl`, `openssh-client` |
+
+**Optional.** The installer tries these but continues without them:
+
+| Package | What it adds |
+|---|---|
+| `mkcert`, `libnss3-tools` | Trusted local HTTPS (`https://shop.test`) |
+| `cloudflared` | Public HTTPS links to a local site |
+| `nodejs`, `npm` | Next.js, Nuxt, Vite and Node projects, and `npm run dev` for Laravel |
+| `python3-venv` | Django projects |
+| `gir1.2-ayatanaappindicator3-0.1` (or `libayatana-appindicator`) | The tray icon |
+| `phpmyadmin` | phpMyAdmin, if you prefer it to the built-in Database page |
+
+These are installed later, only when you first use the feature:
+
+- `supervisor`, for queue workers;
+- `cron` or `cronie`, for the scheduler;
+- Mailpit, Redis, Meilisearch and MinIO, from the Services page.
+
+**More PHP versions.** To use several PHP versions side by side (for example 8.2 and 8.4), install
+them from your distribution or a PHP repository, such as `ppa:ondrej/php` on Ubuntu. Laravel Dev
+detects every installed `phpX.Y-fpm` and lets you pick one per project.
+
+### macOS and Windows
+
+- **Python 3.10 or newer.** The installer offers to install it with Homebrew (macOS) or winget (Windows).
+- **The tools your projects use, available on your `PATH`:** PHP, Composer, and Node, Python and Git as
+  needed. Laravel Dev doesn't install them; the **Tools** page shows which ones it found.
+- On **Windows**, remote servers need an SSH key or ssh-agent, because password logins over a shared
+  SSH connection aren't supported there.
+
+---
+
+## Installation
+
+Download the installer for your system from the project's **Releases** page.
+
+| System | File |
+|---|---|
+| Linux | `laravel-dev-installer.sh` |
+| macOS | `laravel-dev-installer-macos.command` |
+| Windows | `laravel-dev-installer-windows.cmd` |
+
+Each installer is a single file that contains the whole app. It checks the app with a SHA-256
+checksum before installing. **Run the same installer again later to update.**
+
+### Linux
+
+Open a terminal in the folder where you downloaded the file:
 
 ```bash
-sudo ./install.sh
+chmod +x laravel-dev-installer.sh
+./laravel-dev-installer.sh
 ```
 
-Launch the app:
+Don't run it with `sudo`; it asks for your password when it needs it. It will:
+
+1. detect your package manager and install the requirements listed above;
+2. install Laravel Dev into `/opt/laravel-dev`;
+3. add the `laravel-dev` command;
+4. add **Laravel Dev** to your applications menu, with its icon;
+5. enable and start nginx, MariaDB/MySQL and PHP-FPM.
+
+The installer checks the app itself. If you also download the archive `laravel-dev-tool.tar.gz`, you
+can compare its checksum with the value in `laravel-dev-2.0.0.tar.gz.sha256`:
+
+```bash
+sha256sum laravel-dev-tool.tar.gz
+cat laravel-dev-2.0.0.tar.gz.sha256
+```
+
+### macOS
+
+Open Terminal in the download folder:
+
+```bash
+bash laravel-dev-installer-macos.command
+```
+
+**Laravel Dev.app** is installed in `~/Applications`, without `sudo`. Launchpad and Spotlight find it.
+
+### Windows
+
+Double-click `laravel-dev-installer-windows.cmd`. If SmartScreen says "Windows protected your PC",
+click **More info → Run anyway**.
+
+Laravel Dev is installed for your user only, in `%LOCALAPPDATA%\Programs\LaravelDev`, without admin
+rights. It adds a Start menu shortcut and a desktop shortcut.
+
+---
+
+## First start
+
+Open **Laravel Dev** from your applications menu, or run:
 
 ```bash
 laravel-dev app
 ```
 
-Run straight from the checkout without installing (`LARAVEL_DEV_DEBUG=1` enables the WebKit inspector and logs JS console output):
+The window has five pages on the left:
+
+| Page | What it's for |
+|---|---|
+| **Sites** | All your projects, their status and their tools |
+| **Database** | A database manager for every project's database |
+| **Servers** | Your remote servers over SSH |
+| **Services** | nginx, the database, PHP-FPM, Redis, Supervisor, cron and the extra services |
+| **Settings** | The www folder, PHP default, editor, theme, language and more |
+
+At the bottom is the **Activity** panel (`` Ctrl+` ``). Every action that changes something, such as
+creating a site, repairing it or installing a package, runs there as a task, with its live output.
+If a task fails, the reason is shown there.
+
+**Passwords.** When an action needs root, for example writing an nginx config, Laravel Dev asks for
+your password in a small dialog. Expect one prompt per such action.
+
+**The tray icon.** Closing the window keeps Laravel Dev running in the tray, so your sites stay up.
+You can turn this off in Settings. **Launch at login** starts it quietly in the tray.
+
+---
+
+## Adding your projects
+
+Click **Add site** (`Ctrl+N`). There are three ways to add one.
+
+### 1. Create a new project
+
+Choose the type (**Laravel, Next.js, Nuxt or Django**), a name and, for Laravel, a PHP version.
+Laravel Dev then:
+
+- creates the project;
+- creates a database and writes its details into `.env`;
+- sets the folder permissions;
+- adds the nginx site.
+
+When the task finishes, open `http://<name>.test`.
+
+### 2. Link an existing folder
+
+Pick a folder. Laravel Dev detects the project type by itself. If the folder is outside your
+**www folder**, choose what to do with it:
+
+| Option | What happens |
+|---|---|
+| **Move** (default) | The folder is moved into the www folder |
+| **Copy** | A copy goes into the www folder; the original is left untouched |
+| **Shortcut** | A link in the www folder points to the original place |
+| **Leave it** | The project is served from where it is |
+
+Projects that are already inside the www folder appear in the list with a **Link** button.
+
+### 3. Clone a Git repository
+
+Paste the repository URL. For a private repository, also paste an access token. Laravel Dev then:
+
+1. clones the repository;
+2. runs `composer install`;
+3. creates `.env` and the database;
+4. links the site.
+
+### Non-Laravel projects
+
+- **Next.js, Nuxt, Vite and Node** projects each get a `.test` domain, which nginx forwards to the
+  project's dev server.
+- Press **Start** (▶) to run the dev server.
+- In the site panel you can switch between development and production commands, edit the command
+  (`{port}` is replaced with the project's port), run any npm script and read the server output.
+- **Django** uses the project's virtualenv (`.venv`, `venv`, or one in a parent folder) and lets you
+  run `manage.py` commands.
+
+---
+
+## The site panel
+
+Click a site to open its panel. The tabs are grouped by what you're doing.
+
+### Overview
+
+- The site's address, PHP version, folder and status.
+- Buttons to open the site, open the folder, open it in your editor, or open a terminal there.
+- **Domains:** add extra domains, such as `api.shop.test`.
+- **Doctor:** checks folder permissions, `.env`, `APP_KEY`, migrations, cache and the storage link.
+  Each problem it finds has a **Fix** button.
+- **Repair:** rebuilds the nginx config, the permissions and the database connection.
+- **HTTPS:** a trusted local certificate through `mkcert`.
+- **Share:** a link for other devices on your Wi-Fi, with a QR code, or a public HTTPS link through
+  Cloudflare.
+
+### Debug
+
+| Tab | What it does |
+|---|---|
+| **Requests & Queries** | Every request to the site with its SQL queries. See [the next section](#requests--queries-live-sql-profiler). |
+| **Logs** | `storage/logs` as readable entries: level, message and stack trace, with click-to-open file links, filters and live updates. |
+| **Dumps** | Catches `dump()` calls from your code and shows them here instead of in the page, with the file and line. |
+| **Mail** | Mail the project sends, read from Mailpit or from the `log` mail driver, with HTML preview. |
+| **Tests** | Runs Pest or PHPUnit and shows each test's result and time. A failure opens at the exact line in your editor. |
+
+### Code
+
+| Tab | What it does |
+|---|---|
+| **Models** | Your Eloquent models with their table, columns, relations, casts and fillable fields. |
+| **Routes** | All routes, with search and a filter by method. Shows middleware and opens the controller in your editor. |
+| **Tinker** | Runs PHP in your project with Laravel loaded and shows the result. Keeps a history. |
+| **Translations** | Your `lang/` files side by side for every language. JSON translations can be edited here; PHP files open in your editor. |
+| **Packages** | Composer and npm packages: outdated versions and known security advisories, with update buttons. |
+
+### Runtime
+
+| Tab | What it does |
+|---|---|
+| **Environment** | Edits `.env` like Cloudflare or Vercel environment variables. See [details below](#editing-env). |
+| **Queues & Cron** | Queue workers, failed jobs (retry or delete) and the scheduler. See [details below](#queues-and-the-scheduler). |
+| **Cache & Redis** | Lists cache keys with their TTL and value. Delete one key or clear the whole cache. |
+| **Vite & Assets** | Starts and stops `npm run dev`, shows its output, and runs `npm run build`. |
+| **Storage Gallery** | Browses the files in `storage/app/public`: preview, search, delete, and fix the `public/storage` link. |
+
+### Ship
+
+| Tab | What it does |
+|---|---|
+| **Git** | Branch, changed files and diffs. Commit, pull, push, switch or create branches, stash and pop. |
+| **Time Machine** | A checkpoint saves `.env`, a database snapshot and `storage/app/public` together. **Restore** brings them back, and saves the current state first so you can undo. |
+| **Deploy** | Deploys the project to one of your servers. |
+
+#### Editing .env
+
+- Variables are shown as **Text** or **Secret**. Secrets stay hidden until you click the eye icon.
+- You can add, edit and delete variables. **Import .env** takes a pasted file, and one button adds
+  what `.env.example` has that `.env` is missing.
+- Nothing is written until you press **Save**. The file's comments and order are kept.
+- After saving, buttons let you apply the change: clear Laravel's config cache, restart the app, or
+  redeploy on a server.
+- You can switch between `.env`, `.env.local`, `.env.production` and others, or create a new file.
+
+#### Queues and the scheduler
+
+- **Supervisor worker:** runs `queue:work`, or `horizon` when the project uses Laravel Horizon. You
+  choose the queues, the number of processes, tries, timeout and sleep. The worker's live output is
+  shown here.
+- **Scheduler:** one line in your own crontab runs `artisan schedule:run` every minute. Laravel Dev
+  never touches your other cron lines. You can also see `schedule:list` and run the scheduler once.
+- **Backups:** a backup now, or scheduled daily or weekly backups, with how many to keep. They can be
+  uploaded to one of your servers over SSH.
+
+---
+
+## Requests & Queries (Live SQL profiler)
+
+This tab shows every request to the site, with the SQL queries each one ran, while you use the site.
+
+### Turning it on
+
+1. Open the site → **Debug → Requests & Queries**.
+2. Turn on **Live SQL & Profiler**. Laravel Dev adds a small development-only package
+   (`laravel-dev/profiler`) to the project with Composer. The progress shows in the Activity panel
+   and takes 10 to 30 seconds.
+3. Open a few pages of your site. The requests appear in the list.
+
+> **Note.** Enabling the profiler changes `composer.json` and `composer.lock` in the project. Don't
+> commit those changes. Turn the profiler off before you commit, and the two files go back to what
+> they were.
+
+Without the profiler, the tab still shows requests from nginx, but with only the address, status,
+size and time.
+
+### Request inspector
+
+Click a request to open it on the side. Use **↑** and **↓** to move to the previous or next request,
+and **Esc** to close it.
+
+| Tab | Contents |
+|---|---|
+| **Headers** | Full URL, method, status and remote address; the route, controller and middleware; response headers and request headers |
+| **Payload** | Query string parameters, the request body (form or JSON) and uploaded files |
+| **Response** | The response body, formatted and highlighted for JSON. The first 24 KB is kept. |
+| **Cookies** | Cookie names and their flags (`HttpOnly`, `Secure`, `SameSite`). Values are never recorded. |
+| **Timing** | A waterfall: boot time, each query at the moment it started, your code, and nginx's total time |
+| **Queries** | Every SQL query of the request, with its bindings, time and calling file. Copy or `EXPLAIN` any of them. |
+| **Context** | Logged-in user, cache hits and misses, rendered views, outgoing HTTP calls, dispatched jobs and memory |
+| **cURL** | A ready command to repeat the request from a terminal |
+
+### Query inspector
+
+Below the request list, queries are grouped by their shape. A badge marks the slow ones and the
+repeated ones (**N+1**). Click a query to see:
+
+| Tab | Contents |
+|---|---|
+| **SQL** | The query, formatted; run count, average, fastest, slowest and p95 time; its bindings |
+| **Executions** | Every time it ran: when, how long, from which request (click it to open that request) and from which line of code |
+| **Callers** | The files and lines that call this query, and how many times each |
+| **Explain** | The database's execution plan. The query itself is **not** run. Available for `SELECT` queries only. |
+
+---
+
+## Database manager
+
+The **Database** page is a database manager inside the app, similar to Navicat.
+
+**Supported databases:** MySQL, MariaDB, PostgreSQL and SQLite.
+
+**Connections** on the left come from three places:
+
+- your local database server;
+- each project's `.env` (`DB_*` or `DATABASE_URL`, and Django's `db.sqlite3`);
+- connections you add yourself.
+
+**Editing tables:**
+
+- Double-click a cell to edit it, add or delete rows, then press **Save** (`Ctrl+S`). All changes are
+  saved in one transaction.
+- Filter with a `WHERE` clause or search every column. Sort by clicking a column header. Page through
+  large tables.
+- Right-click a cell to copy its value, copy the row as JSON or as an `INSERT`, filter by the value,
+  or set it to `NULL`.
+
+**Structure and SQL:**
+
+- The **Structure** and **DDL** tabs show the table's definition.
+- You can rename, empty or drop tables, and create or drop databases.
+- Write and run your own SQL in query tabs (`Ctrl+Enter`).
+
+**Import and export:**
+
+- Export a table as SQL, CSV or JSON, or a whole database as SQL.
+- Import an `.sql` file.
+
+**On a server:** for a project on one of your servers, the page opens that server's database through
+the SSH connection. No port is opened on the server.
+
+---
+
+## Remote servers (SSH)
+
+Open **Servers → Add server**, or pick a host from your `~/.ssh/config`. Nothing is installed on the
+server; Laravel Dev uses your normal `ssh` client, keys and ssh-agent.
+
+- **Overview:** CPU, memory, disk and uptime. Start, stop and restart nginx, MySQL/MariaDB, PHP-FPM,
+  Redis, Supervisor and other services.
+- **Sites:** Laravel, Next.js, Nuxt and Django projects found on the server, each with a **Deploy**
+  button that adapts to the type:
+  - **Laravel:** `git pull` → `composer install --no-dev` → `migrate --force` → `optimize` → `queue:restart`
+  - **Next.js / Nuxt:** `git pull` → `npm ci` (or pnpm, yarn, bun) → `build` → restart with pm2 or systemd
+  - **Django:** `git pull` → `pip install -r requirements.txt` → `migrate` → `collectstatic` → restart the service
+- Each site also has artisan and `manage.py` commands, maintenance mode, and live logs from
+  `laravel.log`, pm2 or journalctl.
+- **Files:** browse, upload, download (folders as `.tar.gz`), rename and delete. Clicking a file opens
+  it in your local editor, and every save is uploaded back to the server.
+- **SSH terminal:** opens your terminal already connected, in the site's folder when you open it from
+  a site.
+
+Key-based login is recommended. Password logins are asked once per connection.
+
+---
+
+## Services and PHP versions
+
+The **Services** page shows each service's status, with start, stop and restart buttons: nginx,
+MariaDB/MySQL, every PHP-FPM version, Redis, Supervisor and cron.
+
+**Extra services**, installed with one click:
+
+| Service | Use | Web page |
+|---|---|---|
+| **Mailpit** | Catches all outgoing mail locally | `http://127.0.0.1:8025` |
+| **Redis** | Cache, queues and sessions | – |
+| **Meilisearch** | Search for Laravel Scout | `http://127.0.0.1:7700` |
+| **MinIO** | S3-compatible file storage | `http://127.0.0.1:9001` |
+
+After installing one, **Use in project** writes the right settings into a project's `.env`. MinIO
+gets a random password, stored in `~/.config/laravel-dev/minio.env`.
+
+**For each installed PHP version** you can:
+
+- turn Xdebug on or off;
+- change `php.ini` values such as `memory_limit` and `upload_max_filesize`;
+- install extensions.
+
+Each project uses its own PHP version, which you can change in the site's Overview.
+
+---
+
+## Settings
+
+- **www folder:** where new and moved projects live, for example `~/Sites` or `/var/www`.
+- **Default PHP version** for new projects.
+- **Editor** used for "open in editor" links, chosen from the editors found on your system.
+- **Theme:** light, dark or system.
+- **Language:** English or Arabic. Arabic switches the layout to right-to-left.
+- **Tray:** keep running in the tray when the window is closed, and launch at login.
+- **Updates:** check for a new version.
+- **Vault:** an encrypted store for passwords and tokens you use with servers and deploys.
+
+---
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| `Ctrl+K` | Command palette: search sites, pages, actions and artisan commands |
+| `Ctrl+N` | Add a site |
+| `Ctrl+F` | Search sites |
+| `Ctrl+R` | Refresh |
+| `` Ctrl+` `` | Show or hide the Activity panel |
+| `Ctrl+1` … `Ctrl+5` | Sites, Database, Servers, Services, Settings |
+| `Esc` | Close the open dialog, panel or inspector |
+| `↑` / `↓` | Previous or next item in the request and query inspectors |
+
+On the Database page:
+
+| Keys | Action |
+|---|---|
+| `Ctrl+Enter` | Run the query |
+| `Ctrl+S` | Save edits |
+| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
+| `F5` | Reload rows |
+| `Delete` | Delete the selected rows |
+
+On macOS, use `Cmd` instead of `Ctrl`.
+
+---
+
+## Command line (CLI)
+
+Everything in the app can also be done from a terminal with `laravel-dev` (Linux).
+
+**Projects**
 
 ```bash
-LARAVEL_DEV_BASE_DIR="$PWD" LARAVEL_DEV_DEBUG=1 bin/laravel-dev app
+laravel-dev create shop 8.4                    # new Laravel project at http://shop.test
+laravel-dev link shop ~/code/shop 8.3          # serve an existing folder
+laravel-dev git-clone shop https://github.com/me/shop.git 8.4
+laravel-dev create-app next web                # new Next.js app (also: nuxt, django)
+laravel-dev link-app web ~/code/web next       # existing Next/Nuxt/Vite/Node/Django app
+laravel-dev list                               # all projects
+laravel-dev repair shop                        # rebuild nginx config, permissions, database
+laravel-dev doctor shop                        # health checks
+laravel-dev unlink shop                        # stop serving it (files are kept)
+laravel-dev delete shop                        # remove the project
 ```
 
-To work on the design in a normal browser, serve `ui/web/` and open `index.html`; outside the app it runs against built-in demo data:
+**HTTPS and sharing**
 
 ```bash
-python3 -m http.server -d ui/web 4111   # then open http://127.0.0.1:4111
+laravel-dev secure shop                        # trusted https://shop.test
+laravel-dev expose shop lan                    # reachable from your Wi-Fi
+laravel-dev expose shop tunnel                 # public HTTPS link through Cloudflare
 ```
 
-Try the macOS/Windows window and portable mode on Linux (needs `pip install pywebview`):
+**Queue workers and the scheduler**
 
 ```bash
-LARAVEL_DEV_SHELL=webview LARAVEL_DEV_MODE=portable python3 ui/app.py
+laravel-dev worker-setup shop
+laravel-dev worker-config shop queues=high,default processes=3
+laravel-dev worker restart shop
+laravel-dev worker log shop
+laravel-dev cron enable shop
+laravel-dev cron status shop
 ```
 
-Checks:
+**Profiler**
 
 ```bash
-python3 -m py_compile ui/*.py && for f in ui/web/*.js; do node --check "$f"; done && bash -n bin/laravel-dev core/*.sh
+laravel-dev profiler enable shop
+laravel-dev profiler status shop
+laravel-dev profiler disable shop
 ```
 
-### How the app works
-
-- The UI never touches the system itself. It sends requests over the web view's message bridge
-  (WebKit script messages on Linux, `window.pywebview.api` on macOS/Windows) to `ui/backend.py`;
-  there is no HTTP server and no open port.
-- Every input is validated in `build_action()` in `ui/sites.py`, then the matching `laravel-dev` CLI
-  command runs on a pseudo-terminal and its output streams into the Activity panel.
-- Two modes. **Managed** (Linux with the CLI): nginx serves every project on a `.test` domain.
-  **Portable** (macOS, Windows, or `LARAVEL_DEV_MODE=portable`): nothing on the system is
-  changed; each project runs its own server on a localhost port (`php artisan serve`,
-  `npm run dev`, `manage.py runserver`) and the Services page shows the tools found on PATH.
-  Config lives in `~/Library/Application Support/LaravelDev` (macOS) or `%APPDATA%\LaravelDev`
-  (Windows). Windows' OpenSSH has no ControlMaster, so servers need key / ssh-agent logins there.
-- Linking with "Move / Copy / Shortcut" runs `laravel-dev adopt` first (with sudo when the www
-  folder is root-owned, e.g. `/var/www`), then links the project at its new place.
-- The Database page reads connections from Settings (the local server), from each linked site's
-  `.env` (`DB_*` or `DATABASE_URL`, Django's `db.sqlite3`) and from saved connections in
-  `connections.json` (mode 600). Opening a server site's database forwards a local port over the
-  existing SSH connection (`ssh -O forward`), so nothing is exposed on the server.
-- Memory: drivers are imported on first use, idle DB connections close after two minutes, grids
-  are paginated (≤1000 rows, long values truncated and fetched on demand), tabs not looked at
-  recently drop their rows, exports/imports stream, and WebKit runs with the document-viewer
-  cache model and no page cache.
-- When a command needs root, the CLI asks for the password through a GUI askpass dialog
-  (zenity / ssh-askpass). Expect one password prompt per privileged action.
-- Non-PHP apps get a port in 4100–4999. Nginx proxies `<name>.test` to it and presents every
-  request as `Host`/`Origin: localhost:<port>`, which Vite/Nuxt host checks, Django
-  `ALLOWED_HOSTS`/CSRF and Next Server Actions accept without project changes. The dev server
-  runs in its own session with a pid file in `~/.config/laravel-dev/runtime/projects/`; quitting
-  the app stops it.
-- Remote servers use the system `ssh` client, so `~/.ssh/config`, keys, ssh-agent and
-  `known_hosts` apply. One shared connection per server is opened with `ssh -f -N`
-  (ControlMaster, kept 15 min) and every other command reuses it with `ControlMaster=no`;
-  password, passphrase and new host-key prompts go through `ui/ssh-askpass.sh`.
-  Saved servers live in `~/.config/laravel-dev/servers.json` (no secrets). A remote sudo
-  password, when needed, stays in memory and is sent on stdin, never on the command line.
-
-## Release Workflow
-
-Update the version first:
+**Backups**
 
 ```bash
-nano VERSION
+laravel-dev backup-run shop full               # full, db or storage
+laravel-dev backup-schedule shop daily 7       # daily, keep 7
+laravel-dev backup-prune shop 5
 ```
 
-Build the release:
+**Services and PHP**
 
 ```bash
-./release/build-release.sh
+laravel-dev start                              # start nginx, database and PHP-FPM
+laravel-dev stop
+laravel-dev service restart nginx
+laravel-dev service-install redis              # also: mailpit, meilisearch, minio
+laravel-dev php-versions
+laravel-dev php 8.4 xdebug on
+laravel-dev php-ini 8.4 memory_limit 512M
+laravel-dev php-ext 8.4 install redis
 ```
 
-This generates:
-
-- `dist/laravel-dev-<version>.tar.gz`
-- `dist/laravel-dev-<version>.tar.gz.sha256`
-- `dist/laravel-dev-<version>-installer.sh`
-- `./laravel-dev-installer.sh`
-
-It also syncs the latest public release assets into `github-release/`.
-
-## Public Repository Workflow
-
-After building a release, update the public release directory:
-
-- Keep `github-release/laravel-dev-installer.sh` as the main installer
-- Keep `github-release/laravel-dev-<version>-installer.sh` as the versioned installer
-- Keep `github-release/laravel-dev-tool.tar.gz` as the packaged archive for the public repo
-- Keep `github-release/laravel-dev-<version>.tar.gz.sha256` as the checksum file
-- Update `github-release/README.md` so it matches the current public release
-
-Recommended publishing flow:
-
-1. Build the release in this private repository.
-2. Verify the generated files in `dist/`.
-3. Copy the final public files into `github-release/`.
-4. Push only `github-release/` contents to the public repository.
-
-## Branding And UI Assets
-
-Current branding files:
-
-- `assets/laravel-dev.svg`
-- `assets/laravel-dev.png`
-- `ui/web/logo.svg`
-- `assets/laravel-dev.desktop`
-
-These assets are used in:
-
-- The app sidebar
-- The Linux app window and tray icon
-- The desktop launcher
-- Installed system icons
-
-## Installer Notes
-
-The installer is designed for Linux systems and attempts to:
-
-- Detect the package manager
-- Install required dependencies automatically when possible
-- Install the app under `/opt/laravel-dev`
-- Register the desktop entry
-- Install the app icon
-- Enable and start runtime services when possible
-
-Supported package manager families in the current installer:
-
-- `apt`
-- `pacman`
-- `dnf`
-- `yum`
-- `zypper`
-
-The installer now also attempts to install:
-
-- `cloudflared` when available for public tunnel workflows
-- `phpMyAdmin` when available for local database inspection
-
-## Maintenance Notes
-
-- This project is script-based, so full source-code hiding is not realistic on Linux after shipping a release package.
-- The private/public split is still useful for keeping the main development history and raw source out of the public download repository.
-- The public repository should stay clean and limited to installable artifacts and user-facing documentation.
-
-## Quick Commands
-
-Reinstall locally:
+**The app**
 
 ```bash
-sudo ./install.sh
+laravel-dev app
 ```
 
-Rebuild release:
+Run `laravel-dev` with no arguments to see every command.
 
-```bash
-./release/build-release.sh
-```
+---
 
-Uninstall from a machine:
+## Where your data is stored
+
+| What | Where |
+|---|---|
+| The app (Linux) | `/opt/laravel-dev` |
+| Settings, project list, saved servers | `~/.config/laravel-dev/` |
+| Time Machine checkpoints | `~/.config/laravel-dev/checkpoints/` |
+| Worker and scheduler logs | `~/.local/log/laravel-dev/` |
+| nginx site configs | your distribution's nginx sites folder (`laravel-dev-*` files) |
+| Supervisor workers | `/etc/supervisor/conf.d/laravel-dev-<project>.conf` |
+| The app (macOS) | `~/Applications/Laravel Dev.app` and `~/Library/Application Support/LaravelDev` |
+| The app (Windows) | `%LOCALAPPDATA%\Programs\LaravelDev` and `%APPDATA%\LaravelDev` |
+
+Laravel Dev doesn't send your projects, code or data anywhere. The only outside connections are the
+update check, the tools you start yourself (Composer, npm, Git, SSH, Cloudflare tunnels), and
+installing packages.
+
+---
+
+## Updating
+
+Download the latest installer and run it again. Your settings and projects are kept.
+
+The app also checks for new versions once a day and shows a notice when one is available. You can
+check yourself from **Settings → Updates**.
+
+---
+
+## Uninstalling
+
+**Linux**
 
 ```bash
 sudo /opt/laravel-dev/uninstall.sh
 ```
+
+This removes the app, its command, its menu entry, its cron lines and its Supervisor workers. Your
+project folders and databases are **not** deleted. To stop serving the sites first, run
+`laravel-dev unlink <project>` for each one before uninstalling.
+
+**macOS**
+
+```bash
+bash ~/Library/Application\ Support/LaravelDev/install/uninstall.command
+```
+
+**Windows:** go to **Settings → Apps → Installed apps → Laravel Dev → Uninstall**.
+
+---
+
+## Troubleshooting
+
+**The app window doesn't open.** Install the GUI libraries manually:
+
+```bash
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
+# if 4.1 isn't available:
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.0
+```
+
+On Arch: `sudo pacman -S python-gobject gtk3 webkit2gtk-4.1`.
+
+**`http://name.test` doesn't load.**
+
+1. Check that nginx and PHP-FPM are running on the **Services** page, or run `laravel-dev start`.
+2. Run **Repair** on the site, or `laravel-dev repair name`.
+3. Make sure your browser isn't using a proxy or a "secure DNS" setting that skips `/etc/hosts`.
+
+**502 Bad Gateway.** The PHP-FPM version the site uses isn't running. Start it on the Services page, or
+pick another PHP version for the site.
+
+**Permission errors in `storage` or `bootstrap/cache`.** Open the site's **Doctor** and press **Fix**,
+or run **Repair**.
+
+**Turning on the profiler fails.**
+
+- Open the Activity panel to see Composer's real error message.
+- Composer must be installed, and the project must install cleanly with `composer install`.
+- If the step fails, `composer.json` and `composer.lock` are restored automatically.
+
+**Requests & Queries shows a notice with a Repair button.** Press it once, so the site gets its own
+nginx timing log.
+
+**No tray icon.** Install `gir1.2-ayatanaappindicator3-0.1` (Debian/Ubuntu) or
+`libayatana-appindicator` (Arch), then restart the app. GNOME also needs the
+"AppIndicator and KStatusNotifierItem Support" extension.
+
+**Something else.** Every failed action leaves its full output in the **Activity** panel. That output
+is the most useful thing to include when you report a problem.

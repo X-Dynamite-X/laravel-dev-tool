@@ -3,9 +3,11 @@ web view on macOS/Windows) only carries messages: see shell_gtk.py and
 shell_webview.py. Every api_* method here is callable from app.js.
 """
 
+import datetime
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,12 +15,18 @@ from pathlib import Path
 
 import apps
 import envfile
+import laravel_dev
 import osutil
+import perf
 import sites
 from database import DatabaseManager, DBError, friendly_error, spec_from_env
 from remote import Remote, RemoteError
 from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
 from tasks import TaskRunner
+from vault import VaultManager
+
+NON_EMPTY_RE = re.compile(r"^.+$")
+DUMPS_FORMAT = "tcp://127.0.0.1:9912"  # dumps.DUMPS_PORT
 
 # Called on the UI thread: they start tasks or touch UI state.
 MAIN_THREAD = ("run", "cancel", "save")
@@ -34,9 +42,33 @@ class Backend:
         self.prefs = sites.load_prefs()
         self.runner = TaskRunner(self.emit, shell.post, {"LARAVEL_DEV_BASE_DIR": str(BASE_DIR), "LARAVEL_DEV_GUI": "1"})
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
-        self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections)
+        self.vault = VaultManager(CONFIG_DIR)
+        self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
         self._auto_cache = (0.0, [])
+        self._watcher_stop = threading.Event()
+        self._last_log_errors = {}
+        self._last_failed_jobs = {}
+        self._last_mail_count = None
+        self._notified_perf_ids = set()
+        self._watcher_thread = threading.Thread(target=self._notification_watcher, daemon=True, name="ld-notify-watcher")
+        self._watcher_thread.start()
+        import dumps
+        self.dumps_server = dumps.get_dumps_server(lambda event: shell.post(self.emit, event))
+        try:
+            if any(DUMPS_FORMAT in (Path(s.get("path", "")) / ".env").read_text(errors="replace")
+                   for s in sites.list_sites() if (Path(s.get("path", "")) / ".env").is_file()):
+                self.dumps_server.start()
+        except Exception:
+            pass
+        try:
+            perf.ensure_udp_server(emit_fn=lambda event: shell.post(self.emit, event))
+        except Exception:
+            pass
+        try:
+            sites.start_uptime_monitor()
+        except Exception:
+            pass
 
     # ── bridge ──────────────────────────────────────────────
     def emit(self, event):
@@ -49,8 +81,104 @@ class Backend:
         if task.get("site") or task["title"].endswith("services"):
             self.shell.refresh_tray()
         if not self.shell.is_active():
+            if not self.prefs.get("notify_task_fail", True) and task.get("status") in ("error", "success"):
+                return
             body = {"success": "Finished successfully.", "cancelled": "Cancelled."}.get(task["status"], "Failed — open Laravel Dev for details.")
             self.shell.notify(task["title"], body, task["id"])
+
+    def _notification_watcher(self):
+        """Background thread monitoring logs, queue failed jobs, and mail for desktop notifications."""
+        tick = 0
+        while not self._watcher_stop.wait(30):
+            tick += 1
+            if self._watcher_stop.is_set():
+                break
+            try:
+                # 1. Check today's log errors for linked Laravel sites every 30s
+                if self.prefs.get("notify_log_errors", True):
+                    for site in sites.list_sites():
+                        if site.get("type") == "laravel" and site.get("linked") and site.get("exists"):
+                            name = site["name"]
+                            errs = site.get("log_errors_today", 0)
+                            if name in self._last_log_errors:
+                                prev = self._last_log_errors[name]
+                                if errs > prev:
+                                    diff = errs - prev
+                                    self.shell.post(self.shell.notify,  # GTK calls belong on the main thread
+                                        f"Laravel Error · {name}",
+                                        f"{diff} new error(s) logged in laravel.log",
+                                        f"log-err-{name}"
+                                    )
+                            self._last_log_errors[name] = errs
+
+                # 2. Check Mailpit messages every 30s
+                if self.prefs.get("notify_mail", True):
+                    try:
+                        import urllib.request
+                        req = urllib.request.Request("http://127.0.0.1:8025/api/v1/messages?limit=1", headers={"Accept": "application/json"})
+                        with urllib.request.urlopen(req, timeout=2.0) as resp:
+                            if resp.status == 200:
+                                data = json.loads(resp.read().decode("utf-8"))
+                                total = data.get("total", 0)
+                                if self._last_mail_count is not None and total > self._last_mail_count:
+                                    diff = total - self._last_mail_count
+                                    self.shell.post(self.shell.notify,
+                                        "Mailpit · New Email",
+                                        f"{diff} new message(s) captured in Mailpit",
+                                        "mailpit-new"
+                                    )
+                                self._last_mail_count = total
+                    except Exception:
+                        pass
+
+                # 3. Check queue failed jobs every 2 minutes (every 4 ticks)
+                if tick % 4 == 0 and self.prefs.get("notify_failed_jobs", True):
+                    for site in sites.list_sites():
+                        if site.get("type") == "laravel" and site.get("linked") and site.get("exists") and (site.get("worker") or site.get("worker_configured")):
+                            name = site["name"]
+                            try:
+                                q = laravel_dev.get_queue_status(site["path"], php_bin=sites.php_binary(site.get("php")))
+                                fcount = q.get("failed_count", 0)
+                                if name in self._last_failed_jobs:
+                                    prev_f = self._last_failed_jobs[name]
+                                    if fcount > prev_f:
+                                        diff = fcount - prev_f
+                                        self.shell.post(self.shell.notify,
+                                            f"Queue Job Failed · {name}",
+                                            f"{diff} queue job(s) failed execution",
+                                            f"queue-fail-{name}"
+                                        )
+                                self._last_failed_jobs[name] = fcount
+                            except Exception:
+                                pass
+
+                # 4. Check for new N+1 alerts or 5xx server errors every 30s
+                if self.prefs.get("notify_perf_issues", True):
+                    for site in sites.list_sites():
+                        if not site.get("linked"):
+                            continue
+                        name = site["name"]
+                        with perf._PERF_LOCK:
+                            recent_reqs = list(perf._SITE_REQUESTS.get(name, []))[:5]
+                        for r in recent_reqs:
+                            req_id = r.get("id")
+                            if req_id and req_id not in self._notified_perf_ids:
+                                self._notified_perf_ids.add(req_id)
+                                n1_alerts = r.get("insights", {}).get("n_plus_one", [])
+                                if n1_alerts:
+                                    self.shell.post(self.shell.notify,
+                                        f"N+1 Query Alert · {name}",
+                                        f"{len(n1_alerts)} potential N+1 bottleneck(s) in {r.get('uri', '/')}",
+                                        f"perf-n1-{name}"
+                                    )
+                                elif r.get("status", 200) >= 500:
+                                    self.shell.post(self.shell.notify,
+                                        f"5xx Server Error · {name}",
+                                        f"HTTP {r.get('status')} on {r.get('uri', '/')}",
+                                        f"perf-5xx-{name}"
+                                    )
+            except Exception:
+                pass
 
     def handle(self, raw):
         """Entry point for a message from app.js: {"id", "method", "params"}."""
@@ -100,11 +228,32 @@ class Backend:
     def start_action(self, action, params):
         if action.startswith("remote-"):
             title, argv, env, data = self.remote.build_task(action, params)
-            return self.runner.start(title, argv, env_extra=env, stdin_data=data).summary()
+            site_name = params.get("site_name") or params.get("name")
+            task = self.runner.start(title, argv, site=site_name, env_extra=env, stdin_data=data)
+            if action in ("remote-deploy", "remote-rollback") and site_name:
+                def on_task_finish(t):
+                    try:
+                        laravel_dev.record_deploy_history(
+                            CONFIG_DIR,
+                            site_name,
+                            action="rollback" if action == "remote-rollback" else "deploy",
+                            server_id=params.get("server", ""),
+                            status=t.status,
+                            message=f"Exit code: {t.code}" if t.code != 0 else "Completed successfully",
+                        )
+                    except Exception:
+                        pass
+                task.on_done = on_task_finish
+            return task.summary()
         spec = sites.build_action(action, params)
         return self.runner.start_steps(spec["title"], spec["steps"], spec["site"]).summary()
 
     def shutdown(self):
+        self._watcher_stop.set()
+        if hasattr(self, "dumps_server"):
+            self.dumps_server.stop()
+        laravel_dev.stop_all_tinker()
+        laravel_dev.stop_all_tunnels()
         for task in self.runner.running():
             self.runner.cancel(task.id)
         for site in sites.list_sites():  # dev servers belong to the app's session
@@ -132,7 +281,13 @@ class Backend:
             "sites": sites.list_sites(),
             "services": sites.list_services(),
             "tasks": [t.summary() for t in self.runner.tasks.values()],
+            "vault": self.vault.status(),
         }
+
+    def api_version_check(self, p):
+        force = bool(p.get("force"))
+        curr = (BASE_DIR / "VERSION").read_text().strip() if (BASE_DIR / "VERSION").is_file() else "2.0.0"
+        return sites.check_for_updates(CONFIG_DIR, curr, force=force)
 
     def api_sites(self, _p):
         return sites.list_sites()
@@ -146,10 +301,400 @@ class Backend:
     def api_tools(self, _p):
         return sites.list_tools()
 
+    def api_php_info(self, p):
+        version = p.get("version") or (sites.php_versions()[0] if sites.php_versions() else "8.4")
+        return sites.php_config_info(version)
+
     def api_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
-        log = sites.tail_file(os.path.join(site["path"], "storage", "logs", "laravel.log"))
-        return {"text": log if log is not None else "", "exists": log is not None}
+        file_name = p.get("file") or "laravel.log"
+        offset = int(p.get("offset", 0))
+        inode = int(p.get("inode", 0))
+        mode = p.get("mode") or "structured"
+        return laravel_dev.parse_laravel_logs(
+            site["path"],
+            file_name=file_name,
+            offset=offset,
+            inode=inode,
+            mode=mode,
+        )
+
+    def api_tinker(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        code = p.get("code") or ""
+        return laravel_dev.run_tinker(site["path"], php_bin=php_bin, code=code, site_name=site["name"])
+
+    def api_tinker_stop(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(name)
+        killed = laravel_dev.stop_tinker(name) or laravel_dev.stop_tinker(site["path"])
+        return {"ok": True, "stopped": killed}
+
+    def api_mail(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.fetch_captured_mail(site["path"], site_name=site["name"])
+
+    def api_mail_message(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        msg_id = p.get("id") or ""
+        source = p.get("source") or "mailpit"
+        return laravel_dev.fetch_mail_message(site["path"], msg_id, source=source)
+
+    def api_mail_clear(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        ids = p.get("ids")
+        return laravel_dev.clear_captured_mail(site["path"], site_name=site["name"], ids=ids)
+
+    def api_queue_status(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        res = laravel_dev.get_queue_status(site["path"], php_bin=php_bin)
+        res["worker_running"] = bool(site.get("worker"))
+        details = sites.site_details(site["name"])
+        dev_tools = details.get("dev_tools", {})
+        res["dev_tools"] = dev_tools
+        if dev_tools.get("horizon"):
+            res["horizon_status"] = laravel_dev.check_horizon_status(site["path"], php_bin=php_bin)
+        return res
+
+    def api_queue_retry(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.retry_failed_job(site["path"], php_bin=php_bin, job_id=p.get("id", "all"))
+
+    def api_queue_forget(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.forget_failed_job(site["path"], php_bin=php_bin, job_id=p.get("id", "all"))
+
+    def api_queue_delete_pending(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.clear_pending_jobs(site["path"], php_bin=php_bin, job_id=p.get("id", "all"))
+
+    def api_worker_log(self, p):
+        return sites.worker_log(require(NAME_RE, p.get("name"), "site name"))
+
+    def api_supervisor_programs(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return sites.list_supervisor_programs(site["name"])
+
+    def api_supervisor_program_log(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        program = require(re.compile(r"^[a-zA-Z0-9_-]+$"), p.get("program"), "program name")
+        log_name = f"laravel-dev-{site['name']}.log" if program == "worker" else f"laravel-dev-{site['name']}-{program}.log"
+        log_file = Path.home() / ".local" / "log" / "laravel-dev" / log_name
+        if not log_file.is_file():
+            return {"exists": False, "text": ""}
+        text = osutil.tail_file(log_file, lines=100)
+        return {"exists": True, "text": text}
+
+    def api_scheduler_log(self, p):
+        return sites.scheduler_log(require(NAME_RE, p.get("name"), "site name"))
+
+    def api_schedule_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_schedule_list(site["path"], php_bin=php_bin)
+
+    def api_schedule_run(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.run_scheduled_task(
+            site["path"],
+            php_bin=php_bin,
+            command=p.get("command", ""),
+            task_index=p.get("index"),
+        )
+
+    def api_backup_create(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.create_backup(site["path"], backup_type=p.get("type", "full"), custom_name=p.get("custom_name"))
+
+    def api_backup_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.list_backups(site["path"])
+
+    def api_backup_estimate(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.estimate_backup(site["path"])
+
+    def api_backup_delete(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.delete_backup(site["path"], filename=p.get("filename", ""))
+
+    def api_backup_restore(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.restore_backup(site["path"], filename=p.get("filename", ""))
+
+    def api_backup_schedule_get(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.get_backup_schedule(site["name"])
+
+    def api_backup_schedule_set(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        freq = str(p.get("frequency") or "off").strip()
+        retention = int(p.get("retention") or 5)
+        btype = str(p.get("type") or "full").strip()
+        remote_id = str(p.get("remote") or "").strip()
+        if freq not in ("off", "daily", "weekly") or btype not in ("full", "db", "storage") \
+                or not re.fullmatch(r"[A-Za-z0-9._-]*", remote_id) or not 1 <= retention <= 999:
+            raise ValueError("Invalid backup schedule")
+        return laravel_dev.set_backup_schedule(site["name"], site["path"], frequency=freq, retention=retention, backup_type=btype, remote_id=remote_id)
+
+    def api_backup_prune(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        keep = int(p.get("keep") or 5)
+        return laravel_dev.prune_backups(site["path"], keep=keep)
+
+    def api_site_routes(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        force = bool(p.get("force"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_routes(site["path"], php_bin=php_bin, force=force)
+
+    def api_open_file(self, p):
+        path = p.get("path")
+        line = p.get("line")
+        # The profiler reports callers relative to the project (app/Models/User.php).
+        if path and not os.path.isabs(path) and p.get("name"):
+            root = os.path.realpath(sites.find_site(require(NAME_RE, p.get("name"), "site name"))["path"])
+            path = os.path.realpath(os.path.join(root, path))
+            if not path.startswith(root + os.sep):
+                raise ValueError("That file is outside the project")
+        if not path or not os.path.exists(path):
+            raise ValueError(f"File not found: {path}")
+        return osutil.open_in_editor(path, self.prefs.get("editor", ""), line=line)
+
+    def api_artisan_commands(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_artisan_commands(site["path"], php_bin=php_bin)
+
+    def api_site_doctor(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.check_site_health(site["path"], php_bin=php_bin)
+
+    def api_site_doctor_heal(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.heal_site(site["path"], php_bin=php_bin)
+
+    def api_tests_discover(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        import test_runner
+        return test_runner.discover_tests(site["path"])
+
+    def api_tests_run(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        filter_q = str(p.get("filter") or "").strip()
+        cov = bool(p.get("coverage", False))
+        stop_on_fail = bool(p.get("stop_on_failure", False))
+        import test_runner
+        return test_runner.run_tests_enhanced(site["path"], php_bin=php_bin, filter_query=filter_q, coverage=cov, stop_on_failure=stop_on_fail)
+
+    def api_package_audit(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        force = bool(p.get("force"))
+        return laravel_dev.audit_packages(site["path"], php_bin=php_bin, force=force)
+
+    def api_git_info(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return sites.git_extended_info(site["name"])
+
+    def api_git_diff(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return sites.git_file_diff(site["name"], file_path=str(p.get("file") or "").strip())
+
+    def api_dumps_list(self, p):
+        return self.dumps_server.list_dumps(site_name=p.get("name", ""))
+
+    def api_dumps_clear(self, _p):
+        self.dumps_server.clear()
+        return {"ok": True}
+
+    def api_dumps_status(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        env_file = Path(site["path"]) / ".env"
+        active = False
+        if env_file.is_file():
+            try:
+                import envfile
+                ed = envfile.to_dict(env_file.read_text(encoding="utf-8", errors="replace"))
+                active = ed.get("VAR_DUMPER_FORMAT") == DUMPS_FORMAT
+            except Exception:
+                pass
+        import dumps
+        config_cached = (Path(site["path"]) / "bootstrap" / "cache" / "config.php").is_file()
+        return {
+            "server_running": self.dumps_server.running,
+            "port": dumps.DUMPS_PORT,
+            "site_active": active,
+            "config_cached": config_cached,
+            "count": len(self.dumps_server.list_dumps(site["name"])),
+        }
+
+    def api_dumps_toggle(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        enable = bool(p.get("enable"))
+        env_file = Path(site["path"]) / ".env"
+        if not env_file.is_file():
+            return {"ok": False, "error": ".env file not found"}
+        import dumps
+        if enable and not self.dumps_server.running:
+            started = self.dumps_server.start()
+            if not started:
+                return {
+                    "ok": False,
+                    "error": f"Could not bind to port {dumps.DUMPS_PORT}. Another process (such as php artisan dump-server) may be using it."
+                }
+        elif not enable:
+            try:
+                other_active = False
+                for s in sites.list_sites():
+                    if s["name"] != site["name"]:
+                        ef = Path(s.get("path", "")) / ".env"
+                        if ef.is_file() and DUMPS_FORMAT in ef.read_text(errors="replace"):
+                            other_active = True
+                            break
+                if not other_active and self.dumps_server.running:
+                    self.dumps_server.stop()
+            except Exception:
+                pass
+
+        import envfile
+        text = env_file.read_text(encoding="utf-8", errors="replace")
+        changes = {"VAR_DUMPER_FORMAT": DUMPS_FORMAT if enable else None}
+        if "VAR_DUMPER_SERVER" in envfile.to_dict(text):
+            changes["VAR_DUMPER_SERVER"] = None
+        env_file.write_text(envfile.apply(text, changes), encoding="utf-8")
+        cached = (Path(site["path"]) / "bootstrap" / "cache" / "config.php").is_file()
+        return {"ok": True, "server_running": self.dumps_server.running, "site_active": enable, "config_cached": cached}
+
+    # ── Performance Monitor & Profiler (Phase 6) ─────────────────────────────
+
+    def api_perf_status(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        profiler = perf.check_profiler_status(site["path"])
+        log_file = Path(f"/var/log/nginx/laravel-dev/{site['name']}.json")
+        fallback_log = CONFIG_DIR / "logs" / f"{site['name']}.json"
+        return {
+            "nginx_available": log_file.is_file() or fallback_log.is_file(),
+            "profiler_installed": profiler["installed"],
+            "profiler_active": profiler["active"],
+            # Request traffic is universal; the SQL collector is currently a
+            # Laravel adapter and needs the managed installer to add Composer
+            # metadata safely.
+            "profiler_supported": sites.MANAGED and site.get("type") == "laravel",
+            "profiler_adapter": "laravel" if site.get("type") == "laravel" else "",
+        }
+
+    def api_perf_nginx(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        limit = max(1, min(int(p.get("limit") or 100), 500))
+        filter_assets = bool(p.get("filter_assets", True))
+        status = str(p.get("status") or "").strip()
+        min_dur = float(p.get("min_duration_ms") or 0.0)
+        search = str(p.get("search") or "").strip()
+        return perf.get_nginx_requests(
+            name, limit=limit, filter_assets=filter_assets,
+            status_filter=status, min_duration_ms=min_dur, search=search
+        )
+
+    def api_perf_requests(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        limit = max(1, min(int(p.get("limit") or 50), 200))
+        n_plus_one_only = bool(p.get("n_plus_one_only", False))
+        route = str(p.get("route") or "").strip()
+        return perf.get_profiled_requests(
+            name, limit=limit, n_plus_one_only=n_plus_one_only, route=route
+        )
+
+    def api_perf_telescope(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        limit = max(1, min(int(p.get("limit") or 100), 500))
+        category = str(p.get("category") or "requests").strip()
+        search = str(p.get("search") or "").strip()
+        status = str(p.get("status") or "").strip()
+        min_dur = float(p.get("min_duration_ms") or 0.0)
+        filter_assets = bool(p.get("filter_assets", True))
+        return perf.get_telescope_feed(
+            name, limit=limit, category=category, search=search,
+            status_filter=status, min_duration_ms=min_dur, filter_assets=filter_assets
+        )
+
+    def api_perf_detail(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        req_id = str(p.get("id") or "").strip()
+        return perf.get_request_detail(name, req_id)
+
+    def api_perf_clear(self, p):
+        name = require(NAME_RE, p.get("name"), "site name")
+        return perf.clear_perf_data(name)
+
+    def api_perf_profiler_toggle(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        enable = bool(p.get("enable", True))
+        if site.get("type") != "laravel":
+            raise ValueError("Detailed SQL profiling needs a framework adapter. This site still has universal request monitoring through Nginx.")
+        if not sites.MANAGED:
+            raise ValueError("Install the Laravel profiler from managed Linux mode. This site still has universal request monitoring when access logging is configured.")
+
+        bin_path = sites.BASE_DIR / "bin" / "laravel-dev"
+        cmd = [str(bin_path), "profiler", "enable" if enable else "disable", site["name"]]
+        # composer needs far longer than run_quiet's 10s, and its errors go to stderr.
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "message": "composer took longer than 10 minutes", "enabled": not enable}
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        return {"ok": proc.returncode == 0, "message": out[-2000:], "enabled": enable}
+
+    def api_share_info(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.get_share_info(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""))
+
+    def api_tunnel_start(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.start_tunnel(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""))
+
+    def api_tunnel_stop(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return {"ok": laravel_dev.stop_tunnel(site["name"])}
+
+    def api_deploy_target_get(self, p):
+        return laravel_dev.get_deploy_target(CONFIG_DIR, require(NAME_RE, p.get("name"), "site name"))
+
+    def api_deploy_target_save(self, p):
+        return laravel_dev.save_deploy_target(CONFIG_DIR, require(NAME_RE, p.get("name"), "site name"),
+                                              p.get("server", ""), p.get("path", ""), p.get("branch", "main"),
+                                              server_php=p.get("server_php", ""))
+
+    def api_vault_status(self, _p):
+        return self.vault.status()
+
+    def api_vault_set_key(self, p):
+        return self.vault.set_master_key(
+            p.get("password", ""),
+            old_password=p.get("old_password"),
+            migrator=self.db.rekey_secrets,
+        )
+
+    def api_vault_unlock(self, p):
+        return self.vault.unlock(p.get("password", ""))
+
+    def api_vault_lock(self, _p):
+        return self.vault.lock()
+
+    def api_vault_disable(self, p):
+        return self.vault.disable_vault(
+            p.get("password", ""),
+            migrator=self.db.rekey_secrets,
+        )
 
     def api_clear_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -447,6 +992,36 @@ class Backend:
     def api_db_hologram(self, p):
         return self.db.hologram(p.get("conn", ""), p.get("database") or "")
 
+    def api_db_generate_migration(self, p):
+        return self.db.generate_migration(p.get("conn", ""), p.get("database") or "", p.get("table") or "")
+
+    def api_db_generate_model(self, p):
+        return self.db.generate_model(p.get("conn", ""), p.get("database") or "", p.get("table") or "")
+
+    def api_db_seed_data(self, p):
+        return self.db.seed_data(p.get("conn", ""), p.get("database") or "", p.get("table") or "",
+                                 count=int(p.get("count", 25)), mode=p.get("mode", "code"))
+
+    def api_db_save_code(self, p):
+        return self.db.save_code_to_project(
+            p.get("site") or "",
+            p.get("type") or "model",
+            p.get("file_name") or "",
+            p.get("code") or "",
+            overwrite=bool(p.get("overwrite", False)),
+        )
+
+    def api_db_explain(self, p):
+        return self.db.explain_query(p.get("conn", ""), p.get("database") or "", p.get("sql") or "")
+
+    def api_db_diff(self, p):
+        return self.db.schema_diff(p.get("src_conn", ""), p.get("src_db") or "",
+                                  p.get("tgt_conn", ""), p.get("tgt_db") or "")
+
+    def api_db_sync(self, p):
+        stop_on_error = p.get("stop_on_error", True)
+        return self.db.execute_sync(p.get("tgt_conn", ""), p.get("tgt_db") or "", p.get("statements") or [], stop_on_error=stop_on_error)
+
     def api_db_rows(self, p):
         return self.db.rows(p.get("conn", ""), p.get("database") or "", p.get("table") or "", page=p.get("page", 1),
                             limit=p.get("limit", 100), sort=p.get("sort") or "", direction=p.get("dir") or "ASC",
@@ -541,3 +1116,425 @@ class Backend:
     def api_db_pick_sqlite(self, p, done):
         self.shell.choose("open", "Choose a SQLite database", lambda paths: done(paths[0] if paths else ""),
                           start=os.path.expanduser(p.get("current") or str(osutil.HOME)))
+
+    # ── Phase 7: Productivity & Developer Tools ──────────────────────────────
+
+    def api_models_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return {"ok": True, "models": laravel_dev.list_models(site["path"])}
+
+    def api_model_show(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        model_name = str(p.get("model") or "").strip()
+        if not model_name:
+            return {"ok": False, "error": "Model name required"}
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.show_model(site["path"], model_name, php_bin=php_bin)
+
+    def api_log_errors_aggregated(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        file_name = p.get("file") or "laravel.log"
+        return laravel_dev.get_aggregated_errors(site["path"], file_name=file_name)
+
+    def api_log_error_resolve(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        sig = str(p.get("signature") or "")
+        resolved = bool(p.get("resolved", True))
+        return laravel_dev.mark_error_resolved(site["path"], sig, resolved=resolved)
+
+    def api_route_test(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        method = str(p.get("method") or "GET").upper()
+        uri = str(p.get("uri") or "/")
+        if not uri.startswith("/"):
+            uri = "/" + uri
+        base = site.get("url") or f"http://{site['domain']}"
+        url = f"{base.rstrip('/')}{uri}"
+        headers = p.get("headers") or {}
+        body = p.get("body") or ""
+        return laravel_dev.test_route_request(url, method=method, headers=headers, body=body)
+
+    def api_about_info(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_about_info(site["path"], php_bin=php_bin)
+
+    def api_events_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_events_list(site["path"], php_bin=php_bin)
+
+    def api_config_show(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        cfg_name = str(p.get("config") or "app").strip()
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.get_config_show(site["path"], config_name=cfg_name, php_bin=php_bin)
+
+    def api_mailables_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return {"ok": True, "mailables": laravel_dev.list_mailables(site["path"])}
+
+    def api_mailable_render(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        mailable = str(p.get("mailable") or "").strip()
+        if not mailable:
+            return {"ok": False, "error": "Mailable name required"}
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.render_mailable(site["path"], mailable, php_bin=php_bin)
+
+    def api_translations_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.get_translations(site["path"], php_bin=sites.php_binary(site.get("php")))
+
+    def api_translation_save(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        loc = str(p.get("locale") or "en").strip()
+        key = str(p.get("key") or "").strip()
+        val = str(p.get("value") or "")
+        return laravel_dev.save_translation(site["path"], loc, key, val)
+
+    def api_db_snapshots_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return {"ok": True, "snapshots": laravel_dev.list_db_snapshots(site["name"])}
+
+    def api_db_snapshot_create(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        name = str(p.get("snapshot_name") or "snapshot").strip()
+        desc = str(p.get("description") or "").strip()
+        return laravel_dev.create_db_snapshot(site["path"], site["name"], name=name, description=desc)
+
+    def api_db_snapshot_restore(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        snap_id = str(p.get("snapshot_id") or "").strip()
+        return laravel_dev.restore_db_snapshot(site["path"], site["name"], snap_id)
+
+    def api_db_snapshot_delete(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        snap_id = str(p.get("snapshot_id") or "").strip()
+        return laravel_dev.delete_db_snapshot(site["name"], snap_id)
+
+    # ── Project Time Machine / Checkpoints ─────────────────────────────────
+    def api_checkpoint_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        import checkpoints
+        return {"ok": True, "checkpoints": checkpoints.list_checkpoints(site["name"])}
+
+    def api_checkpoint_create(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        import checkpoints
+        note = str(p.get("note") or "").strip()
+        include_storage = bool(p.get("include_storage", True))
+        return checkpoints.create_checkpoint(site["name"], site["path"], note=note, include_storage=include_storage)
+
+    def api_checkpoint_restore(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        cp_id = require(NAME_RE, p.get("id"), "checkpoint id")
+        import checkpoints
+        return checkpoints.restore_checkpoint(site["name"], site["path"], cp_id)
+
+    def api_checkpoint_delete(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        cp_id = require(NAME_RE, p.get("id"), "checkpoint id")
+        import checkpoints
+        return checkpoints.delete_checkpoint(site["name"], cp_id)
+
+    # ── Live Cache & Redis Explorer (Feature 5) ────────────────────────────
+    def api_cache_list(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import cache_explorer
+        q = str(p.get("query") or "").strip()
+        limit = max(1, min(int(p.get("limit") or 100), 500))
+        return cache_explorer.list_cache_keys(site_path, query=q, limit=limit)
+
+    def api_cache_get(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        php_bin = "php"
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+            php_bin = sites.php_binary(site.get("php"))
+        key = require(NON_EMPTY_RE, p.get("key"), "cache key")
+        import cache_explorer
+        return cache_explorer.get_cache_value(site_path, key, php_bin=php_bin)
+
+    def api_cache_delete(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        php_bin = "php"
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+            php_bin = sites.php_binary(site.get("php"))
+        key = require(NON_EMPTY_RE, p.get("key"), "cache key")
+        import cache_explorer
+        return cache_explorer.delete_cache_key(site_path, key, php_bin=php_bin)
+
+    def api_cache_flush(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        php_bin = "php"
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+            php_bin = sites.php_binary(site.get("php"))
+        import cache_explorer
+        return cache_explorer.flush_all_cache(site_path, php_bin=php_bin)
+
+    # ── Multi-Domain & Wildcard Subdomains (Feature 6) ─────────────────────
+    def api_domains_get(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        return sites.get_site_domains(site_name)
+
+    def api_domains_update(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        aliases = p.get("aliases")
+        if isinstance(aliases, str):
+            aliases = [a.strip() for a in aliases.replace(",", " ").split() if a.strip()]
+        wildcard = bool(p.get("wildcard", True))
+        return sites.update_site_domains(site_name, aliases=aliases, wildcard=wildcard)
+
+    # ── Per-Site Resource Monitor (Feature 7) ──────────────────────────────
+    def api_site_resources(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        import resources
+        return resources.get_site_metrics(site["name"], site["path"])
+
+    def api_site_kill_process(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        pid = int(p.get("pid") or 0)
+        import resources
+        return resources.kill_site_process(site["name"], site["path"], pid)
+
+    # ── Universal Command Palette (Feature 8) ──────────────────────────────
+    def api_palette_search(self, p):
+        query = str(p.get("query") or "").strip()
+        site_name = str(p.get("site_name") or "").strip()
+        import palette
+        items = palette.search_palette(query, current_site_name=site_name)
+        return {"ok": True, "query": query, "items": items, "count": len(items)}
+
+    # ── Vite & Asset Watcher Supervisor (Feature 9) ────────────────────────
+    def api_vite_status(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import vite_watcher
+        return vite_watcher.get_vite_status(site_path)
+
+    def api_vite_start(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import vite_watcher
+        return vite_watcher.start_vite(site_path)
+
+    def api_vite_stop(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import vite_watcher
+        return vite_watcher.stop_vite(site_path)
+
+    # ── Notification & Email Studio (Feature 10) ───────────────────────────
+    def api_notifications_list(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import notification_studio
+        notifs = notification_studio.list_notifications(site_path)
+        return {"ok": True, "notifications": notifs, "count": len(notifs)}
+
+    def api_notification_preview(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        name = require(NON_EMPTY_RE, p.get("class_name") or p.get("name"), "notification class name")
+        channel = str(p.get("channel") or "mail").strip().lower()
+        import notification_studio
+        return notification_studio.get_notification_preview(site_path, name, channel=channel)
+
+    # ── Outgoing HTTP Mock & Interceptor (Feature 11) ──────────────────────
+    def api_http_mocks_list(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        import http_interceptor
+        rules = http_interceptor.list_mock_rules(site_name)
+        status = http_interceptor.mocks_status(sites.find_site(site_name)["path"])
+        return {"ok": True, "rules": rules, "count": len(rules), **status}
+
+    def api_http_mocks_save(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        rules = p.get("rules") or []
+        import http_interceptor
+        return http_interceptor.save_mock_rules(site["name"], rules, site_path=site["path"])
+
+    def api_http_mock_test(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        url = require(NON_EMPTY_RE, p.get("url"), "url")
+        method = str(p.get("method") or "GET").upper()
+        import http_interceptor
+        match = http_interceptor.match_mock_rule(site_name, url, method=method)
+        return {"ok": True, "url": url, "method": method, "matched": match is not None, "result": match}
+
+    def api_http_outgoing_logs(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        import http_interceptor
+        calls = http_interceptor.get_outgoing_http_logs(site["name"], site["path"])
+        return {"ok": True, "calls": calls, "count": len(calls)}
+
+    # ── Local Media & Storage Gallery (Feature 12) ─────────────────────────
+    # The site's path always comes from the registry, never from the page.
+    def api_media_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        folder = str(p.get("folder") or "").strip()
+        query = str(p.get("query") or "").strip()
+        file_type = str(p.get("type") or "all").strip()
+        offset = max(0, int(p.get("offset") or 0))
+        limit = max(1, min(int(p.get("limit") or 120), 500))
+        import media_gallery
+        return media_gallery.list_media_files(site["path"], folder=folder, query=query, file_type=file_type,
+                                              offset=offset, limit=limit)
+
+    def api_media_delete(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        rel_path = require(NON_EMPTY_RE, p.get("file_path") or p.get("path"), "media file path")
+        import media_gallery
+        res = media_gallery.delete_media_file(site["path"], rel_path)
+        if not res.get("ok"):
+            raise ValueError(res.get("error") or "Could not delete the file")
+        return res
+
+    def api_media_fix_symlink(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        import media_gallery
+        res = media_gallery.fix_storage_symlink(site["path"], php_bin=php_bin)
+        if not res.get("ok"):
+            raise ValueError(res.get("error") or "Could not repair the link")
+        return res
+
+    # ── Environment Vault & Diff Inspector (Feature 13) ───────────────────
+    def api_env_compare_files(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        file_a = str(p.get("file_a") or ".env").strip()
+        file_b = str(p.get("file_b") or ".env.example").strip()
+        import env_vault
+        return env_vault.compare_env_files(site["path"], file_a_name=file_a, file_b_name=file_b)
+
+    def api_env_encrypt(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        cipher = str(p.get("cipher") or "AES-256-CBC").strip()
+        php_bin = sites.php_binary(site.get("php"))
+        import env_vault
+        return env_vault.encrypt_env(site["path"], cipher=cipher, php_bin=php_bin)
+
+    def api_env_decrypt(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        key = require(NON_EMPTY_RE, p.get("key"), "encryption key")
+        php_bin = sites.php_binary(site.get("php"))
+        import env_vault
+        return env_vault.decrypt_env(site["path"], key=key, php_bin=php_bin)
+
+    def api_env_diff_server(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        server_id = str(p.get("server_id") or "").strip()
+        remote_path = str(p.get("remote_path") or "").rstrip("/")
+        if not remote_path:
+            target = laravel_dev.get_deploy_target(Path(self.ui_dir).parent / "config", site["name"])
+            remote_path = target.get("remote_path", "")
+        if not server_id or not remote_path:
+            return {"ok": False, "error": "Server ID and remote project path are required."}
+        try:
+            _, remote_text, _ = self.remote.read_env(server_id, remote_path, ".env")
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to read remote .env: {exc}"}
+        return laravel_dev.compare_env_with_server(site["path"], remote_text)
+
+    def api_artisan_make(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        make_type = str(p.get("type") or "model").strip()
+        name = str(p.get("make_name") or "").strip()
+        flags = p.get("flags") or []
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.artisan_make(site["path"], make_type, name, flags=flags, php_bin=php_bin)
+
+    def api_upgrade_check(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        target_major = int(p.get("target_major")) if p.get("target_major") else None
+        php_bin = sites.php_binary(site.get("php"))
+        return laravel_dev.check_laravel_upgrade(site["path"], target_major=target_major, php_bin=php_bin)
+
+    def api_settings_export(self, p):
+        all_sites = sites.list_sites()
+        servers_list = []
+        for s in self.remote.servers():
+            sc = dict(s)
+            sc.pop("password", None)
+            sc.pop("private_key", None)
+            servers_list.append(sc)
+        prefs = sites.load_prefs()  # stored in app.json
+        prefs.pop("autostart", None)  # a property of this machine, not a setting to carry over
+        return {
+            "version": "1.0",
+            "exported_at": datetime.datetime.now().isoformat(),
+            "sites": [
+                {"name": s.get("name"), "domain": s.get("domain"), "path": s.get("path"), "php": s.get("php"), "type": s.get("type")}
+                for s in all_sites
+            ],
+            "servers": servers_list,
+            "preferences": prefs,
+        }
+
+    def api_settings_import(self, p):
+        data = p.get("data") or {}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "Invalid settings JSON format"}
+        prefs = data.get("preferences")
+        if isinstance(prefs, dict):
+            merged = {**self.prefs, **{k: v for k, v in prefs.items() if k != "autostart"}}
+            sites.save_prefs(merged)  # keeps only known keys
+            self.prefs = sites.load_prefs()
+        for s in data.get("servers", []):
+            if isinstance(s, dict) and s.get("id") and s.get("host"):
+                self.remote.upsert(s)
+        return {"ok": True, "imported_servers": len(data.get("servers", []))}
+
+    def api_sites_uptime(self, p):
+        return {"ok": True, "uptime": sites.get_sites_uptime()}
+
+    # ── Visual Package Hub (Feature 14) ───────────────────────────
+    def api_packages_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        import package_hub
+        return package_hub.list_packages(site["path"], php_bin=php_bin)
+
+    def api_packages_outdated(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        force = bool(p.get("force"))
+        import package_hub
+        return package_hub.check_outdated(site["path"], php_bin=php_bin, force=force)
+
+    def api_packages_audit(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        php_bin = sites.php_binary(site.get("php"))
+        force = bool(p.get("force"))
+        import package_hub
+        return package_hub.audit_packages(site["path"], php_bin=php_bin, force=force)
+
+    def api_packages_manage(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        action = require(NAME_RE, p.get("action"), "action")
+        manager = require(NAME_RE, p.get("manager"), "package manager")
+        package_name = str(p.get("package") or "").strip()
+        dev = bool(p.get("dev"))
+        php_bin = sites.php_binary(site.get("php"))
+        import package_hub
+        return package_hub.manage_package(site["path"], action=action, manager=manager, package_name=package_name, dev=dev, php_bin=php_bin)
+

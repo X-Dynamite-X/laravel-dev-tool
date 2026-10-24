@@ -53,23 +53,42 @@ class GtkShell(Gtk.Application):
 
     # shell interface used by Backend
     def post(self, fn, *args):
-        GLib.idle_add(lambda: fn(*args) and False)
+        def _call():
+            try:
+                fn(*args)
+            except Exception as e:
+                print("Error in post callback:", e)
+            return False
+        GLib.idle_add(_call)
 
     def eval_js(self, script):
         if self.webview is None:
             return
-        if hasattr(self.webview, "evaluate_javascript"):  # WebKitGTK >= 2.40
-            self.webview.evaluate_javascript(script, -1, None, None, None, None, None)
-        else:
-            self.webview.run_javascript(script, None, None, None)
+        def _exec():
+            if self.webview is None:
+                return False
+            def on_js_done(view, result, *u):
+                try:
+                    view.run_javascript_finish(result)
+                except Exception as e:
+                    print(f"[SHELL_GTK] JS execution error: {e}")
+            try:
+                self.webview.run_javascript(script, None, on_js_done)
+            except Exception as e:
+                print(f"[SHELL_GTK] eval_js run_javascript error: {e}")
+            return False
+        GLib.idle_add(_exec)
 
     def is_active(self):
         return bool(self.window and self.window.is_active())
 
-    def notify(self, title, body, task_id):
-        note = Gio.Notification.new(title)
-        note.set_body(body)
-        self.send_notification(task_id, note)
+    def notify(self, title, body, task_id=""):
+        try:
+            note = Gio.Notification.new(title)
+            note.set_body(body)
+            self.send_notification(task_id or "laravel-dev", note)
+        except Exception:
+            osutil.send_desktop_notification(title, body)
 
     def choose(self, kind, title, done, start=None, multiple=False, name=None, accept="Select"):
         """Open a native file dialog without blocking; done(paths) gets a list (empty if cancelled)."""

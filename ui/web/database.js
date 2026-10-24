@@ -105,6 +105,7 @@ const Database = (() => {
             <div class="dbm-side-head">
               <b>Connections</b>
               <span class="spacer"></span>
+              <button class="btn ghost icon-btn sm" data-db="open-diff" title="Compare Schemas (Schema Diff)">${icon("layers")}</button>
               <button class="btn ghost icon-btn sm" data-db="refresh-conns" title="Refresh">${icon("refresh")}</button>
               <button class="btn ghost icon-btn sm" data-db="new-conn" title="New connection">${icon("plus")}</button>
             </div>
@@ -210,8 +211,8 @@ const Database = (() => {
     if (!el) return;
     el.innerHTML = S.tabs.map((t) => {
       const dirty = t.kind === "table" && pendingCount(t);
-      const label = t.kind === "query" ? t.title : t.kind === "hologram" ? `Hologram · ${t.db}` : t.kind === "db" ? t.db : t.table;
-      const ico = t.kind === "query" ? "terminal" : t.kind === "hologram" ? "layers" : t.kind === "db" ? "database" : "grid";
+      const label = t.kind === "query" ? t.title : t.kind === "hologram" ? `Hologram · ${t.db}` : t.kind === "diff" ? `Diff · ${t.srcDb || "Source"} ➔ ${t.tgtDb || "Target"}` : t.kind === "db" ? t.db : t.table;
+      const ico = t.kind === "query" ? "terminal" : t.kind === "hologram" ? "layers" : t.kind === "diff" ? "layers" : t.kind === "db" ? "database" : "grid";
       return `<button class="dbm-tab ${t.id === S.active ? "active" : ""}" data-tab-id="${t.id}" title="${esc(conn(t.conn)?.name || "")} · ${esc(t.db)}${t.table ? ` · ${esc(t.table)}` : ""}">
         ${icon(ico)}<span>${esc(label)}</span>${dirty ? `<span class="dirty-dot"></span>` : ""}
         <span class="x" data-close-tab="${t.id}">${icon("x")}</span></button>`;
@@ -234,7 +235,11 @@ const Database = (() => {
       el.innerHTML = hologramTab(t);
       bindHologramEvents(t, el);
     }
-    if (scroll && t.kind !== "query" && t.kind !== "hologram") {
+    if (t.kind === "diff") {
+      el.innerHTML = diffTab(t);
+      bindDiffEvents(t, el);
+    }
+    if (scroll && t.kind !== "query" && t.kind !== "hologram" && t.kind !== "diff") {
       const next = $(".dbm-grid-wrap", el);
       if (next) [next.scrollTop, next.scrollLeft] = scroll;
     }
@@ -262,6 +267,7 @@ const Database = (() => {
         <div class="btn-row" style="justify-content:center">
           <button class="btn primary" data-db="new-conn">${icon("plus")}New connection</button>
           ${S.conns.length ? `<button class="btn" data-db="new-query">${icon("terminal")}New query</button>` : ""}
+          ${S.conns.length ? `<button class="btn" data-db="open-diff">${icon("layers")}Schema Diff</button>` : ""}
         </div>
         ${projects.length ? `<div class="dbm-cards">${projects.map((c) => `
           <button class="dbm-card" data-open-conn="${esc(c.id)}">
@@ -292,9 +298,30 @@ const Database = (() => {
 
   function openTab(spec) {
     const existing = S.tabs.find((t) => t.kind === spec.kind && t.conn === spec.conn && t.db === spec.db && (spec.kind !== "table" || t.table === spec.table) && spec.kind !== "query");
-    if (existing) return activate(existing.id);
+    if (existing) {
+      if (spec.showFilters !== undefined) existing.showFilters = spec.showFilters;
+      return activate(existing.id);
+    }
     const t = { id: `t${++seq}`, ...spec };
-    if (t.kind === "table") Object.assign(t, { sub: "data", page: 1, limit: 100, sort: "", dir: "ASC", where: "", search: "", data: null, edits: new Map(), inserts: [], deletes: new Set(), selected: new Set(), structure: null });
+    if (t.kind === "table") Object.assign(t, {
+      sub: spec.sub || "data",
+      page: 1,
+      limit: 100,
+      sort: "",
+      dir: "ASC",
+      where: spec.where || "",
+      search: spec.search || "",
+      filters: spec.filters ? [...spec.filters] : [],
+      showFilters: Boolean(spec.showFilters || (spec.filters && spec.filters.length)),
+      showRawWhere: false,
+      data: null,
+      edits: new Map(),
+      inserts: [],
+      deletes: new Set(),
+      selected: new Set(),
+      structure: null
+    });
+    if (t.kind === "db") Object.assign(t, { tableSearch: "" });
     if (t.kind === "query") Object.assign(t, { title: `Query ${seq}`, sql: spec.sql || "", results: null, running: false, resultIndex: 0 });
     if (t.kind === "hologram") Object.assign(t, { title: `Hologram · ${spec.db}`, zoom: 1, panX: 60, panY: 60, data: null, loading: false, compact: false, filter: "", positions: {} });
     S.tabs.push(t);
@@ -318,6 +345,10 @@ const Database = (() => {
     const c = conn(t.conn);
     const dbn = S.tree[t.conn]?.dbs[t.db] || {};
     const tables = dbn.tables || [];
+    const search = (t.tableSearch || "").trim().toLowerCase();
+    const filtered = search
+      ? tables.filter((tb) => tb.name.toLowerCase().includes(search) || (tb.comment && tb.comment.toLowerCase().includes(search)) || (tb.engine && tb.engine.toLowerCase().includes(search)))
+      : tables;
     return `
       <div class="dbm-pane">
         <div class="dbm-bar">
@@ -328,20 +359,36 @@ const Database = (() => {
           <button class="btn sm" data-db="query-db">${icon("terminal")}New query</button>
           <button class="btn sm" data-db="import">${icon("upload")}Import .sql</button>
           <button class="btn sm" data-db="export-db">${icon("download")}Export</button>
+          <button class="btn sm" data-db="snapshots-db" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" title="Save &amp; restore database snapshots">${icon("camera")}Snapshots</button>
           <button class="btn icon-btn sm" data-db="refresh-db" title="Refresh">${icon("refresh")}</button>
+        </div>
+        <div class="dbm-toolbar" style="background:var(--surface-2);">
+          <div class="search sm dbm-table-search" style="width:240px;">
+            ${icon("search")}
+            <input data-db-table-search placeholder="Filter tables…" value="${esc(t.tableSearch || "")}" autocomplete="off" spellcheck="false">
+            ${t.tableSearch ? `<button type="button" class="btn ghost icon-btn xs" data-db-clear-table-search title="Clear">✕</button>` : ""}
+          </div>
+          <span class="muted" style="font-size:12px;">${filtered.length} ${filtered.length === 1 ? "table" : "tables"}${search ? ` (filtered from ${tables.length})` : ""}</span>
+          <span class="spacer"></span>
+          <button class="btn sm" data-db="query-db" title="Open SQL Editor">${icon("terminal")} SQL Editor</button>
         </div>
         <div class="dbm-grid-wrap">
           ${dbn.loading && !tables.length ? `<div class="skeleton" style="height:120px;margin:16px"></div>` : `
           <table class="dbg objects">
-            <thead><tr><th>Name</th><th class="num">Rows</th><th class="num">Size</th>${c?.driver === "sqlite" ? "" : "<th>Engine</th>"}<th>Comment</th><th></th></tr></thead>
-            <tbody>${tables.map((tb) => `
+            <thead><tr><th>Name</th><th class="num">Rows</th><th class="num">Size</th>${c?.driver === "sqlite" ? "" : "<th>Engine</th>"}<th>Comment</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody>${filtered.map((tb) => `
               <tr data-node="table" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" data-table="${esc(tb.name)}">
                 <td>${icon(tb.view ? "eye" : "grid")} <b>${esc(tb.name)}</b>${tb.view ? ` <span class="chip">view</span>` : ""}</td>
                 <td class="num">${tb.rows === null ? "—" : `${tb.rows > 0 && c?.driver !== "sqlite" ? "~" : ""}${Number(tb.rows).toLocaleString()}`}</td>
                 <td class="num">${fmtBytes(tb.size)}</td>${c?.driver === "sqlite" ? "" : `<td>${esc(tb.engine)}</td>`}
                 <td class="muted">${esc(tb.comment)}</td>
-                <td class="row-actions"><button class="btn ghost icon-btn xs" data-menu="table" title="More">⋯</button></td>
-              </tr>`).join("") || `<tr><td colspan="6" class="dbm-hint">No tables in this database.</td></tr>`}</tbody>
+                <td class="row-actions" style="white-space:nowrap;">
+                  <button class="btn ghost icon-btn xs" data-db-quick-query="${esc(tb.name)}" title="Query this table (${c?.driver === 'mysql' || c?.driver === 'mariadb' ? '`' + esc(tb.name) + '`' : esc(tb.name)})">${icon("terminal")}</button>
+                  <button class="btn ghost icon-btn xs" data-db-open-filtered="${esc(tb.name)}" title="Open with filter builder">${icon("filter")}</button>
+                  <button class="btn ghost icon-btn xs" data-node="table" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" data-table="${esc(tb.name)}" title="Browse data">${icon("grid")}</button>
+                  <button class="btn ghost icon-btn xs" data-menu="table" title="More options">⋯</button>
+                </td>
+              </tr>`).join("") || `<tr><td colspan="6" class="dbm-hint">${search ? "No tables match your filter." : "No tables in this database."}</td></tr>`}</tbody>
           </table>`}
         </div>
       </div>`;
@@ -356,8 +403,18 @@ const Database = (() => {
     if (S.active === t.id) renderMain();
     const started = performance.now();
     try {
-      t.data = await LD.call("db_rows", { conn: t.conn, database: t.db, table: t.table, page: t.page, limit: t.limit,
-        sort: t.sort, dir: t.dir, where: t.where, search: t.search });
+      t.data = await LD.call("db_rows", {
+        conn: t.conn,
+        database: t.db,
+        table: t.table,
+        page: t.page,
+        limit: t.limit,
+        sort: t.sort,
+        dir: t.dir,
+        where: t.where,
+        search: t.search,
+        filters: t.filters || []
+      });
       t.error = "";
       t.ms = Math.round(performance.now() - started);
       t.selected = new Set();
@@ -383,10 +440,18 @@ const Database = (() => {
       <div class="seg sm">
         ${["data", "structure", "ddl"].map((s) => `<button class="${t.sub === s ? "active" : ""}" data-sub="${s}">${{ data: "Data", structure: "Structure", ddl: "DDL" }[s]}</button>`).join("")}
       </div>`;
+    const tools = `
+      <div class="dbm-quick-tools">
+        <button class="dbm-quick-btn" data-db="gen-model" title="Generate Eloquent Model">${icon("code")} Model</button>
+        <button class="dbm-quick-btn" data-db="gen-migration" title="Generate Laravel Migration">${icon("file")} Migration</button>
+        <button class="dbm-quick-btn" data-db="seed-table" title="Seed Realistic Dummy Data">${icon("zap")} Seed Data</button>
+      </div>`;
     const head = `
       <div class="dbm-bar">
         <div class="crumbs-db">${esc(c?.name || "")}<span class="sep">›</span>${esc(t.db)}<span class="sep">›</span><b>${esc(t.table)}</b></div>
-        <span class="spacer"></span>${sub}
+        <span class="spacer"></span>
+        ${tools}
+        ${sub}
       </div>`;
     if (t.sub !== "data") {
       if (!t.structure) { loadStructure(t); return head + `<div class="skeleton" style="height:160px;margin:16px"></div>`; }
@@ -401,25 +466,82 @@ const Database = (() => {
     const d = t.data;
     const pending = pendingCount(t);
     const readOnly = d?.view;
+    const cols = d?.columns || [];
+    const filterCount = (t.filters || []).length;
+    const hasSearch = Boolean((t.search || "").trim());
+
     const toolbar = `
       <div class="dbm-toolbar">
         <button class="btn icon-btn sm" data-db="reload" title="Refresh (F5)">${icon("refresh")}</button>
         ${readOnly ? `<span class="chip">Read-only view</span>` : `
         <button class="btn sm" data-db="add-row">${icon("plus")}Row</button>
         <button class="btn sm" data-db="delete-rows" ${t.selected.size ? "" : "disabled"}>${icon("trash")}Delete${t.selected.size ? ` (${t.selected.size})` : ""}</button>`}
-        <form class="where-box" data-where-form>
-          <span class="mono">WHERE</span>
-          <input name="where" class="mono" value="${esc(t.where)}" placeholder="id > 100 AND status = 'active'" spellcheck="false" autocomplete="off">
-        </form>
-        <div class="search sm">${icon("search")}<input data-row-search placeholder="Search all columns" value="${esc(t.search)}" autocomplete="off" spellcheck="false"></div>
+        
+        <button class="btn sm ${t.showFilters || filterCount ? "active" : ""}" data-db="toggle-filters" title="Filter table rows">
+          ${icon("filter")} Filter ${filterCount ? `<span class="badge" style="margin-left:4px;">${filterCount}</span>` : ""}
+        </button>
+
+        <div class="search sm">
+          ${icon("search")}
+          <input data-row-search placeholder="Search all columns…" value="${esc(t.search)}" autocomplete="off" spellcheck="false">
+          ${hasSearch ? `<button type="button" class="btn ghost icon-btn xs" data-db-clear-row-search title="Clear search">✕</button>` : ""}
+        </div>
+
+        <button class="btn sm" data-db="open-as-query" title="Open this table view as SQL query in Query Editor">${icon("terminal")} SQL Editor</button>
         <button class="btn icon-btn sm" data-db="export-table" title="Export">${icon("download")}</button>
       </div>
+
+      ${t.showFilters || filterCount || t.showRawWhere ? `
+      <div class="dbm-filter-panel">
+        <div class="dbm-filter-row">
+          <span class="filter-lbl">${icon("filter")} Filter:</span>
+          <select class="sm" data-flt-column>
+            ${cols.filter((c) => !c.hidden).map((c) => `<option value="${esc(c.name)}">${esc(c.name)}${c.type ? ` (${esc(c.type.replace(/\(.*\)/, ""))})` : ""}</option>`).join("")}
+          </select>
+          <select class="sm" data-flt-op>
+            <option value="=">= (equals)</option>
+            <option value="!=">!= (not equals)</option>
+            <option value="CONTAINS">contains</option>
+            <option value="STARTS_WITH">starts with</option>
+            <option value="ENDS_WITH">ends with</option>
+            <option value=">">&gt; (greater than)</option>
+            <option value="<">&lt; (less than)</option>
+            <option value=">=">&gt;= (greater or equal)</option>
+            <option value="<=">&lt;= (less or equal)</option>
+            <option value="IS NULL">is NULL</option>
+            <option value="IS NOT NULL">is NOT NULL</option>
+            <option value="IN">in (comma-separated)</option>
+          </select>
+          <input class="sm mono" data-flt-value placeholder="Value…" spellcheck="false" autocomplete="off">
+          <button class="btn sm primary" data-db="add-filter">${icon("plus")} Add Filter</button>
+          <button class="btn ghost sm" data-db="toggle-raw-where" title="Switch to custom SQL WHERE clause">${t.showRawWhere ? "Hide Raw SQL" : "Custom SQL WHERE"}</button>
+        </div>
+
+        ${t.showRawWhere ? `
+        <form class="dbm-raw-where-form" data-where-form>
+          <span class="mono" style="font-size:11px; font-weight:700; color:var(--accent);">WHERE</span>
+          <input name="where" class="mono" value="${esc(t.where)}" placeholder="e.g. id > 100 AND status = 'active'" spellcheck="false" autocomplete="off">
+          <button class="btn sm" type="submit">Apply SQL</button>
+        </form>` : ""}
+
+        ${filterCount ? `
+        <div class="dbm-filter-chips">
+          <span class="filter-chips-title">Active Filters:</span>
+          ${t.filters.map((f, fi) => `
+            <span class="filter-chip">
+              <b>${esc(f.column)}</b> <i>${esc(f.op)}</i> ${f.op.includes("NULL") ? "" : `<code>${esc(String(f.value ?? ""))}</code>`}
+              <button type="button" class="filter-chip-remove" data-remove-filter="${fi}" title="Remove this filter">✕</button>
+            </span>
+          `).join("")}
+          <button class="btn ghost xs" data-db="clear-all-filters" style="color:var(--red);">Clear all</button>
+        </div>` : ""}
+      </div>` : ""}
+
       ${pending ? `<div class="dbm-pending"><span><b>${pending}</b> unsaved change${pending > 1 ? "s" : ""}</span><span class="spacer"></span>
         <button class="btn sm" data-db="discard">Discard</button><button class="btn sm primary" data-db="save">${icon("check")}Save (Ctrl+S)</button></div>` : ""}`;
     if (t.error && !d) return toolbar + `<div class="card error-card" style="margin:16px"><h3>${icon("alert")}Couldn't load rows</h3><p class="muted">${esc(t.error)}</p></div>`;
     if (!d) return toolbar + `<div class="skeleton" style="height:220px;margin:16px"></div>`;
 
-    const cols = d.columns;
     const visible = cols.map((col, i) => ({ ...col, i })).filter((col) => !col.hidden);
     const truncated = new Set(d.truncated.map(([r, ci]) => `${r}:${ci}`));
     const headCells = visible.map((col) => `
@@ -604,10 +726,182 @@ const Database = (() => {
     }
   }
 
+  /* ── SQL & query helpers ────────────────────────────────── */
+  function buildTableSelectSql(driver, table, filters = [], rawWhere = "", sort = "", dir = "ASC", limit = 100) {
+    const tableRef = q(driver, table);
+    let sql = `SELECT * FROM ${tableRef}`;
+    const clauses = [];
+    (filters || []).forEach((f) => {
+      const colQ = q(driver, f.column);
+      const op = (f.op || "=").toUpperCase().trim();
+      const val = f.value;
+      if (op === "IS NULL" || op === "IS NOT NULL") {
+        clauses.push(`${colQ} ${op}`);
+      } else if (op === "CONTAINS") {
+        clauses.push(`${colQ} LIKE '%${String(val).replace(/'/g, "''")}%'`);
+      } else if (op === "STARTS_WITH") {
+        clauses.push(`${colQ} LIKE '${String(val).replace(/'/g, "''")}%'`);
+      } else if (op === "ENDS_WITH") {
+        clauses.push(`${colQ} LIKE '%${String(val).replace(/'/g, "''")}'`);
+      } else if (op === "IN" || op === "NOT IN") {
+        const parts = String(val).split(",").map((v) => `'${v.trim().replace(/'/g, "''")}'`);
+        clauses.push(`${colQ} ${op} (${parts.join(", ")})`);
+      } else {
+        const isNum = !isNaN(val) && val !== "" && val !== null;
+        clauses.push(`${colQ} ${op} ${isNum ? val : `'${String(val).replace(/'/g, "''")}'`}`);
+      }
+    });
+    if (rawWhere && rawWhere.trim()) clauses.push(`(${rawWhere.trim()})`);
+    if (clauses.length) sql += `\nWHERE ${clauses.join(" AND ")}`;
+    if (sort) sql += `\nORDER BY ${q(driver, sort)} ${dir === "DESC" ? "DESC" : "ASC"}`;
+    sql += `\nLIMIT ${limit || 100};`;
+    return sql;
+  }
+
+  function formatSql(sql) {
+    if (!sql || !sql.trim()) return sql;
+    const keywords = [
+      "SELECT", "FROM", "WHERE", "AND", "OR", "GROUP BY", "ORDER BY", "HAVING",
+      "LIMIT", "OFFSET", "JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN",
+      "CROSS JOIN", "ON", "INSERT INTO", "VALUES", "UPDATE", "SET", "DELETE FROM",
+      "AS", "DESC", "ASC", "IN", "NOT IN", "IS NULL", "IS NOT NULL", "LIKE", "NOT LIKE",
+      "DISTINCT", "UNION", "UNION ALL", "CASE", "WHEN", "THEN", "ELSE", "END",
+      "EXISTS", "NOT EXISTS", "BETWEEN", "CREATE TABLE", "ALTER TABLE", "DROP TABLE",
+      "TRUNCATE TABLE", "PRIMARY KEY", "FOREIGN KEY", "DEFAULT"
+    ];
+    keywords.sort((a, b) => b.length - a.length);
+
+    let res = sql;
+    keywords.forEach((kw) => {
+      const rx = new RegExp(`\\b${kw.replace(/ /g, "\\s+")}\\b`, "gi");
+      res = res.replace(rx, kw);
+    });
+
+    const breakClauses = ["FROM", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "JOIN", "SET", "VALUES"];
+    breakClauses.forEach((kw) => {
+      const rx = new RegExp(`([^\\n;])\\s+(${kw}\\b)`, "g");
+      res = res.replace(rx, "$1\n$2");
+    });
+    return res;
+  }
+
+  function saveQueryHistory(sql) {
+    if (!sql || !sql.trim()) return;
+    try {
+      const raw = localStorage.getItem("ld_sql_history");
+      let history = raw ? JSON.parse(raw) : [];
+      history = [sql.trim(), ...history.filter((s) => s.trim() !== sql.trim())].slice(0, 30);
+      localStorage.setItem("ld_sql_history", JSON.stringify(history));
+    } catch {}
+  }
+
+  function showQueryHistoryMenu(x, y) {
+    try {
+      const raw = localStorage.getItem("ld_sql_history");
+      const history = raw ? JSON.parse(raw) : [];
+      if (!history.length) {
+        return toast("info", "No query history yet", "Queries you execute will be saved here automatically.");
+      }
+      const items = history.map((sql) => {
+        const singleLine = sql.replace(/\s+/g, " ").trim();
+        const label = singleLine.length > 55 ? singleLine.slice(0, 55) + "…" : singleLine;
+        return {
+          label,
+          icon: "terminal",
+          run: () => {
+            const area = $(".sql-editor");
+            if (area) {
+              area.value = sql;
+              area.focus();
+              const current = tab();
+              if (current?.kind === "query") current.sql = sql;
+            }
+          }
+        };
+      });
+      items.push("-");
+      items.push({
+        label: "Clear History",
+        icon: "trash",
+        danger: true,
+        run: () => {
+          localStorage.removeItem("ld_sql_history");
+          toast("success", "Query history cleared");
+        }
+      });
+      showMenu(x, y, items);
+    } catch (e) {
+      toast("error", "Couldn't read history", e.message);
+    }
+  }
+
+  function insertSqlSnippet(text, replaceAll = false) {
+    const area = $(".sql-editor");
+    if (!area) return;
+    area.focus();
+    if (replaceAll || !area.value.trim()) {
+      area.value = text;
+      area.setSelectionRange(text.length, text.length);
+    } else {
+      const start = area.selectionStart;
+      const end = area.selectionEnd;
+      const before = area.value.substring(0, start);
+      const after = area.value.substring(end);
+      const needSpaceBefore = before.length && !/\s$/.test(before) && !/^\s/.test(text);
+      const insert = (needSpaceBefore ? " " : "") + text;
+      area.value = before + insert + after;
+      const newPos = start + insert.length;
+      area.setSelectionRange(newPos, newPos);
+    }
+    const current = tab();
+    if (current?.kind === "query") current.sql = area.value;
+  }
+
+  function applyQueryTemplate(templateName) {
+    const current = tab();
+    const c = conn(current?.conn);
+    const dbn = S.tree[current?.conn]?.dbs[current?.db] || {};
+    const tables = dbn.tables || [];
+    const tblSelect = $("[data-query-table]");
+    const selectedTable = tblSelect?.value || (tables[0] ? tables[0].name : "table_name");
+    const tRef = q(c?.driver, selectedTable);
+
+    let sql = "";
+    switch (templateName) {
+      case "select_all":
+        sql = `SELECT * FROM ${tRef} LIMIT 100;`;
+        break;
+      case "select_where":
+        sql = `SELECT * FROM ${tRef}\nWHERE status = 'active'\nORDER BY id DESC\nLIMIT 50;`;
+        break;
+      case "count_group":
+        sql = `SELECT status, COUNT(*) AS count\nFROM ${tRef}\nGROUP BY status\nORDER BY count DESC;`;
+        break;
+      case "join":
+        sql = `SELECT t1.*, t2.*\nFROM ${tRef} t1\nINNER JOIN other_table t2 ON t1.id = t2.${selectedTable}_id\nLIMIT 100;`;
+        break;
+      case "insert":
+        sql = `INSERT INTO ${tRef} (column1, column2)\nVALUES ('value1', 'value2');`;
+        break;
+      case "update":
+        sql = `UPDATE ${tRef}\nSET column1 = 'value1'\nWHERE id = 1;`;
+        break;
+      case "delete":
+        sql = `DELETE FROM ${tRef}\nWHERE id = 1;`;
+        break;
+      default:
+        return;
+    }
+    insertSqlSnippet(sql, true);
+  }
+
   /* ── query tab ──────────────────────────────────────────── */
   function queryTab(t) {
     const c = conn(t.conn);
     const dbs = (S.tree[t.conn]?.databases || []).filter((d) => S.showSystem || !d.system || d.name === t.db);
+    const dbn = S.tree[t.conn]?.dbs[t.db] || {};
+    const tables = dbn.tables || [];
+
     return `
       <div class="dbm-query">
         <div class="dbm-bar">
@@ -616,17 +910,63 @@ const Database = (() => {
           <span class="spacer"></span>
           <div id="dbm-query-bar">${queryBar(t)}</div>
         </div>
+
+        <div class="dbm-query-tools">
+          <div class="dbm-query-tool-group">
+            <span class="tool-label">Table:</span>
+            <select class="sm" data-query-table title="Select a table">
+              <option value="">(choose table)</option>
+              ${tables.map((tb) => `<option value="${esc(tb.name)}">${esc(tb.name)}</option>`).join("")}
+            </select>
+            <button class="btn xs ghost" data-query-action="select-table" title="Generate SELECT * FROM table LIMIT 100">SELECT *</button>
+            <button class="btn xs ghost" data-query-action="count-table" title="Generate COUNT(*) FROM table">COUNT(*)</button>
+          </div>
+
+          <div class="dbm-query-tool-sep"></div>
+
+          <div class="dbm-query-tool-group">
+            <span class="tool-label">Snippets:</span>
+            <button class="btn xs ghost query-snippet-btn" data-sql-snippet="WHERE " title="Add WHERE">WHERE</button>
+            <button class="btn xs ghost query-snippet-btn" data-sql-snippet="ORDER BY id DESC " title="Add ORDER BY">ORDER BY</button>
+            <button class="btn xs ghost query-snippet-btn" data-sql-snippet="GROUP BY " title="Add GROUP BY">GROUP BY</button>
+            <button class="btn xs ghost query-snippet-btn" data-sql-snippet="INNER JOIN  ON " title="Add INNER JOIN">JOIN</button>
+            <button class="btn xs ghost query-snippet-btn" data-sql-snippet="LIMIT 50 " title="Add LIMIT">LIMIT</button>
+          </div>
+
+          <div class="dbm-query-tool-sep"></div>
+
+          <div class="dbm-query-tool-group">
+            <select class="sm" data-query-template title="Load SQL Template">
+              <option value="">SQL Templates…</option>
+              <option value="select_all">SELECT * FROM ... LIMIT 100</option>
+              <option value="select_where">SELECT ... WHERE ...</option>
+              <option value="count_group">SELECT col, COUNT(*) GROUP BY col</option>
+              <option value="join">SELECT * FROM t1 JOIN t2 ON ...</option>
+              <option value="insert">INSERT INTO table (col1, col2) VALUES (...)</option>
+              <option value="update">UPDATE table SET col = val WHERE ...</option>
+              <option value="delete">DELETE FROM table WHERE ...</option>
+            </select>
+            <button class="btn xs ghost" data-query-action="format" title="Format SQL keywords and indentation">${icon("code")} Format</button>
+            <button class="btn xs ghost" data-query-action="history" title="Recent queries history">${icon("clock")} History</button>
+            <button class="btn xs ghost" data-query-action="clear" title="Clear editor">${icon("trash")} Clear</button>
+          </div>
+        </div>
+
         <textarea class="sql-editor mono" data-tab="${t.id}" spellcheck="false" placeholder="SELECT * FROM users LIMIT 100;&#10;&#10;Ctrl+Enter runs the selection, or everything."></textarea>
         <div class="dbm-results" id="dbm-query-results">${queryResults(t)}</div>
       </div>`;
   }
 
   function queryBar(t) {
-    return `<button class="btn sm primary" data-db="run-query" ${t.running ? "disabled" : ""}>${icon("play")}${t.running ? "Running…" : "Run"} <kbd>Ctrl ↵</kbd></button>`;
+    return `
+      <button class="btn sm" data-db="explain-query" ${t.running ? "disabled" : ""} title="Analyze query execution plan (EXPLAIN)">${icon("pulse")} EXPLAIN</button>
+      <button class="btn sm primary" data-db="run-query" ${t.running ? "disabled" : ""}>${icon("play")}${t.running ? "Running…" : "Run"} <kbd>Ctrl ↵</kbd></button>
+    `;
   }
 
   function queryResults(t) {
     if (t.running) return `<div class="dbm-hint"><span class="spin-dot"></span>Running…</div>`;
+    if (t.showExplain && t.explain) return renderExplainView(t);
     if (!t.results) return `<div class="dbm-hint">Results show up here.</div>`;
     const results = t.results;
     const index = Math.min(t.resultIndex, results.length - 1);
@@ -650,7 +990,9 @@ const Database = (() => {
     if (area) t.sql = area.value;
     const selected = area && area.selectionEnd > area.selectionStart ? area.value.slice(area.selectionStart, area.selectionEnd) : t.sql;
     if (!selected.trim()) return toast("error", "Write a query first");
+    saveQueryHistory(selected);
     t.running = true;
+    t.showExplain = false;
     renderMain();
     try {
       const res = await LD.call("db_query", { conn: t.conn, database: t.db, sql: selected });
@@ -775,7 +1117,7 @@ const Database = (() => {
             <label class="place-opt" style="margin-bottom: 12px; cursor: pointer;">
               <input type="checkbox" name="use_ssh" ${useSsh ? "checked" : ""} class="switch">
               <span>
-                <b>Use SSH Tunnel (استخدام نفق SSH)</b>
+                <b>Use SSH Tunnel</b>
                 <small>Route database connection through an encrypted SSH tunnel.</small>
               </span>
             </label>
@@ -1243,6 +1585,9 @@ const Database = (() => {
                       <span class="hologram-card-name" title="${esc(tb.name)}">${esc(tb.name)}</span>
                       ${tb.rows !== null ? `<span class="hologram-card-badge">${fmtNum(tb.rows)}</span>` : ""}
                       <div class="hologram-card-actions">
+                        <button class="btn ghost icon-btn xs" data-holo-action="model" data-table="${esc(tb.name)}" title="Generate Eloquent Model">${icon("code")}</button>
+                        <button class="btn ghost icon-btn xs" data-holo-action="migration" data-table="${esc(tb.name)}" title="Generate Migration">${icon("file")}</button>
+                        <button class="btn ghost icon-btn xs" data-holo-action="seed" data-table="${esc(tb.name)}" title="Seed Dummy Data">${icon("zap")}</button>
                         <button class="btn ghost icon-btn xs" data-holo-action="data" data-table="${esc(tb.name)}" title="View Data">${icon("eye")}</button>
                         <button class="btn ghost icon-btn xs" data-holo-action="structure" data-table="${esc(tb.name)}" title="View Structure">${icon("wrench")}</button>
                       </div>
@@ -1493,7 +1838,7 @@ const Database = (() => {
       .head { font-family: sans-serif; font-weight: bold; font-size: 13px; fill: #f4f4f5; }
       .col { font-family: sans-serif; font-size: 11px; fill: #a1a1aa; }
       .col-pk { font-weight: bold; fill: #fbbf24; }
-      .edge { fill: none; stroke: #ff4a1c; stroke-width: 2; opacity: 0.8; }
+      .edge { fill: none; stroke: var(--accent); stroke-width: 2; opacity: 0.8; }
       .edge-inf { fill: none; stroke: #0ea5e9; stroke-width: 2; stroke-dasharray: 4 3; opacity: 0.8; }
     </style>\n`;
     svg += `<rect width="100%" height="100%" class="bg"/>\n`;
@@ -1593,6 +1938,7 @@ const Database = (() => {
     return [
       { label: "Open", icon: "database", run: () => openTab({ kind: "db", conn: c.id, db }) },
       { label: "Hologram (ERD)…", icon: "layers", run: () => openHologram(c.id, db) },
+      { label: "Compare with… (Schema Diff)", icon: "layers", run: () => openDiffTab({ srcConn: c.id, srcDb: db }) },
       { label: "New query", icon: "terminal", run: () => openTab({ kind: "query", conn: c.id, db }) },
       { label: "Refresh", icon: "refresh", run: () => openDb(c.id, db, true) },
       "-",
@@ -1606,8 +1952,13 @@ const Database = (() => {
     const meta = S.tree[c.id]?.dbs[db]?.tables?.find((t) => t.name === table) || {};
     return [
       { label: "Open", icon: "grid", run: () => openTab({ kind: "table", conn: c.id, db, table }) },
+      { label: "Filter Table…", icon: "filter", run: () => openTab({ kind: "table", conn: c.id, db, table, showFilters: true }) },
       { label: "Structure", icon: "layers", run: () => { openTab({ kind: "table", conn: c.id, db, table }); tab().sub = "structure"; renderMain(); } },
       { label: "Query this table", icon: "terminal", run: () => openTab({ kind: "query", conn: c.id, db, sql: `SELECT * FROM ${q(c.driver, table)} LIMIT 100;` }) },
+      "-",
+      { label: "Generate Eloquent Model…", icon: "code", run: () => openModelModal(c.id, db, table) },
+      { label: "Generate Migration…", icon: "file", run: () => openMigrationModal(c.id, db, table) },
+      { label: "Seed Dummy Data…", icon: "zap", run: () => openSeedModal(c.id, db, table) },
       "-",
       { label: "Export as SQL…", icon: "download", run: () => exportData(c.id, db, [table], "sql") },
       { label: "Export as CSV…", icon: "download", run: () => exportData(c.id, db, [table], "csv") },
@@ -1634,8 +1985,16 @@ const Database = (() => {
         copyText(`INSERT INTO ${q(conn(t.conn).driver, t.table)} (${cols.map((c) => q(conn(t.conn).driver, c)).join(", ")}) VALUES (${vals.join(", ")});`);
       } },
       "-",
-      { label: `Filter: ${col.name} = this`, icon: "search", run: () => {
-        t.where = value === null ? `${q(conn(t.conn).driver, col.name)} IS NULL` : `${q(conn(t.conn).driver, col.name)} = '${String(value).replace(/'/g, "''")}'`;
+      { label: `Filter: ${col.name} = this`, icon: "filter", run: () => {
+        t.filters = t.filters || [];
+        t.filters.push({ column: col.name, op: value === null ? "IS NULL" : "=", value: value === null ? "" : value });
+        t.showFilters = true;
+        loadRows(t, { keepPage: false });
+      } },
+      { label: `Filter: ${col.name} != this`, icon: "filter", run: () => {
+        t.filters = t.filters || [];
+        t.filters.push({ column: col.name, op: value === null ? "IS NOT NULL" : "!=", value: value === null ? "" : value });
+        t.showFilters = true;
         loadRows(t, { keepPage: false });
       } },
       ...(d.view ? [] : [
@@ -1660,6 +2019,130 @@ const Database = (() => {
     LD.call("db_import", { conn: connId, database: db }).then((started) => {
       if (started) toast("success", "Import started");
     }).catch((err) => toast("error", "Import failed", err.message));
+  }
+
+  async function openSnapshotsModal(connId, dbName) {
+    const c = conn(connId);
+    const siteName = c?.site_name || c?.name || dbName;
+
+    openModal(`
+      <div class="modal" style="max-width:720px">
+        <div class="modal-header">
+          <h2>${icon("camera")} Database Snapshots · ${esc(dbName)}</h2>
+          <p>Instant database snapshots for rapid testing, migration rollbacks, and schema experimentation.</p>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;gap:8px;align-items:center;background:var(--surface-2);padding:10px;border-radius:6px">
+            <input type="text" id="snap-new-name" placeholder="Snapshot name (e.g. before-migrate)" class="input sm" style="flex:1">
+            <input type="text" id="snap-new-desc" placeholder="Optional description" class="input sm" style="flex:1">
+            <button class="btn sm primary" id="btn-create-snap">${icon("camera")} Take Snapshot</button>
+          </div>
+          <div id="snapshots-list-pane" style="max-height:50vh;overflow-y:auto">
+            <div class="loading-pane sm">${icon("pulse")} Loading snapshots…</div>
+          </div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn" data-dismiss>Close</button></div>
+      </div>`, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+
+      async function refreshSnaps() {
+        const pane = $("#snapshots-list-pane", root);
+        if (!pane) return;
+        pane.innerHTML = `<div class="loading-pane sm">${icon("pulse")} Loading snapshots…</div>`;
+        try {
+          const res = await LD.call("db_snapshots_list", { name: siteName });
+          const snaps = res.snapshots || [];
+          if (!snaps.length) {
+            pane.innerHTML = `<div class="muted sm" style="padding:24px;text-align:center">No snapshots saved for this project yet. Take one above!</div>`;
+            return;
+          }
+          pane.innerHTML = `
+            <div class="routes-table-wrap">
+              <table class="routes-table" style="font-size:12px">
+                <thead><tr><th>Name</th><th>Created</th><th>Tables</th><th>Size</th><th>Actions</th></tr></thead>
+                <tbody>
+                  ${snaps.map((s) => `
+                    <tr>
+                      <td>
+                        <b style="font-size:12.5px">${esc(s.name)}</b>
+                        ${s.description ? `<div class="muted xs">${esc(s.description)}</div>` : ""}
+                        ${s.git_commit ? `<span class="chip xs" style="font-family:var(--mono)">git: ${esc(s.git_commit)}</span>` : ""}
+                      </td>
+                      <td><span class="muted" style="font-size:11px">${new Date(s.created_at).toLocaleString()}</span></td>
+                      <td><span class="chip sm">${s.tables_count || "—"}</span></td>
+                      <td><span class="mono" style="font-size:11.5px">${fmtBytes(s.size_bytes || 0)}</span></td>
+                      <td style="white-space:nowrap">
+                        <button class="btn xs primary" data-restore-snap="${esc(s.id)}">${icon("refresh")} Restore</button>
+                        <button class="btn xs ghost danger" data-del-snap="${esc(s.id)}">${icon("trash")}</button>
+                      </td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
+
+          $$("[data-restore-snap]", pane).forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const sid = btn.dataset.restoreSnap;
+              if (!(await confirmModal({ title: "Restore database snapshot?", message: "This will overwrite current database state with this snapshot.", confirm: "Restore", danger: true }))) return;
+              btn.disabled = true;
+              btn.innerHTML = `${icon("pulse")} Restoring…`;
+              try {
+                const r = await LD.call("db_snapshot_restore", { name: siteName, snapshot_id: sid });
+                if (r.ok) {
+                  toast("success", "Database restored from snapshot");
+                  closeModal();
+                  openDb(connId, dbName, true);
+                } else {
+                  toast("error", "Restore failed", r.error);
+                }
+              } catch (err) {
+                toast("error", "Restore failed", err.message);
+              }
+            });
+          });
+
+          $$("[data-del-snap]", pane).forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const sid = btn.dataset.delSnap;
+              await LD.call("db_snapshot_delete", { name: siteName, snapshot_id: sid });
+              toast("success", "Snapshot deleted");
+              refreshSnaps();
+            });
+          });
+        } catch (err) {
+          pane.innerHTML = `<div style="padding:16px;color:var(--red)">Failed to load snapshots: ${esc(err.message)}</div>`;
+        }
+      }
+
+      $("#btn-create-snap", root)?.addEventListener("click", async () => {
+        const nameInput = $("#snap-new-name", root);
+        const descInput = $("#snap-new-desc", root);
+        const sName = nameInput.value.trim() || "snapshot";
+        const btn = $("#btn-create-snap", root);
+        btn.disabled = true;
+        btn.innerHTML = `${icon("pulse")} Saving…`;
+        try {
+          const res = await LD.call("db_snapshot_create", { name: siteName, snapshot_name: sName, description: descInput.value.trim() });
+          if (res.ok) {
+            toast("success", "Snapshot created successfully");
+            nameInput.value = "";
+            descInput.value = "";
+            refreshSnaps();
+          } else {
+            toast("error", "Failed to create snapshot", res.error);
+          }
+        } catch (err) {
+          toast("error", "Failed to create snapshot", err.message);
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = `${icon("camera")} Take Snapshot`;
+        }
+      });
+
+      refreshSnaps();
+    });
   }
 
   function createDbModal(c) {
@@ -1734,6 +2217,691 @@ const Database = (() => {
     }
   }
 
+  /* ── code generation & seeder modals (Phase 1) ────────── */
+
+  function highlightPhp(code) {
+    const re = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\$[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*)|(\b(?:class|new|extends|implements|public|protected|private|function|return|use|namespace|void|bool|int|string|float|array|true|false|null|if|else|foreach)\b)|(\b[A-Z][a-zA-Z0-9_]*\b)/g;
+
+    let lastIndex = 0;
+    let html = "";
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      if (m.index > lastIndex) {
+        html += esc(code.slice(lastIndex, m.index));
+      }
+      const [match, comment, str, variable, keyword, typeName] = m;
+      if (comment) html += `<span class="tok-comment">${esc(match)}</span>`;
+      else if (str) html += `<span class="tok-str">${esc(match)}</span>`;
+      else if (variable) html += `<span class="tok-var">${esc(match)}</span>`;
+      else if (keyword) html += `<span class="tok-kw">${esc(match)}</span>`;
+      else if (typeName) html += `<span class="tok-type">${esc(match)}</span>`;
+      lastIndex = re.lastIndex;
+    }
+    if (lastIndex < code.length) html += esc(code.slice(lastIndex));
+    return html;
+  }
+
+  function openCodeModal({ title, type, fileName, code, connId, database, table }) {
+    const c = conn(connId);
+    const sitesList = (window.state?.sites || []).map((s) => s.name);
+    const defaultSite = c?.site || sitesList[0] || "";
+
+    const folderMap = {
+      model: "app/Models/",
+      migration: "database/migrations/",
+      seeder: "database/seeders/"
+    };
+    const targetFolder = folderMap[type] || "";
+
+    openModal(`
+      <div class="modal code-preview-modal" id="code-modal">
+        <div class="modal-header" style="padding-bottom: 12px;">
+          <h2>${esc(title)}</h2>
+          <p>Generated Laravel code for table <b>${esc(table)}</b>.</p>
+        </div>
+
+        <div class="modal-body" style="padding-top: 0;">
+          <div class="code-preview-bar">
+            <div class="code-preview-meta">
+              <span class="code-badge">${esc(targetFolder)}</span>
+              <input id="code-modal-filename" value="${esc(fileName)}" spellcheck="false" style="font-family:var(--font-mono, monospace); font-size:12px; width:260px; padding:4px 8px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text);">
+            </div>
+            <div class="code-preview-tools">
+              ${sitesList.length ? `
+                <select id="code-modal-site" style="font-size:12px; padding:4px 8px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text);">
+                  ${sitesList.map((s) => `<option value="${esc(s)}" ${s === defaultSite ? "selected" : ""}>Project: ${esc(s)}</option>`).join("")}
+                </select>
+              ` : ""}
+              <button type="button" class="btn sm" id="code-modal-copy">${icon("copy")} Copy</button>
+              <button type="button" class="btn sm primary" id="code-modal-save">${icon("check")} Save to Project</button>
+            </div>
+          </div>
+
+          <pre class="code-preview-pre"><code>${highlightPhp(code)}</code></pre>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>Close</button>
+        </div>
+      </div>
+    `, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+
+      $("#code-modal-copy", root)?.addEventListener("click", async function () {
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = this.innerHTML;
+          this.innerHTML = `${icon("check")} Copied!`;
+          setTimeout(() => { this.innerHTML = orig; }, 1800);
+          toast("success", "Code copied to clipboard");
+        } catch {
+          copyText(code);
+        }
+      });
+
+      $("#code-modal-save", root)?.addEventListener("click", async function () {
+        const site = $("#code-modal-site", root)?.value || defaultSite;
+        if (!site) {
+          toast("error", "Choose a project first");
+          return;
+        }
+        const fn = $("#code-modal-filename", root)?.value.trim() || fileName;
+        this.disabled = true;
+        this.innerHTML = `${icon("refresh")} Saving…`;
+        try {
+          let res = await LD.call("db_save_code", { site, type, file_name: fn, code, overwrite: false });
+          if (res.exists) {
+            this.disabled = false;
+            this.innerHTML = `${icon("check")} Save to Project`;
+            const confirmed = await confirmModal({
+              title: `${res.file_name || fn} already exists`,
+              message: `${esc(res.message || "A file with this name already exists.")}<br><br>Do you want to overwrite it?`,
+              confirm: "Overwrite",
+              danger: true,
+            });
+            if (!confirmed) return;
+
+            this.disabled = true;
+            this.innerHTML = `${icon("refresh")} Overwriting…`;
+            res = await LD.call("db_save_code", { site, type, file_name: fn, code, overwrite: true });
+          }
+          if (res.ok) {
+            toast("success", `Saved to ${res.path}`);
+            closeModal();
+          } else {
+            throw new Error(res.error || "Failed to save file");
+          }
+        } catch (err) {
+          this.disabled = false;
+          this.innerHTML = `${icon("check")} Save to Project`;
+          toast("error", "Couldn't save file", err.message);
+        }
+      });
+    });
+  }
+
+  async function openModelModal(connId, database, table) {
+    try {
+      const res = await LD.call("db_generate_model", { conn: connId, database, table });
+      openCodeModal({
+        title: `Eloquent Model: ${res.model}`,
+        type: "model",
+        fileName: res.file_name,
+        code: res.code,
+        connId,
+        database,
+        table
+      });
+    } catch (err) {
+      toast("error", "Failed to generate model", err.message);
+    }
+  }
+
+  async function openMigrationModal(connId, database, table) {
+    try {
+      const res = await LD.call("db_generate_migration", { conn: connId, database, table });
+      openCodeModal({
+        title: `Laravel Migration: ${table}`,
+        type: "migration",
+        fileName: res.file_name,
+        code: res.code,
+        connId,
+        database,
+        table
+      });
+    } catch (err) {
+      toast("error", "Failed to generate migration", err.message);
+    }
+  }
+
+  function openSeedModal(connId, database, table) {
+    let selectedCount = 25;
+    let selectedMode = "insert";
+
+    openModal(`
+      <div class="modal seeder-modal" id="seed-modal">
+        <div class="modal-header">
+          <h2>Seed Dummy Data</h2>
+          <p>Generate realistic mock records for <b>${esc(table)}</b>.</p>
+        </div>
+
+        <div class="modal-body">
+          <label class="field">
+            <span>Number of Records</span>
+            <div class="seed-count-pills">
+              ${[10, 25, 50, 100, 500].map((num) => `
+                <button type="button" class="seed-count-pill ${num === selectedCount ? "active" : ""}" data-count="${num}">
+                  ${num}
+                </button>
+              `).join("")}
+            </div>
+          </label>
+
+          <label class="field" style="margin-top: 8px;">
+            <span>Seeding Mode</span>
+            <div class="seed-mode-group">
+              <label class="seed-mode-card ${selectedMode === "insert" ? "active" : ""}">
+                <input type="radio" name="seed-mode" value="insert" ${selectedMode === "insert" ? "checked" : ""}>
+                <div>
+                  <div class="seed-mode-title">⚡ Direct Insert to Database</div>
+                  <div class="seed-mode-desc">Immediately stream realistic records into the live database table with real foreign keys.</div>
+                </div>
+              </label>
+
+              <label class="seed-mode-card ${selectedMode === "code" ? "active" : ""}">
+                <input type="radio" name="seed-mode" value="code" ${selectedMode === "code" ? "checked" : ""}>
+                <div>
+                  <div class="seed-mode-title">📄 Generate Laravel Seeder File</div>
+                  <div class="seed-mode-desc">Create a Database\\Seeders PHP class file that you can save or run via artisan db:seed.</div>
+                </div>
+              </label>
+            </div>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>Cancel</button>
+          <button type="button" class="btn primary" id="seed-modal-submit">${icon("zap")} Start Seeding</button>
+        </div>
+      </div>
+    `, (root) => {
+      $("[data-dismiss]", root)?.addEventListener("click", closeModal);
+
+      $$(".seed-count-pill", root).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $$(".seed-count-pill", root).forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          selectedCount = Number(btn.dataset.count);
+        });
+      });
+
+      $$(".seed-mode-card", root).forEach((card) => {
+        card.addEventListener("click", () => {
+          $$(".seed-mode-card", root).forEach((c) => c.classList.remove("active"));
+          card.classList.add("active");
+          selectedMode = card.querySelector("input").value;
+          const submitBtn = $("#seed-modal-submit", root);
+          if (submitBtn) {
+            submitBtn.innerHTML = selectedMode === "insert" ? `${icon("zap")} Start Seeding` : `${icon("code")} Generate Seeder`;
+          }
+        });
+      });
+
+      $("#seed-modal-submit", root)?.addEventListener("click", async function () {
+        if (selectedMode === "insert") {
+          const connObj = S.connections?.find((c) => c.id === connId);
+          const isRemote = Boolean(connObj?.use_ssh || connObj?.server || connObj?.source === "server");
+          const isProd = /prod/i.test(database) || /prod/i.test(connObj?.name || "");
+
+          if (isRemote || isProd) {
+            const confirmed = await confirmModal({
+              title: "⚠️ Remote / Production Database Guard",
+              message: `You are about to insert ${selectedCount} mock records directly into table "${table}" on ${isProd ? "production " : ""}database "${database}" (${connObj?.name || connId}). Type "${database}" to confirm:`,
+              confirm: "Confirm & Insert",
+              danger: true,
+              requireText: database,
+            });
+            if (!confirmed) return;
+          } else {
+            const confirmed = await confirmModal({
+              title: "Insert mock records?",
+              message: `Insert ${selectedCount} realistic mock records into table "${table}" on database "${database}" (${connObj?.name || connId})?`,
+              confirm: "Insert Data",
+              danger: false,
+            });
+            if (!confirmed) return;
+          }
+        }
+
+        this.disabled = true;
+        this.innerHTML = `${icon("refresh", "spin")} Processing…`;
+        try {
+          if (selectedMode === "insert") {
+            const res = await LD.call("db_seed_data", { conn: connId, database, table, count: selectedCount, mode: "insert" });
+            toast("success", `Inserted ${res.inserted} mock rows into ${res.table} (${res.ms}ms)`);
+            closeModal();
+            const current = tab();
+            if (current?.kind === "table" && current.table === table && current.conn === connId) {
+              loadRows(current, { keepPage: true });
+            }
+          } else {
+            const res = await LD.call("db_seed_data", { conn: connId, database, table, count: selectedCount, mode: "code" });
+            closeModal();
+            openCodeModal({
+              title: `Laravel Seeder: ${res.model}Seeder`,
+              type: "seeder",
+              fileName: res.file_name,
+              code: res.code,
+              connId,
+              database,
+              table
+            });
+          }
+        } catch (err) {
+          this.disabled = false;
+          this.innerHTML = selectedMode === "insert" ? `${icon("zap")} Start Seeding` : `${icon("code")} Generate Seeder`;
+          toast("error", "Seeding failed", err.message);
+        }
+      });
+    });
+  }
+
+  /* ── Phase 2: Schema Diff & Visual EXPLAIN ─────────────── */
+
+  async function runExplain(t) {
+    const area = $(".sql-editor");
+    if (area) t.sql = area.value;
+    const selected = area && area.selectionEnd > area.selectionStart ? area.value.slice(area.selectionStart, area.selectionEnd) : t.sql;
+    if (!selected.trim()) return toast("error", "Write a query first to explain");
+    t.running = true;
+    t.showExplain = true;
+    renderMain();
+    try {
+      const res = await LD.call("db_explain", { conn: t.conn, database: t.db, sql: selected });
+      t.explain = res;
+    } catch (err) {
+      t.explain = { error: err.message };
+    }
+    t.running = false;
+    renderMain();
+  }
+
+  function renderExplainView(t) {
+    const exp = t.explain;
+    if (exp?.error) {
+      return `
+        <div style="padding:16px;">
+          <div style="margin-bottom:12px;">
+            <button class="btn sm" data-db="close-explain">${icon("back")} Back to Results</button>
+          </div>
+          <div class="query-msg error">${icon("alert")}<div><b>EXPLAIN Error</b><small class="mono">${esc(exp.error)}</small></div></div>
+        </div>`;
+    }
+
+    const summary = exp.summary || {};
+    const status = summary.status || "optimal";
+    const statusTitles = {
+      optimal: "Optimal Execution Plan",
+      warning: "Optimization Opportunity Detected",
+      critical: "Performance Warning: Full Table Scan"
+    };
+    const statusSubs = {
+      optimal: "The database uses indexes efficiently for this query.",
+      warning: "Some operations (sorting or temporary tables) may slow down large datasets.",
+      critical: `${summary.full_table_scans || 1} table(s) are scanned row-by-row without using an index.`
+    };
+
+    return `
+      <div class="dbm-explain-wrap">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <button class="btn sm" data-db="close-explain">${icon("back")} Back to Results</button>
+          <span class="muted" style="font-size:12px;">Driver: <b>${esc(exp.driver?.toUpperCase() || "")}</b></span>
+        </div>
+
+        <div class="explain-banner ${esc(status)}">
+          ${icon(status === "optimal" ? "check" : "alert", "explain-banner-icon")}
+          <div>
+            <div class="explain-banner-title">${esc(statusTitles[status] || "Analysis Complete")}</div>
+            <div class="explain-banner-sub">${esc(statusSubs[status] || "")}</div>
+          </div>
+        </div>
+
+        ${(summary.recommendations || []).length ? `
+          <div style="display:flex; flex-direction:column; gap:8px;">
+            <div style="font-size:12px; font-weight:600; color:var(--text); text-transform:uppercase; letter-spacing:0.5px;">Recommended Index Optimizations:</div>
+            ${summary.recommendations.map((rec) => `
+              <div class="explain-rec-card">
+                <div>
+                  <div class="explain-rec-text">${esc(rec.message)}</div>
+                  ${rec.suggested_sql ? `<code class="explain-rec-sql">${esc(rec.suggested_sql)}</code>` : ""}
+                </div>
+                ${rec.suggested_sql ? `
+                  <button class="btn sm" data-copy-sql="${esc(rec.suggested_sql)}">${icon("copy")} Copy SQL</button>
+                ` : ""}
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+
+        <div style="font-size:12px; font-weight:600; color:var(--text); text-transform:uppercase; letter-spacing:0.5px;">Execution Steps Breakdown:</div>
+        <div class="explain-steps-flow">
+          ${(exp.steps || []).map((step, idx) => `
+            <div class="explain-step-card ${esc(step.severity || "good")}">
+              <span class="chip" style="font-family:var(--font-mono, monospace); font-weight:bold;">#${idx + 1}</span>
+              <div>
+                <div class="explain-step-op">${esc(step.operation || step.type)}</div>
+                ${step.warning ? `<div class="explain-step-detail" style="color:var(--red); font-weight:550; margin-top:2px;">⚠ ${esc(step.warning)}</div>` : ""}
+                ${step.key ? `<div class="explain-step-detail">Index used: <code class="mono">${esc(step.key)}</code></div>` : ""}
+              </div>
+              <div class="explain-step-badges">
+                ${step.table ? `<span class="explain-pill">${icon("grid")} ${esc(step.table)}</span>` : ""}
+                ${step.rows !== undefined && step.rows !== null ? `<span class="explain-pill ${step.severity === "critical" ? "red" : ""}">${Number(step.rows).toLocaleString()} rows est.</span>` : ""}
+                ${step.type === "scan" ? `<span class="explain-pill red">Full Scan</span>` : step.type === "index_lookup" ? `<span class="explain-pill green">Indexed</span>` : ""}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>`;
+  }
+
+  function openDiffTab({ srcConn, srcDb, tgtConn, tgtDb } = {}) {
+    const sConn = srcConn || S.conns[0]?.id;
+    const sDb = srcDb || conn(sConn)?.database || (conn(sConn)?.driver === "sqlite" ? "main" : "");
+    const tConn = tgtConn || (S.conns.length > 1 ? S.conns[1]?.id : sConn);
+    const tDb = tgtDb || conn(tConn)?.database || (conn(tConn)?.driver === "sqlite" ? "main" : "");
+
+    const t = {
+      id: fId(),
+      kind: "diff",
+      srcConn: sConn,
+      srcDb: sDb,
+      tgtConn: tConn,
+      tgtDb: tDb,
+      data: null,
+      loading: false,
+      selectedTable: null,
+      checkedStatements: new Set(),
+      tableFilter: ""
+    };
+    S.tabs.push(t);
+    activate(t.id);
+    loadDiff(t);
+  }
+
+  async function loadDiff(t) {
+    if (!t.srcConn || !t.tgtConn) return;
+    t.loading = true;
+    renderMain();
+    try {
+      const res = await LD.call("db_diff", {
+        src_conn: t.srcConn,
+        src_db: t.srcDb,
+        tgt_conn: t.tgtConn,
+        tgt_db: t.tgtDb
+      });
+      t.data = res;
+      t.checkedStatements = new Set((res.statements || []).map((s) => s.id));
+      t.selectedTable = res.tables?.[0]?.name || null;
+    } catch (err) {
+      toast("error", "Comparison failed", err.message);
+    }
+    t.loading = false;
+    renderMain();
+  }
+
+  function diffTab(t) {
+    const sConn = conn(t.srcConn);
+    const tConn = conn(t.tgtConn);
+    const sDbs = (S.tree[t.srcConn]?.databases || []).filter((d) => S.showSystem || !d.system || d.name === t.srcDb);
+    const tDbs = (S.tree[t.tgtConn]?.databases || []).filter((d) => S.showSystem || !d.system || d.name === t.tgtDb);
+
+    const diff = t.data;
+    const stats = diff?.stats || {
+      missing_tables: 0, extra_tables: 0, altered_tables: 0, identical_tables: 0,
+      missing_columns: 0, modified_columns: 0, missing_indexes: 0, total_statements: 0
+    };
+
+    const tables = diff?.tables || [];
+    const filter = (t.tableFilter || "").toLowerCase().trim();
+    const visibleTables = tables.filter((tb) => !filter || tb.name.toLowerCase().includes(filter));
+    const selected = t.selectedTable || (visibleTables[0]?.name || null);
+    const currentTableData = tables.find((tb) => tb.name === selected);
+
+    const statements = diff?.statements || [];
+    const checkedCount = t.checkedStatements ? t.checkedStatements.size : 0;
+
+    return `
+      <div class="dbm-diff-container">
+        <div class="diff-toolbar">
+          <div class="diff-target-group">
+            <span class="muted" style="font-size:12px; font-weight:600;">Source:</span>
+            <select data-diff-src-conn class="sm">
+              ${S.conns.map((c) => `<option value="${esc(c.id)}" ${c.id === t.srcConn ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+            </select>
+            ${sConn?.driver === "sqlite" ? "" : `
+              <select data-diff-src-db class="sm">
+                ${sDbs.map((d) => `<option value="${esc(d.name)}" ${d.name === t.srcDb ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
+              </select>
+            `}
+          </div>
+
+          <span class="diff-arrow">➔</span>
+
+          <div class="diff-target-group">
+            <span class="muted" style="font-size:12px; font-weight:600;">Target:</span>
+            <select data-diff-tgt-conn class="sm">
+              ${S.conns.map((c) => `<option value="${esc(c.id)}" ${c.id === t.tgtConn ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+            </select>
+            ${tConn?.driver === "sqlite" ? "" : `
+              <select data-diff-tgt-db class="sm">
+                ${tDbs.map((d) => `<option value="${esc(d.name)}" ${d.name === t.tgtDb ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
+              </select>
+            `}
+          </div>
+
+          <button class="btn sm primary" data-diff="run-compare" ${t.loading ? "disabled" : ""}>
+            ${icon("refresh")}${t.loading ? "Comparing…" : "Compare Schemas"}
+          </button>
+
+          <span class="spacer"></span>
+
+          <button class="btn sm" data-diff="copy-all-sql" ${statements.length ? "" : "disabled"} title="Copy generated sync script">
+            ${icon("copy")} Copy Sync SQL
+          </button>
+          <button class="btn sm primary" data-diff="sync-selected" ${checkedCount ? "" : "disabled"} title="Apply selected migration statements to target">
+            ${icon("zap")} Sync to Target (${checkedCount})
+          </button>
+        </div>
+
+        ${diff ? `
+          <div class="diff-stats-bar">
+            <span class="diff-chip ${stats.missing_tables ? "missing" : "identical"}">
+              ${stats.missing_tables} Missing Tables
+            </span>
+            <span class="diff-chip ${stats.altered_tables ? "altered" : "identical"}">
+              ${stats.altered_tables} Altered Tables
+            </span>
+            <span class="diff-chip ${stats.missing_columns ? "altered" : "identical"}">
+              ${stats.missing_columns} Missing Columns
+            </span>
+            <span class="diff-chip ${stats.missing_indexes ? "altered" : "identical"}">
+              ${stats.missing_indexes} Missing Indexes
+            </span>
+            <span class="diff-chip identical">
+              ${stats.identical_tables} Identical Tables
+            </span>
+          </div>
+
+          <div class="diff-content-grid">
+            <div class="diff-table-list">
+              <div style="padding: 8px 10px; border-bottom: 1px solid var(--border);">
+                <div class="search sm" style="width:100%;">
+                  ${icon("search")}
+                  <input data-diff-filter placeholder="Filter tables…" value="${esc(t.tableFilter || "")}">
+                </div>
+              </div>
+              <div style="overflow-y:auto; flex:1;">
+                ${visibleTables.map((tb) => {
+                  const statusColors = {
+                    missing_in_target: "background:var(--red-soft); color:var(--red);",
+                    altered: "background:var(--amber-soft); color:var(--amber);",
+                    extra_in_target: "background:rgba(14,165,233,0.15); color:#0ea5e9;",
+                    identical: "background:var(--green-soft); color:var(--green);"
+                  };
+                  const statusLabels = {
+                    missing_in_target: "Missing",
+                    altered: "Altered",
+                    extra_in_target: "Extra",
+                    identical: "Identical"
+                  };
+                  return `
+                    <div class="diff-table-row ${tb.name === selected ? "active" : ""}" data-diff-table="${esc(tb.name)}">
+                      <div class="diff-table-name">
+                        ${icon("grid")} <span>${esc(tb.name)}</span>
+                      </div>
+                      <span class="chip" style="${statusColors[tb.status] || ""}">
+                        ${statusLabels[tb.status] || tb.status}
+                      </span>
+                    </div>`;
+                }).join("")}
+              </div>
+            </div>
+
+            <div class="diff-details-panel">
+              ${currentTableData ? `
+                <div style="background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:12px 16px;">
+                  <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                    <h3 style="margin:0; font-size:15px; display:flex; align-items:center; gap:6px;">
+                      ${icon("grid")} Table: <b>${esc(currentTableData.name)}</b>
+                    </h3>
+                  </div>
+
+                  ${currentTableData.missing_columns?.length ? `
+                    <div style="margin-top:8px;">
+                      <span class="muted" style="font-size:12px; font-weight:600;">Missing Columns in Target:</span>
+                      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+                        ${currentTableData.missing_columns.map((c) => `<span class="chip" style="color:var(--red); background:var(--red-soft); font-family:var(--font-mono, monospace);">+ ${esc(c)}</span>`).join("")}
+                      </div>
+                    </div>
+                  ` : ""}
+
+                  ${currentTableData.modified_columns?.length ? `
+                    <div style="margin-top:8px;">
+                      <span class="muted" style="font-size:12px; font-weight:600;">Modified Columns:</span>
+                      <div style="display:flex; flex-direction:column; gap:4px; margin-top:4px;">
+                        ${currentTableData.modified_columns.map((m) => `
+                          <div style="font-size:12px; font-family:var(--font-mono, monospace); color:var(--text);">
+                            ~ <b>${esc(m.column)}</b>: ${esc(m.target_type)} ➔ <span style="color:var(--accent);">${esc(m.source_type)}</span>
+                          </div>`).join("")}
+                      </div>
+                    </div>
+                  ` : ""}
+
+                  ${currentTableData.missing_indexes?.length ? `
+                    <div style="margin-top:8px;">
+                      <span class="muted" style="font-size:12px; font-weight:600;">Missing Indexes:</span>
+                      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+                        ${currentTableData.missing_indexes.map((idx) => `<span class="chip" style="color:var(--amber); background:var(--amber-soft); font-family:var(--font-mono, monospace);">+ ${esc(idx)}</span>`).join("")}
+                      </div>
+                    </div>
+                  ` : ""}
+                </div>
+              ` : ""}
+
+              <div style="display:flex; align-items:center; justify-content:space-between;">
+                <span style="font-size:13px; font-weight:600; color:var(--text);">Executable Sync Statements (${statements.length}):</span>
+                <button class="btn ghost xs" data-diff="toggle-all-stmts">
+                  ${t.checkedStatements.size === statements.length ? "Deselect All" : "Select All"}
+                </button>
+              </div>
+
+              ${statements.length ? `
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                  ${statements.map((stmt) => `
+                    <div class="diff-stmt-card">
+                      <input type="checkbox" data-stmt-id="${stmt.id}" ${t.checkedStatements.has(stmt.id) ? "checked" : ""}>
+                      <div class="diff-stmt-content">
+                        <div class="diff-stmt-desc">${esc(stmt.description || stmt.type)}</div>
+                        <pre class="diff-stmt-sql"><code>${esc(stmt.sql)}</code></pre>
+                      </div>
+                    </div>
+                  `).join("")}
+                </div>
+              ` : `
+                <div class="card" style="padding:24px; text-align:center; color:var(--muted);">
+                  ${icon("check")} Target schema is completely in sync with source! No statements required.
+                </div>
+              `}
+            </div>
+          </div>
+        ` : `
+          <div class="dbm-welcome" style="padding:40px 20px;">
+            <div class="empty-icon">${icon("layers")}</div>
+            <h2>Schema Diff & Safe Sync</h2>
+            <p class="muted">Compare two database structures (e.g. Local vs Staging or Production via SSH) to find missing tables, extra columns, modified types, and missing indexes.</p>
+            <button class="btn primary" data-diff="run-compare" style="margin-top:12px;">
+              ${icon("refresh")} Start Schema Comparison
+            </button>
+          </div>
+        `}
+      </div>`;
+  }
+
+  function bindDiffEvents(t, root) {
+    const srcConnSel = $("[data-diff-src-conn]", root);
+    const srcDbSel = $("[data-diff-src-db]", root);
+    const tgtConnSel = $("[data-diff-tgt-conn]", root);
+    const tgtDbSel = $("[data-diff-tgt-db]", root);
+
+    srcConnSel?.addEventListener("change", async (e) => {
+      t.srcConn = e.target.value;
+      const c = conn(t.srcConn);
+      t.srcDb = c?.database || (c?.driver === "sqlite" ? "main" : "");
+      if (!S.tree[t.srcConn]?.databases) await openConn(t.srcConn, { quiet: true });
+      renderMain();
+    });
+
+    srcDbSel?.addEventListener("change", (e) => {
+      t.srcDb = e.target.value;
+      renderMain();
+    });
+
+    tgtConnSel?.addEventListener("change", async (e) => {
+      t.tgtConn = e.target.value;
+      const c = conn(t.tgtConn);
+      t.tgtDb = c?.database || (c?.driver === "sqlite" ? "main" : "");
+      if (!S.tree[t.tgtConn]?.databases) await openConn(t.tgtConn, { quiet: true });
+      renderMain();
+    });
+
+    tgtDbSel?.addEventListener("change", (e) => {
+      t.tgtDb = e.target.value;
+      renderMain();
+    });
+
+    const searchInput = $("[data-diff-filter]", root);
+    searchInput?.addEventListener("input", (e) => {
+      t.tableFilter = e.target.value;
+      renderMain();
+    });
+
+    $$("[data-diff-table]", root).forEach((el) => {
+      el.addEventListener("click", () => {
+        t.selectedTable = el.dataset.diffTable;
+        renderMain();
+      });
+    });
+
+    $$("[data-stmt-id]", root).forEach((cb) => {
+      cb.addEventListener("change", (e) => {
+        const id = Number(e.target.dataset.stmtId);
+        if (e.target.checked) t.checkedStatements.add(id);
+        else t.checkedStatements.delete(id);
+        renderMain();
+      });
+    });
+  }
+
   /* ── events ─────────────────────────────────────────────── */
 
   document.addEventListener("click", async (e) => {
@@ -1774,8 +2942,12 @@ const Database = (() => {
       case "query-db": return openTab({ kind: "query", conn: current.conn, db: current.db });
       case "refresh-db": return openDb(current.conn, current.db, true);
       case "export-db": return exportData(current.conn, current.db, [], "sql");
+      case "snapshots-db": return openSnapshotsModal(current.conn, current.db);
       case "import": return importSql(current.conn, current.db);
       case "copy-ddl": return copyText(current.structure?.ddl || "");
+      case "gen-model": return openModelModal(current.conn, current.db, current.table);
+      case "gen-migration": return openMigrationModal(current.conn, current.db, current.table);
+      case "seed-table": return openSeedModal(current.conn, current.db, current.table);
       case "reload":
         if (pendingCount(current) && !(await confirmModal({ title: "Discard changes?", message: "Refreshing drops your unsaved edits.", confirm: "Discard", danger: true }))) return;
         current.edits = new Map(); current.inserts = []; current.deletes = new Set();
@@ -1795,6 +2967,41 @@ const Database = (() => {
       case "save": return saveChanges(current);
       case "export-table": return showMenu(e.clientX, e.clientY, ["sql", "csv", "json"].map((f) => ({ label: `Export as ${f.toUpperCase()}…`, icon: "download", run: () => exportData(current.conn, current.db, [current.table], f) })));
       case "run-query": return runQuery(current);
+      case "toggle-filters": {
+        current.showFilters = !current.showFilters;
+        return renderMain();
+      }
+      case "toggle-raw-where": {
+        current.showRawWhere = !current.showRawWhere;
+        return renderMain();
+      }
+      case "add-filter": {
+        const colSel = $("[data-flt-column]");
+        const opSel = $("[data-flt-op]");
+        const valInp = $("[data-flt-value]");
+        if (!colSel || !opSel) return;
+        const column = colSel.value;
+        const op = opSel.value;
+        const value = valInp ? valInp.value.trim() : "";
+        if (!op.includes("NULL") && !value) {
+          return toast("error", "Filter value required", "Please enter a value for the filter condition.");
+        }
+        current.filters = current.filters || [];
+        current.filters.push({ column, op, value });
+        current.showFilters = true;
+        return loadRows(current, { keepPage: false });
+      }
+      case "clear-all-filters": {
+        current.filters = [];
+        current.where = "";
+        current.showRawWhere = false;
+        return loadRows(current, { keepPage: false });
+      }
+      case "open-as-query": {
+        const c = conn(current.conn);
+        const sql = buildTableSelectSql(c?.driver, current.table, current.filters, current.where, current.sort, current.dir, current.limit);
+        return openTab({ kind: "query", conn: current.conn, db: current.db, sql });
+      }
       case "open-hologram": {
         e.stopPropagation();
         const node = t.closest("[data-conn]") || t.closest("[data-dbname]");
@@ -1803,6 +3010,197 @@ const Database = (() => {
         if (c && d) return openHologram(c, d);
         break;
       }
+      case "open-diff": return openDiffTab();
+      case "explain-query": return runExplain(current);
+      case "close-explain": current.showExplain = false; return renderMain();
+    }
+
+    const quickTable = t.closest("[data-db-quick-query]")?.dataset.dbQuickQuery;
+    if (quickTable) {
+      e.stopPropagation();
+      const c = conn(current?.conn);
+      return openTab({
+        kind: "query",
+        conn: current.conn,
+        db: current.db,
+        sql: `SELECT * FROM ${q(c?.driver, quickTable)} LIMIT 100;`
+      });
+    }
+
+    const filterTable = t.closest("[data-db-open-filtered]")?.dataset.dbOpenFiltered;
+    if (filterTable) {
+      e.stopPropagation();
+      return openTab({
+        kind: "table",
+        conn: current.conn,
+        db: current.db,
+        table: filterTable,
+        showFilters: true
+      });
+    }
+
+    const rmFilter = t.closest("[data-remove-filter]");
+    if (rmFilter && current?.kind === "table") {
+      const idx = +rmFilter.dataset.removeFilter;
+      if (current.filters && current.filters[idx] !== undefined) {
+        current.filters.splice(idx, 1);
+        return loadRows(current, { keepPage: false });
+      }
+    }
+
+    if (t.closest("[data-db-clear-row-search]") && current?.kind === "table") {
+      current.search = "";
+      return loadRows(current, { keepPage: false });
+    }
+
+    if (t.closest("[data-db-clear-table-search]") && current?.kind === "db") {
+      current.tableSearch = "";
+      return renderMain();
+    }
+
+    const qAction = t.closest("[data-query-action]")?.dataset.queryAction;
+    if (qAction && current?.kind === "query") {
+      switch (qAction) {
+        case "select-table": {
+          const tbl = $("[data-query-table]")?.value;
+          if (!tbl) return toast("info", "Select a table first");
+          const tRef = q(conn(current.conn)?.driver, tbl);
+          return insertSqlSnippet(`SELECT * FROM ${tRef} LIMIT 100;`, true);
+        }
+        case "count-table": {
+          const tbl = $("[data-query-table]")?.value;
+          if (!tbl) return toast("info", "Select a table first");
+          const tRef = q(conn(current.conn)?.driver, tbl);
+          return insertSqlSnippet(`SELECT COUNT(*) AS total_rows FROM ${tRef};`, true);
+        }
+        case "format": {
+          const area = $(".sql-editor");
+          if (!area || !area.value.trim()) return toast("info", "No SQL to format");
+          const formatted = formatSql(area.value);
+          area.value = formatted;
+          current.sql = formatted;
+          return toast("success", "SQL formatted");
+        }
+        case "history": {
+          const r = t.getBoundingClientRect();
+          return showQueryHistoryMenu(r.left, r.bottom + 4);
+        }
+        case "clear": {
+          const area = $(".sql-editor");
+          if (area) {
+            area.value = "";
+            current.sql = "";
+            area.focus();
+          }
+          return;
+        }
+      }
+    }
+
+    const snippetBtn = t.closest("[data-sql-snippet]");
+    if (snippetBtn && current?.kind === "query") {
+      const snippet = snippetBtn.dataset.sqlSnippet;
+      if (snippet) insertSqlSnippet(snippet);
+      return;
+    }
+
+    const diffAction = t.closest("[data-diff]")?.dataset.diff;
+    if (diffAction && current?.kind === "diff") {
+      switch (diffAction) {
+        case "run-compare": return loadDiff(current);
+        case "copy-all-sql": {
+          if (!current.data?.sync_sql) return;
+          try {
+            await navigator.clipboard.writeText(current.data.sync_sql);
+            toast("success", "Sync SQL copied to clipboard");
+          } catch {
+            copyText(current.data.sync_sql);
+          }
+          return;
+        }
+        case "toggle-all-stmts": {
+          const all = (current.data?.statements || []).map((s) => s.id);
+          if (current.checkedStatements.size === all.length) current.checkedStatements.clear();
+          else current.checkedStatements = new Set(all);
+          return renderMain();
+        }
+        case "sync-selected": {
+          const selected = (current.data?.statements || []).filter((s) => current.checkedStatements.has(s.id));
+          if (!selected.length) return toast("error", "Select at least one statement to apply");
+
+          const tgtConnObj = S.connections?.find((c) => c.id === current.tgtConn);
+          const isMysql = tgtConnObj?.driver === "mysql" || tgtConnObj?.driver === "mariadb";
+
+          const msgHtml = `
+            Apply <b>${selected.length}</b> migration statement(s) to <b>${esc(current.tgtDb)}</b>?
+            ${isMysql
+              ? `<div class="notice danger sm" style="margin-top:10px">⚠️ MySQL/MariaDB performs implicit commits on DDL statements. Changes cannot be rolled back if an error occurs.</div>`
+              : `<div class="notice info sm" style="margin-top:10px">ℹ️ Atomic: In PostgreSQL/SQLite, statements run in a transaction and roll back automatically on error.</div>`
+            }
+          `;
+
+          const ok = await confirmModal({
+            title: "Sync to Target Database?",
+            message: msgHtml,
+            confirm: "Execute Sync",
+            danger: isMysql,
+          });
+          if (!ok) return;
+
+          try {
+            const res = await LD.call("db_sync", {
+              tgt_conn: current.tgtConn,
+              tgt_db: current.tgtDb,
+              statements: selected,
+              stop_on_error: true,
+            });
+
+            if (res.failed > 0) {
+              toast("error", `Sync finished with ${res.failed} error(s)`, `${res.executed} succeeded, ${res.failed} failed`);
+              const failedItems = (res.results || []).filter((r) => !r.ok);
+              openModal(`
+                <div class="modal" style="max-width:640px">
+                  <div class="modal-header">
+                    <h2 style="color:var(--danger)">${icon("alert")} Schema Sync Failed</h2>
+                    <p><b>${res.failed}</b> statement(s) failed during execution.</p>
+                  </div>
+                  <div class="modal-body">
+                    ${failedItems.map((f) => `
+                      <div style="margin-bottom:12px;background:var(--surface-2);padding:10px;border-radius:6px;border:1px solid var(--border)">
+                        <div style="color:var(--danger);font-weight:600;font-size:12.5px;margin-bottom:6px">${esc(f.error)}</div>
+                        <pre style="margin:0;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;color:var(--muted)">${esc(f.sql)}</pre>
+                      </div>
+                    `).join("")}
+                  </div>
+                  <div class="modal-footer">
+                    <button type="button" class="btn primary" data-dismiss>Dismiss</button>
+                  </div>
+                </div>
+              `, (mRoot) => {
+                $("[data-dismiss]", mRoot)?.addEventListener("click", closeModal);
+              });
+            } else {
+              toast("success", `Executed all ${res.executed} statement(s) successfully!`);
+            }
+
+            await loadDiff(current);
+          } catch (err) {
+            toast("error", "Sync execution failed", err.message);
+          }
+          return;
+        }
+      }
+    }
+
+    if (t.closest("[data-copy-sql]")) {
+      const sql = t.closest("[data-copy-sql]").dataset.copySql;
+      try {
+        await navigator.clipboard.writeText(sql);
+        toast("success", "Index SQL copied to clipboard");
+      } catch {
+        copyText(sql);
+      }
+      return;
     }
 
     const holo = t.closest("[data-holo]")?.dataset.holo;
@@ -1824,6 +3222,9 @@ const Database = (() => {
     if (holoAction && current?.kind === "hologram") {
       e.stopPropagation();
       const tb = t.closest("[data-holo-action]").dataset.table;
+      if (holoAction === "model") return openModelModal(current.conn, current.db, tb);
+      if (holoAction === "migration") return openMigrationModal(current.conn, current.db, tb);
+      if (holoAction === "seed") return openSeedModal(current.conn, current.db, tb);
       return openTab({ kind: "table", conn: current.conn, db: current.db, table: tb, sub: holoAction });
     }
 
@@ -1896,6 +3297,19 @@ const Database = (() => {
       e.preventDefault();
       return showMenu(e.clientX, e.clientY, cellMenu(current, +td.closest("tr").dataset.row, +td.dataset.cell));
     }
+    const holoCard = t.closest("#view-database .hologram-card");
+    if (holoCard && current?.kind === "hologram") {
+      e.preventDefault();
+      const tb = holoCard.dataset.table;
+      return showMenu(e.clientX, e.clientY, [
+        { label: `Table: ${tb}`, icon: "grid", run: () => openTab({ kind: "table", conn: current.conn, db: current.db, table: tb, sub: "data" }) },
+        { label: "View Structure", icon: "wrench", run: () => openTab({ kind: "table", conn: current.conn, db: current.db, table: tb, sub: "structure" }) },
+        "-",
+        { label: "Generate Eloquent Model…", icon: "code", run: () => openModelModal(current.conn, current.db, tb) },
+        { label: "Generate Migration…", icon: "file", run: () => openMigrationModal(current.conn, current.db, tb) },
+        { label: "Seed Dummy Data…", icon: "zap", run: () => openSeedModal(current.conn, current.db, tb) },
+      ]);
+    }
     const node = t.closest("[data-node]");
     if (node) {
       e.preventDefault();
@@ -1919,6 +3333,16 @@ const Database = (() => {
     if (t.matches("#view-database [data-db-filter]")) {
       S.filter = t.value;
       return renderTree();
+    }
+    if (t.matches("#view-database [data-db-table-search]")) {
+      const current = tab();
+      if (current?.kind === "db") {
+        current.tableSearch = t.value;
+        renderMain();
+        const box = $("#view-database [data-db-table-search]");
+        if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+      }
+      return;
     }
     if (t.matches("#view-database [data-row-search]")) {
       clearTimeout(searchTimer);
@@ -1955,12 +3379,32 @@ const Database = (() => {
       return;
     }
     if (t.matches("[data-query-db]")) current.db = t.value;
+    if (t.matches("[data-query-template]") && current?.kind === "query") {
+      if (t.value) {
+        applyQueryTemplate(t.value);
+        t.value = "";
+      }
+      return;
+    }
+    if (t.matches("[data-flt-op]")) {
+      const valInp = $("[data-flt-value]");
+      if (valInp) {
+        valInp.disabled = t.value.includes("NULL");
+        if (t.value.includes("NULL")) valInp.value = "";
+      }
+      return;
+    }
   });
 
   document.addEventListener("keydown", (e) => {
     if (state.view !== "database" || !$("#modal-root").hidden) return;
     const current = tab();
     const ctrl = e.ctrlKey || e.metaKey;
+    if (e.key === "Enter" && e.target.matches("[data-flt-value]")) {
+      e.preventDefault();
+      $("[data-db='add-filter']")?.click();
+      return;
+    }
     if (e.target.matches(".sql-editor")) {
       if (ctrl && e.key === "Enter") { e.preventDefault(); return runQuery(current); }
       if (e.key === "Tab") {
