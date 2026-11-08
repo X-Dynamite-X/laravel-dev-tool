@@ -422,6 +422,37 @@ ensure_nginx_perf_logging() {
   sudo_cmd chmod 755 /var/log/nginx/laravel-dev 2>/dev/null || true
 }
 
+# Make the site reachable from the local network: add a `listen <port>` on all
+# interfaces next to port 80. Being the only server on that port, nginx routes
+# every request there to this site whatever the Host header (an IP) says.
+ensure_lan_listen() {
+  local name="$1"
+  local config="$2"
+  declare -F get_project_field >/dev/null 2>&1 || return 0
+  sudo_cmd sed -i '/# laravel-dev:lan$/d' "$config"
+  [[ "$(get_project_field "$name" "LAN_ACCESS" 2>/dev/null || true)" == "0" ]] && return 0
+
+  local port
+  port="$(get_project_field "$name" "LAN_PORT" 2>/dev/null || true)"
+  if [[ -z "$port" ]]; then
+    port="$(allocate_lan_port)" || { echo "Warning: no free LAN port for $name"; return 0; }
+    update_project_record "$name" "LAN_PORT" "$port"
+  fi
+  sudo_cmd sed -i "0,/^\([[:space:]]*\)listen 80;/s//&\n\1listen 0.0.0.0:${port}; # laravel-dev:lan/" "$config"
+
+  if command -v ufw >/dev/null 2>&1 && sudo_cmd ufw status 2>/dev/null | grep -q "^Status: active"; then
+    sudo_cmd ufw allow "$port/tcp" comment "laravel-dev $name" >/dev/null 2>&1 || true
+  fi
+  echo "LAN: http://$(lan_ip):${port}"
+}
+
+lan_ip() {
+  local ip
+  ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+  [[ -n "$ip" ]] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo "${ip:-127.0.0.1}"
+}
+
 # Enable a site config, map its domain in /etc/hosts and reload nginx.
 activate_nginx_site() {
   local name="$1"
@@ -432,6 +463,7 @@ activate_nginx_site() {
   ensure_domain_ssl "$domain" "${FORCE_SSL_RENEW:-0}"
   sudo_cmd sed -i "s#SSL_CERT#$SSL_CERT_FILE#g" "$config"
   sudo_cmd sed -i "s#SSL_KEY#$SSL_KEY_FILE#g" "$config"
+  ensure_lan_listen "$name" "$config"
 
   # ── Symlink: sites-available → sites-enabled ──────────────────────────
   # When the sites-available/sites-enabled layout is present (Debian/Ubuntu),

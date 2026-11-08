@@ -442,9 +442,10 @@ const Servers = (() => {
   function openSite(idx) {
     S.site = S.sites[idx];
     S.siteTab = "actions";
-    state.drawer = { name: null, tab: "", details: null };
-    $("#site-drawer").classList.add("open");
-    $("#drawer-scrim").hidden = false;
+    state.drawer = { name: null, tab: "overview", details: null, currentKey: null };
+    const el = $("#site-drawer");
+    el.classList.add("open");
+    el.setAttribute("aria-hidden", "false");
     renderSite();
   }
 

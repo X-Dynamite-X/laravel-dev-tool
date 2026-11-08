@@ -1,4 +1,4 @@
 dump.rdb
 __pycache__/
 *.pyc
-brag-output
+brag-output*

@@ -2214,7 +2214,7 @@ function openShareModal(siteName) {
       if (!body) return;
       try {
         const info = await LD.call("share_info", { name: siteName });
-        const qrSvg = window.QRCode ? window.QRCode.generateSVG(info.lan_url, 150) : "";
+        const qrSvg = window.QRCode && info.lan_url ? window.QRCode.generateSVG(info.lan_url, 150) : "";
 
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:16px">
@@ -2234,7 +2234,7 @@ function openShareModal(siteName) {
                 <b>Local Wi-Fi / LAN Access</b>
                 <span class="chip sm" style="font-family:var(--mono)">${esc(info.lan_ip)}</span>
               </div>
-              <p class="muted sm" style="margin:0 0 10px">Scan this QR code with your phone camera or open the LAN URL on any device connected to the same Wi-Fi.</p>
+              ${info.lan_url ? `<p class="muted sm" style="margin:0 0 10px">Scan this QR code with your phone camera or open the LAN URL on any device connected to the same Wi-Fi.</p>
               <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
                 <div style="background:#fff;padding:6px;border-radius:8px;display:inline-block">
                   ${qrSvg}
@@ -2244,7 +2244,7 @@ function openShareModal(siteName) {
                   <button type="button" class="btn sm" data-copy="${esc(info.lan_url)}">${icon("copy")}Copy LAN URL</button>
                   <button type="button" class="btn sm ghost" data-open-url="${esc(info.lan_url)}">${icon("browser")}Open LAN URL</button>
                 </div>
-              </div>
+              </div>` : `<p class="muted sm" style="margin:0">This site has no LAN port yet. Run <b>Repair</b> from the site's Settings tab once to make it reachable from other devices.</p>`}
             </div>
 
             <!-- Cloudflare Public Tunnel -->

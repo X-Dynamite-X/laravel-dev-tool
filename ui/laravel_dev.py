@@ -2947,11 +2947,27 @@ def get_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def nginx_lan_port(site_name: str) -> str:
+    """Port nginx listens on for this site on all interfaces (see ensure_lan_listen)."""
+    for conf in (Path("/etc/nginx/sites-available") / site_name, Path("/etc/nginx/conf.d") / f"{site_name}.conf",
+                 Path("/etc/nginx/http.d") / f"{site_name}.conf"):
+        try:
+            match = re.search(r"^\s*listen\s+(?:0\.0\.0\.0:)?(\d+);\s*# laravel-dev:lan", conf.read_text(errors="replace"), re.M)
+        except OSError:
+            continue
+        if match:
+            return match.group(1)
+    return ""
+
+
 def get_share_info(site_name: str, domain: str = "", port: str = "") -> dict:
     """Return local, LAN and public tunnel share info for a site."""
     lan_ip = get_lan_ip()
-    lan_port = port or "8000"
-    lan_url = f"http://{lan_ip}:{lan_port}" if lan_port != "80" else f"http://{lan_ip}"
+    lan_port = nginx_lan_port(site_name) or port or ""
+    if lan_port:
+        lan_url = f"http://{lan_ip}:{lan_port}" if lan_port != "80" else f"http://{lan_ip}"
+    else:
+        lan_url = ""  # created before LAN ports existed: Repair the site to add one
     domain_url = f"http://{domain}" if domain else f"http://{site_name}.test"
 
     tunnel = ACTIVE_TUNNELS.get(site_name)

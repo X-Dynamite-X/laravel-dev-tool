@@ -280,10 +280,12 @@ expose_project() {
   port="$(get_project_field "$project" "PORT" 2>/dev/null || true)"
 
   if [[ "$mode" == "lan" ]]; then
-    local lan_ip
-    lan_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || hostname -I | awk '{print $1}')"
-    lan_ip="${lan_ip:-127.0.0.1}"
-    if [[ -n "$port" ]]; then
+    local lan_ip lan_port
+    lan_ip="$(lan_ip)"
+    lan_port="$(get_project_field "$project" "LAN_PORT" 2>/dev/null || true)"
+    if [[ -n "$lan_port" ]]; then
+      echo "LAN access for $project: http://${lan_ip}:${lan_port}"
+    elif [[ -n "$port" && "$port" != "80" ]]; then
       echo "LAN access for $project: http://${lan_ip}:${port}"
     else
       echo "Starting LAN server for $project on 0.0.0.0:8000..."

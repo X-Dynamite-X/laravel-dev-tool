@@ -40,6 +40,19 @@ get_reverb_env_field() {
   echo "$default_val"
 }
 
+# Prints "<host> <port>" for the address `reverb:start` should bind.
+get_reverb_bind() {
+  local project_path="$1"
+  local host port
+  host="$(get_reverb_env_field "$project_path" "REVERB_SERVER_HOST" "0.0.0.0")"
+  port="$(get_reverb_env_field "$project_path" "REVERB_SERVER_PORT" "8080")"
+  # ReactPHP only listens on literal IPs; anything else means every interface.
+  if [[ ! "$host" =~ ^[0-9.]+$ && ! ( "$host" == *:* && "$host" =~ ^\[?[0-9a-fA-F:]+\]?$ ) ]]; then
+    host="0.0.0.0"
+  fi
+  echo "$host $port"
+}
+
 get_reverb_pid() {
   local project_path="$1"
   local real_path
@@ -136,9 +149,10 @@ start_reverb() {
     fi
   fi
 
+  # REVERB_HOST/REVERB_PORT are what clients connect to (often a domain or
+  # "localhost"); the server binds REVERB_SERVER_HOST/PORT, which must be an IP.
   local host port
-  host="$(get_reverb_env_field "$project_path" "REVERB_HOST" "0.0.0.0")"
-  port="$(get_reverb_env_field "$project_path" "REVERB_PORT" "8080")"
+  read -r host port < <(get_reverb_bind "$project_path")
 
   echo "Starting Reverb for '$project_name' on $host:$port..."
   (
@@ -147,12 +161,16 @@ start_reverb() {
     echo $! > "$pid_file"
   )
 
-  sleep 0.5
+  # Reverb throws during boot (bad host, port in use), so give it a moment
+  # before trusting that the process is still alive.
+  sleep 1.5
   if pid="$(get_reverb_pid "$project_path")"; then
     echo "Reverb started successfully (PID: $pid)."
     return 0
   else
+    rm -f "$pid_file"
     echo "Error: Reverb failed to start. Check log at: $log_file"
+    grep -E 'Exception|Given URI|Address already in use|Failed to listen' "$log_file" 2>/dev/null | tail -n 3 | sed 's/^[[:space:]]*/  /' || true
     return 1
   fi
 }

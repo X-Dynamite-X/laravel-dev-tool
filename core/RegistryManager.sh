@@ -134,6 +134,20 @@ allocate_project_port() {
   echo "5000"
 }
 
+# Per-site port nginx listens on for other devices on the network (phones,
+# tablets): they can't resolve *.test, so they reach the site by <lan-ip>:<port>.
+allocate_lan_port() {
+  local used port
+  used="$( (list_registered_project_names | while IFS= read -r name; do get_project_field "$name" "LAN_PORT" || true; echo; done) | awk 'NF' | sort -u )"
+  for port in $(seq 8100 8999); do
+    printf '%s\n' "$used" | grep -qx "$port" && continue
+    ss -Hltn "sport = :$port" 2>/dev/null | grep -q . && continue
+    echo "$port"
+    return 0
+  done
+  return 1
+}
+
 project_pid_is_running() {
   local name="$1"
   local pid_file pid
