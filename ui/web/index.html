@@ -21,6 +21,7 @@
         <button class="nav-item active" data-view="sites"><span data-icon="globe"></span><span data-i18n="sites">Sites</span><span class="nav-count" id="nav-sites-count"></span></button>
         <button class="nav-item" data-view="database"><span data-icon="database"></span><span data-i18n="database">Database</span></button>
         <button class="nav-item" data-view="servers"><span data-icon="cloud"></span><span data-i18n="servers">Servers</span><span class="nav-count" id="nav-servers-count"></span></button>
+        <button class="nav-item" data-view="cloudflare"><span data-icon="cloud"></span><span data-i18n="cloudflare">Cloudflare</span></button>
         <button class="nav-item" data-view="services"><span data-icon="server"></span><span data-i18n="services">Services</span></button>
         <button class="nav-item" data-view="settings"><span data-icon="settings"></span><span data-i18n="settings">Settings</span></button>
       </nav>
@@ -65,6 +66,9 @@
 
       <!-- Servers -->
       <section class="view" id="view-servers" hidden></section>
+
+      <!-- Cloudflare -->
+      <section class="view" id="view-cloudflare" hidden></section>
 
       <!-- Services -->
       <section class="view" id="view-services" hidden>
@@ -238,6 +242,7 @@
   <script src="laravel_dev.js"></script>
   <script src="database.js"></script>
   <script src="servers.js"></script>
+  <script src="cloudflare.js"></script>
   <script src="productivity.js"></script>
 </body>
 </html>

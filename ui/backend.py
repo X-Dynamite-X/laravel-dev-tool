@@ -24,6 +24,7 @@ from remote import Remote, RemoteError
 from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
 from tasks import TaskRunner
 from vault import VaultManager
+from cloudflare import CloudflareClient
 
 NON_EMPTY_RE = re.compile(r"^.+$")
 DUMPS_FORMAT = "tcp://127.0.0.1:9912"  # dumps.DUMPS_PORT
@@ -43,6 +44,7 @@ class Backend:
         self.runner = TaskRunner(self.emit, shell.post, {"LARAVEL_DEV_BASE_DIR": str(BASE_DIR), "LARAVEL_DEV_GUI": "1"})
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
         self.vault = VaultManager(CONFIG_DIR)
+        self.cf = CloudflareClient(CONFIG_DIR)
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
         self._auto_cache = (0.0, [])
@@ -658,13 +660,42 @@ class Backend:
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
         return laravel_dev.get_share_info(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""))
 
+    def api_tunnel_info(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return laravel_dev.get_tunnel_status(site["name"])
+
     def api_tunnel_start(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
-        return laravel_dev.start_tunnel(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""))
+        mode = p.get("mode", "quick")
+        token = p.get("token", "")
+        return laravel_dev.start_tunnel(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""),
+                                        mode=mode, token=token)
 
     def api_tunnel_stop(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
         return {"ok": laravel_dev.stop_tunnel(site["name"])}
+
+    def api_tunnel_restart(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        mode = p.get("mode", "quick")
+        token = p.get("token", "")
+        return laravel_dev.restart_tunnel(site["name"], domain=site.get("domain", ""), port=str(site.get("port") or ""),
+                                          mode=mode, token=token)
+
+    def api_tunnel_logs(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        lines = int(p.get("lines", 100))
+        return {"logs": laravel_dev.get_tunnel_logs(site["name"], lines=lines)}
+
+    def api_tunnel_token(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        if "token" in p:
+            token = p.get("token", "")
+            return {"ok": laravel_dev.set_tunnel_token(site["name"], token), "token": token}
+        return {"token": laravel_dev.get_tunnel_token(site["name"])}
+
+    def api_tunnel_list(self, _p):
+        return {"tunnels": laravel_dev.list_all_tunnels()}
 
     def api_deploy_target_get(self, p):
         return laravel_dev.get_deploy_target(CONFIG_DIR, require(NAME_RE, p.get("name"), "site name"))
@@ -1537,4 +1568,226 @@ class Backend:
         php_bin = sites.php_binary(site.get("php"))
         import package_hub
         return package_hub.manage_package(site["path"], action=action, manager=manager, package_name=package_name, dev=dev, php_bin=php_bin)
+
+    # ── Cloudflare Hub (Feature 15) ──────────────────────────────
+    def api_cf_status(self, _p):
+        return self.cf.get_status()
+
+    def api_cf_accounts(self, _p):
+        return {
+            "ok": True,
+            "accounts": self.cf.list_stored_accounts(),
+            "active_id": self.cf.get_active_account_id(),
+        }
+
+    def api_cf_switch_account(self, p):
+        account_id = str(p.get("account_id") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "Account ID is required"}
+        res = self.cf.switch_account(account_id)
+        if res.get("ok"):
+            res["status"] = self.cf.get_status()
+        return res
+
+    def api_cf_remove_account(self, p):
+        account_id = str(p.get("account_id") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "Account ID is required"}
+        res = self.cf.remove_account(account_id)
+        if res.get("ok"):
+            res["status"] = self.cf.get_status()
+        return res
+
+    def api_cf_verify_token(self, p):
+        token = str(p.get("token") or "").strip()
+        if not token:
+            return {"ok": False, "error": "Token is required"}
+        return self.cf.verify_token(token)
+
+    def api_cf_save_credentials(self, p):
+        token = str(p.get("token") or "").strip()
+        account_id = str(p.get("account_id") or "").strip()
+        account_name = str(p.get("account_name") or "").strip()
+        email = str(p.get("email") or "").strip()
+        if not token:
+            return {"ok": False, "error": "Token is required"}
+        ok = self.cf.save_credentials(token, account_id=account_id, account_name=account_name, email=email)
+        return {"ok": ok, "status": self.cf.get_status()}
+
+    def api_cf_disconnect(self, _p):
+        return {"ok": self.cf.clear_credentials()}
+
+    def api_cf_zones(self, p):
+        page = int(p.get("page", 1))
+        per_page = int(p.get("per_page", 50))
+        return self.cf.list_zones(page=page, per_page=per_page)
+
+    def api_cf_dns_list(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        if not zone_id:
+            return {"ok": False, "error": "zone_id is required"}
+        record_type = str(p.get("type") or "").strip()
+        name = str(p.get("name") or "").strip()
+        page = int(p.get("page", 1))
+        return self.cf.list_dns_records(zone_id, record_type=record_type, name=name, page=page)
+
+    def api_cf_dns_save(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        record_id = str(p.get("record_id") or "").strip()
+        record_type = str(p.get("type") or "A").strip()
+        name = str(p.get("name") or "").strip()
+        content = str(p.get("content") or "").strip()
+        proxied = bool(p.get("proxied"))
+        ttl = int(p.get("ttl", 1))
+        priority = int(p["priority"]) if p.get("priority") is not None and str(p.get("priority")).isdigit() else None
+        comment = str(p.get("comment") or "").strip()
+
+        if not zone_id or not name or not content:
+            return {"ok": False, "error": "zone_id, name, and content are required"}
+
+        if record_id:
+            return self.cf.update_dns_record(
+                zone_id, record_id, record_type, name, content,
+                proxied=proxied, ttl=ttl, priority=priority, comment=comment
+            )
+        else:
+            return self.cf.create_dns_record(
+                zone_id, record_type, name, content,
+                proxied=proxied, ttl=ttl, priority=priority, comment=comment
+            )
+
+    def api_cf_dns_proxy(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        record_id = str(p.get("record_id") or "").strip()
+        proxied = bool(p.get("proxied"))
+        if not zone_id or not record_id:
+            return {"ok": False, "error": "zone_id and record_id are required"}
+        return self.cf.toggle_dns_proxy(zone_id, record_id, proxied)
+
+    def api_cf_dns_delete(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        record_id = str(p.get("record_id") or "").strip()
+        if not zone_id or not record_id:
+            return {"ok": False, "error": "zone_id and record_id are required"}
+        return self.cf.delete_dns_record(zone_id, record_id)
+
+    def api_cf_purge_cache(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        purge_everything = bool(p.get("purge_everything", True))
+        files = p.get("files")
+        if not zone_id:
+            return {"ok": False, "error": "zone_id is required"}
+        return self.cf.purge_cache(zone_id, purge_everything=purge_everything, files=files)
+
+    def api_cf_dev_mode_get(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        if not zone_id:
+            return {"ok": False, "error": "zone_id is required"}
+        return self.cf.get_dev_mode(zone_id)
+
+    def api_cf_dev_mode_set(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        enable = bool(p.get("enable"))
+        if not zone_id:
+            return {"ok": False, "error": "zone_id is required"}
+        return self.cf.set_dev_mode(zone_id, enable)
+
+    def api_cf_security_level_get(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        if not zone_id:
+            return {"ok": False, "error": "zone_id is required"}
+        return self.cf.get_security_level(zone_id)
+
+    def api_cf_security_level_set(self, p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        level = str(p.get("level") or "").strip()
+        if not zone_id or not level:
+            return {"ok": False, "error": "zone_id and level are required"}
+        return self.cf.set_security_level(zone_id, level)
+
+    def api_cf_r2_buckets(self, _p):
+        return self.cf.list_r2_buckets()
+
+    def api_cf_r2_create_bucket(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Bucket name is required"}
+        location_hint = str(p.get("location_hint") or "").strip()
+        return self.cf.create_r2_bucket(name, location_hint=location_hint)
+
+    def api_cf_r2_delete_bucket(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Bucket name is required"}
+        return self.cf.delete_r2_bucket(name)
+
+    def api_cf_r2_apply_site(self, p):
+        site_name = str(p.get("site") or "").strip()
+        bucket = str(p.get("bucket") or "").strip()
+        access_key = str(p.get("access_key") or "").strip()
+        secret_key = str(p.get("secret_key") or "").strip()
+        if not site_name or not bucket:
+            return {"ok": False, "error": "Site and bucket name are required"}
+
+        site = sites.find_site(require(NAME_RE, site_name, "site name"))
+        env_path = Path(site["path"]) / ".env"
+        if not env_path.is_file():
+            return {"ok": False, "error": f".env file not found at {env_path}"}
+
+        acc_id = self.cf.load_credentials().get("account_id", "")
+        endpoint = f"https://{acc_id}.r2.cloudflaredstorage.com" if acc_id else ""
+
+        updates = {
+            "FILESYSTEM_DISK": "r2",
+            "R2_BUCKET": bucket,
+        }
+        if endpoint:
+            updates["R2_ENDPOINT"] = endpoint
+        if access_key:
+            updates["R2_ACCESS_KEY_ID"] = access_key
+        if secret_key:
+            updates["R2_SECRET_ACCESS_KEY"] = secret_key
+
+        try:
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+            existing_keys = set()
+            new_lines = []
+            for line in lines:
+                m = re.match(r"^([A-Za-z0-9_]+)=", line)
+                if m and m.group(1) in updates:
+                    k = m.group(1)
+                    existing_keys.add(k)
+                    new_lines.append(f"{k}={updates[k]}")
+                else:
+                    new_lines.append(line)
+
+            for k, v in updates.items():
+                if k not in existing_keys:
+                    new_lines.append(f"{k}={v}")
+
+            env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            return {"ok": True, "applied": list(updates.keys())}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def api_cf_tunnels(self, _p):
+        return self.cf.list_account_tunnels()
+
+    def api_cf_tunnel_create(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Tunnel name is required"}
+        return self.cf.create_account_tunnel(name)
+
+    def api_cf_tunnel_token(self, p):
+        tunnel_id = str(p.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            return {"ok": False, "error": "Tunnel ID is required"}
+        return self.cf.get_tunnel_token(tunnel_id)
+
+    def api_cf_tunnel_delete(self, p):
+        tunnel_id = str(p.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            return {"ok": False, "error": "Tunnel ID is required"}
+        return self.cf.delete_account_tunnel(tunnel_id)
 

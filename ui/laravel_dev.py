@@ -2968,6 +2968,159 @@ def nginx_lan_port(site_name: str) -> str:
     return ""
 
 
+def _tunnel_dirs() -> tuple[Path, Path]:
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    candidates_runtime = [
+        Path.home() / ".config" / "laravel-dev" / "runtime" / "tunnels",
+        Path(f"/tmp/laravel-dev-{uid}/runtime/tunnels"),
+    ]
+    candidates_config = [
+        Path.home() / ".config" / "laravel-dev" / "tunnels",
+        Path(f"/tmp/laravel-dev-{uid}/tunnels"),
+    ]
+    runtime_dir = candidates_runtime[0]
+    for d in candidates_runtime:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            runtime_dir = d
+            break
+        except OSError:
+            continue
+
+    config_dir = candidates_config[0]
+    for d in candidates_config:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            config_dir = d
+            break
+        except OSError:
+            continue
+
+    return runtime_dir, config_dir
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_tunnel_token(site_name: str) -> str:
+    """Read saved Cloudflare Tunnel token if configured."""
+    _, config_dir = _tunnel_dirs()
+    token_file = config_dir / f"{site_name}.token"
+    if token_file.is_file():
+        try:
+            return token_file.read_text(errors="ignore").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def set_tunnel_token(site_name: str, token: str) -> bool:
+    """Save or clear Cloudflare Tunnel token."""
+    _, config_dir = _tunnel_dirs()
+    token_file = config_dir / f"{site_name}.token"
+    try:
+        if token.strip():
+            token_file.write_text(token.strip())
+            try:
+                os.chmod(token_file, 0o600)
+            except OSError:
+                pass
+        else:
+            token_file.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def get_tunnel_status(site_name: str) -> dict:
+    """Return live status of Cloudflare Tunnel for a site."""
+    runtime_dir, _ = _tunnel_dirs()
+    pid_file = runtime_dir / f"{site_name}.pid"
+    url_file = runtime_dir / f"{site_name}.url"
+    json_file = runtime_dir / f"{site_name}.json"
+    log_file = runtime_dir / f"{site_name}.log"
+
+    saved_token = get_tunnel_token(site_name)
+
+    # 1. In-memory record
+    mem = ACTIVE_TUNNELS.get(site_name)
+    if mem and mem.get("proc"):
+        proc = mem["proc"]
+        if proc.poll() is None:
+            return {
+                "active": True,
+                "pid": proc.pid,
+                "url": mem.get("url") or (url_file.read_text().strip() if url_file.is_file() else ""),
+                "mode": mem.get("mode", "quick"),
+                "started": mem.get("started", 0),
+                "token": saved_token,
+                "has_token": bool(saved_token),
+                "log_file": str(log_file),
+            }
+        else:
+            ACTIVE_TUNNELS.pop(site_name, None)
+
+    # 2. File-based PID check (e.g. started via CLI `laravel-dev tunnel start`)
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text().strip())
+            if _is_pid_alive(pid):
+                url = url_file.read_text().strip() if url_file.is_file() else ""
+                mode = "quick"
+                started = 0
+                if json_file.is_file():
+                    try:
+                        meta = json.loads(json_file.read_text())
+                        mode = meta.get("mode", "quick")
+                        started = meta.get("started", 0)
+                        if not url:
+                            url = meta.get("url", "")
+                    except Exception:
+                        pass
+                if not url and log_file.is_file():
+                    m = re.search(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com", log_file.read_text(errors="ignore"))
+                    if m:
+                        url = m.group(0)
+                        try:
+                            url_file.write_text(url)
+                        except OSError:
+                            pass
+                return {
+                    "active": True,
+                    "pid": pid,
+                    "url": url,
+                    "mode": mode,
+                    "started": started,
+                    "token": saved_token,
+                    "has_token": bool(saved_token),
+                    "log_file": str(log_file),
+                }
+            else:
+                # Stale PID
+                pid_file.unlink(missing_ok=True)
+                url_file.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            pass
+
+    return {
+        "active": False,
+        "pid": None,
+        "url": "",
+        "mode": "quick",
+        "started": 0,
+        "token": saved_token,
+        "has_token": bool(saved_token),
+        "log_file": str(log_file),
+    }
+
+
 def get_share_info(site_name: str, domain: str = "", port: str = "") -> dict:
     """Return local, LAN and public tunnel share info for a site."""
     lan_ip = get_lan_ip()
@@ -2978,12 +3131,7 @@ def get_share_info(site_name: str, domain: str = "", port: str = "") -> dict:
         lan_url = ""  # created before LAN ports existed: Repair the site to add one
     domain_url = f"http://{domain}" if domain else f"http://{site_name}.test"
 
-    tunnel = ACTIVE_TUNNELS.get(site_name)
-    tunnel_info = {
-        "active": bool(tunnel and tunnel.get("proc") and tunnel["proc"].poll() is None),
-        "url": tunnel.get("url") if tunnel else "",
-        "started": tunnel.get("started") if tunnel else 0,
-    }
+    tunnel_info = get_tunnel_status(site_name)
     return {
         "site": site_name,
         "domain_url": domain_url,
@@ -2994,64 +3142,159 @@ def get_share_info(site_name: str, domain: str = "", port: str = "") -> dict:
     }
 
 
-def start_tunnel(site_name: str, domain: str = "", port: str = "") -> dict:
-    """Start a temporary Cloudflare quick tunnel via cloudflared."""
-    if site_name in ACTIVE_TUNNELS and ACTIVE_TUNNELS[site_name].get("proc"):
-        proc = ACTIVE_TUNNELS[site_name]["proc"]
-        if proc.poll() is None:
-            return {"ok": True, "url": ACTIVE_TUNNELS[site_name]["url"]}
+def start_tunnel(site_name: str, domain: str = "", port: str = "", mode: str = "quick", token: str = "") -> dict:
+    """Start a Cloudflare tunnel (Quick Tunnel or Token-based Named Tunnel)."""
+    curr = get_tunnel_status(site_name)
+    if curr.get("active") and curr.get("url"):
+        return {"ok": True, "url": curr["url"], "pid": curr.get("pid")}
 
     cloudflared = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
     if not os.path.isfile(cloudflared) or not os.access(cloudflared, os.X_OK):
         return {"ok": False, "error": "cloudflared binary not found. Please install cloudflared to use public tunnels."}
 
-    if port:
+    runtime_dir, config_dir = _tunnel_dirs()
+    pid_file = runtime_dir / f"{site_name}.pid"
+    url_file = runtime_dir / f"{site_name}.url"
+    json_file = runtime_dir / f"{site_name}.json"
+    log_file = runtime_dir / f"{site_name}.log"
+
+    # Save token if passed
+    if token:
+        set_tunnel_token(site_name, token)
+    else:
+        token = get_tunnel_token(site_name)
+
+    use_token = bool(token and mode != "quick")
+    effective_mode = "token" if use_token else "quick"
+
+    if use_token:
+        cmd = [cloudflared, "tunnel", "run", "--token", token]
+    elif port and str(port) != "80":
         cmd = [cloudflared, "tunnel", "--url", f"http://127.0.0.1:{port}"]
     else:
         host = domain or f"{site_name}.test"
         cmd = [cloudflared, "tunnel", "--url", "http://127.0.0.1:80", "--http-host-header", host]
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        log_handle = open(log_file, "w", buffering=1, encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"ok": False, "error": f"Cannot write log file {log_file}: {e}"}
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            close_fds=True,
+        )
     except Exception as e:
+        log_handle.close()
         return {"ok": False, "error": str(e)}
 
-    url = None
-    error_lines = []
-    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
-    start_t = time.time()
+    # Save PID immediately
+    try:
+        pid_file.write_text(str(proc.pid))
+    except OSError:
+        pass
 
+    url = None
+    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
+    token_conn_re = re.compile(r"Registered tunnel connection|Connection.*registered", re.IGNORECASE)
+    start_t = time.time()
+    last_log_pos = 0
+
+    # Wait for the tunnel URL or connection up to 10 seconds
     while time.time() - start_t < 10:
         if proc.poll() is not None:
             break
-        line = proc.stderr.readline() if proc.stderr else ""
-        if line:
-            error_lines.append(line.strip())
-            m = url_re.search(line)
+
+        try:
+            if log_file.is_file():
+                with open(log_file, "r", encoding="utf-8", errors="replace") as rf:
+                    rf.seek(last_log_pos)
+                    chunk = rf.read()
+                    last_log_pos = rf.tell()
+                    if chunk:
+                        if effective_mode == "quick":
+                            m = url_re.search(chunk)
+                            if m:
+                                url = m.group(0)
+                                break
+                        else:
+                            if token_conn_re.search(chunk):
+                                url = "custom-domain (token tunnel active)"
+                                break
+        except Exception:
+            pass
+
+        time.sleep(0.2)
+
+    if not url and proc.poll() is None and log_file.is_file():
+        try:
+            content = log_file.read_text(encoding="utf-8", errors="replace")
+            m = url_re.search(content)
             if m:
                 url = m.group(0)
-                break
-        else:
-            time.sleep(0.1)
+            elif effective_mode == "token" and token_conn_re.search(content):
+                url = "custom-domain (token tunnel active)"
+        except Exception:
+            pass
 
-    if url:
+    if url or (proc.poll() is None and effective_mode == "token"):
+        url = url or "custom-domain (token tunnel active)"
+        started_ts = time.time()
+        try:
+            url_file.write_text(url)
+            meta = {
+                "project": site_name,
+                "active": True,
+                "pid": proc.pid,
+                "url": url,
+                "mode": effective_mode,
+                "started": started_ts,
+            }
+            json_file.write_text(json.dumps(meta))
+        except OSError:
+            pass
+
         ACTIVE_TUNNELS[site_name] = {
             "proc": proc,
             "url": url,
-            "started": time.time(),
+            "mode": effective_mode,
+            "started": started_ts,
         }
-        return {"ok": True, "url": url}
+        return {"ok": True, "url": url, "pid": proc.pid, "mode": effective_mode}
     else:
         try:
             proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        pid_file.unlink(missing_ok=True)
+        url_file.unlink(missing_ok=True)
+        err_msg = ""
+        try:
+            if log_file.is_file():
+                lines = [ln.strip() for ln in log_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                err_msg = "\n".join(lines[-4:])
         except Exception:
             pass
-        err = "\n".join(error_lines[-3:]) or "Failed to connect to Cloudflare trycloudflare service."
-        return {"ok": False, "error": err}
+        return {"ok": False, "error": err_msg or "Failed to connect to Cloudflare service within 10 seconds."}
 
 
 def stop_tunnel(site_name: str) -> bool:
     """Stop active tunnel for site."""
+    runtime_dir, _ = _tunnel_dirs()
+    pid_file = runtime_dir / f"{site_name}.pid"
+    url_file = runtime_dir / f"{site_name}.url"
+    json_file = runtime_dir / f"{site_name}.json"
+
+    # Stop in-memory proc
     if site_name in ACTIVE_TUNNELS:
         t = ACTIVE_TUNNELS.pop(site_name)
         proc = t.get("proc")
@@ -3064,14 +3307,81 @@ def stop_tunnel(site_name: str) -> bool:
                     proc.kill()
                 except Exception:
                     pass
-        return True
-    return False
+
+    # Stop PID if still running
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text().strip())
+            if _is_pid_alive(pid):
+                try:
+                    os.kill(pid, 15)  # SIGTERM
+                    for _ in range(20):
+                        if not _is_pid_alive(pid):
+                            break
+                        time.sleep(0.1)
+                    if _is_pid_alive(pid):
+                        os.kill(pid, 9)  # SIGKILL
+                except OSError:
+                    pass
+        except (ValueError, OSError):
+            pass
+
+    pid_file.unlink(missing_ok=True)
+    url_file.unlink(missing_ok=True)
+    if json_file.is_file():
+        try:
+            meta = json.loads(json_file.read_text())
+            meta["active"] = False
+            meta["pid"] = None
+            json_file.write_text(json.dumps(meta))
+        except Exception:
+            pass
+    return True
+
+
+def restart_tunnel(site_name: str, domain: str = "", port: str = "", mode: str = "quick", token: str = "") -> dict:
+    """Restart active tunnel for site."""
+    stop_tunnel(site_name)
+    time.sleep(0.5)
+    return start_tunnel(site_name, domain=domain, port=port, mode=mode, token=token)
+
+
+def get_tunnel_logs(site_name: str, lines: int = 100) -> str:
+    """Return recent logs for a site's Cloudflare Tunnel."""
+    runtime_dir, _ = _tunnel_dirs()
+    log_file = runtime_dir / f"{site_name}.log"
+    if not log_file.is_file():
+        return "No log file found for this tunnel."
+    try:
+        content = log_file.read_text(encoding="utf-8", errors="replace")
+        all_lines = content.splitlines()
+        return "\n".join(all_lines[-lines:])
+    except OSError as e:
+        return f"Error reading tunnel log: {e}"
+
+
+def list_all_tunnels() -> list[dict]:
+    """List all active tunnels across all projects."""
+    runtime_dir, _ = _tunnel_dirs()
+    tunnels = []
+    if not runtime_dir.is_dir():
+        return tunnels
+    for pid_file in runtime_dir.glob("*.pid"):
+        site = pid_file.stem
+        info = get_tunnel_status(site)
+        if info.get("active"):
+            tunnels.append({"site": site, **info})
+    return tunnels
 
 
 def stop_all_tunnels() -> None:
     """Stop all active tunnels on shutdown."""
+    runtime_dir, _ = _tunnel_dirs()
     for name in list(ACTIVE_TUNNELS.keys()):
         stop_tunnel(name)
+    if runtime_dir.is_dir():
+        for pid_file in runtime_dir.glob("*.pid"):
+            stop_tunnel(pid_file.stem)
 
 
 def run_tests(site_path: str, php_bin: str = "php", filter_query: str = "", coverage: bool = False) -> dict:

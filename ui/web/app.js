@@ -51,6 +51,7 @@ const ICONS = {
   history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>',
   "rotate-ccw": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  qrcode: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
 };
 
 function icon(name, cls = "") {
@@ -213,6 +214,7 @@ function setView(view) {
   if (view === "services") managed() ? refreshServices() : renderTools();
   if (view === "settings") renderSettings();
   if (view === "servers") window.Servers?.show();
+  if (view === "cloudflare") window.Cloudflare?.show();
   if (view === "database") window.Database?.show();
 }
 
@@ -292,6 +294,10 @@ function siteRow(site) {
     } else {
       chips.push(`<span class="chip muted" title="Reverb WebSocket stopped"><span class="dot off"></span>Reverb</span>`);
     }
+  }
+
+  if (site.tunnel?.active) {
+    chips.push(`<span class="chip ok" title="Cloudflare Public Tunnel active: ${esc(site.tunnel.url)}"><span class="dot on"></span>${icon("cloud")}Tunnel</span>`);
   }
 
   if (site.perf) {
@@ -1134,7 +1140,85 @@ function npmCard(site) {
         </datalist>
         <button class="btn sm" type="submit">Run</button>
       </form>
+      <form class="artisan-input" data-terminal-exec-form style="margin-top:8px">
+        <span class="prefix">terminal $</span>
+        <input name="command" aria-label="Terminal command" placeholder="Run any bash command: git status, php artisan route:list, npm run build, ls -la…" spellcheck="false" autocorrect="off" autocapitalize="off">
+        <button class="btn sm" type="submit">Run</button>
+      </form>
     </div>`;
+}
+
+function renderTunnelCard(site) {
+  const tunnel = site.tunnel || {};
+  const active = Boolean(tunnel.active);
+  const url = tunnel.url || "";
+  const qrSvg = (window.QRCode && url) ? window.QRCode.generateSVG(url, 140) : "";
+
+  if (active) {
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="dot on"></span>
+          <b>${window.t ? window.t("tunnel_active", "Tunnel Active") : "Tunnel Active"}</b>
+          <span class="chip sm" style="font-family:var(--mono)">${esc(tunnel.mode || "quick")}</span>
+          ${tunnel.pid ? `<span class="chip sm" style="color:var(--muted)">PID ${esc(tunnel.pid)}</span>` : ""}
+        </div>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn sm danger" data-tunnel="stop" data-name="${esc(site.name)}">${icon("stop")}${window.t ? window.t("stop_tunnel", "Stop Tunnel") : "Stop Tunnel"}</button>
+          <button type="button" class="btn sm" data-tunnel="restart" data-name="${esc(site.name)}">${icon("refresh")}${window.t ? window.t("restart_tunnel", "Restart") : "Restart"}</button>
+          <button type="button" class="btn sm ghost" data-tunnel-log-toggle="${esc(site.name)}">${icon("terminal")}${window.t ? window.t("tunnel_logs", "Logs") : "Logs"}</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <input type="text" class="input sm" readonly value="${esc(url)}" style="flex:1;font-family:var(--mono)">
+        <button type="button" class="btn sm" data-copy="${esc(url)}">${icon("copy")}Copy</button>
+        <button type="button" class="btn sm ghost" data-open-url="${esc(url)}">${icon("browser")}Open</button>
+        <button type="button" class="btn sm ghost" data-tunnel-qr-toggle="${esc(site.name)}">${icon("qrcode")}QR</button>
+      </div>
+      <div id="tunnel-qr-${esc(site.name)}" style="display:none;background:#fff;padding:12px;border-radius:8px;margin-bottom:10px;text-align:center">
+        ${qrSvg}
+        <div style="font-size:11px;color:#333;margin-top:6px">Scan with your smartphone camera to access this project live over HTTPS</div>
+      </div>
+      <div id="tunnel-log-box-${esc(site.name)}" style="display:none;margin-top:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <small class="muted">Live cloudflared logs</small>
+          <button type="button" class="btn xs ghost" data-tunnel-log-refresh="${esc(site.name)}">${icon("refresh")}Refresh</button>
+        </div>
+        <pre class="terminal" id="tunnel-log-content-${esc(site.name)}" style="max-height:160px;overflow:auto;font-size:11px;padding:8px;margin:0"></pre>
+      </div>
+    `;
+  }
+
+  return `
+    <p class="muted sm" style="margin:0 0 10px">Expose this site securely to the internet with Cloudflare Tunnel (HTTPS) for client previews, mobile testing, or webhooks.</p>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
+      <div style="display:flex;gap:16px;font-size:12px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="tunnel-mode-${esc(site.name)}" value="quick" checked>
+          <span><b>Quick Tunnel</b> (Free trycloudflare.com · No account required)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="tunnel-mode-${esc(site.name)}" value="token" ${tunnel.has_token ? "checked" : ""}>
+          <span><b>Custom Domain</b> (Cloudflare Zero Trust Token)</span>
+        </label>
+      </div>
+      <div id="tunnel-token-wrap-${esc(site.name)}" style="${tunnel.has_token ? "" : "display:none"}">
+        <input type="password" class="input sm" id="tunnel-token-input-${esc(site.name)}" placeholder="Paste Cloudflare Tunnel Token (eyJh...)" value="${esc(tunnel.token || "")}" style="width:100%">
+        <small class="muted" style="display:block;margin-top:4px">From Cloudflare Zero Trust Dashboard &gt; Access &gt; Tunnels</small>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn sm primary" data-start-custom-tunnel="${esc(site.name)}">${icon("zap")}${window.t ? window.t("start_tunnel", "Start Cloudflare Tunnel") : "Start Cloudflare Tunnel"}</button>
+      <button type="button" class="btn sm ghost" data-tunnel-log-toggle="${esc(site.name)}">${icon("terminal")}${window.t ? window.t("tunnel_logs", "Past Logs") : "Past Logs"}</button>
+    </div>
+    <div id="tunnel-log-box-${esc(site.name)}" style="display:none;margin-top:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <small class="muted">Recent cloudflared logs</small>
+        <button type="button" class="btn xs ghost" data-tunnel-log-refresh="${esc(site.name)}">${icon("refresh")}Refresh</button>
+      </div>
+      <pre class="terminal" id="tunnel-log-content-${esc(site.name)}" style="max-height:160px;overflow:auto;font-size:11px;padding:8px;margin:0"></pre>
+    </div>
+  `;
 }
 
 function overviewTab(site) {
@@ -1237,6 +1321,11 @@ function overviewTab(site) {
         </datalist>
         <button class="btn sm" type="submit">Run</button>
       </form>
+      <form class="artisan-input" data-terminal-exec-form style="margin-top:8px">
+        <span class="prefix">terminal $</span>
+        <input name="command" aria-label="Terminal command" placeholder="Run any bash command: git status, php artisan route:list, npm run build, ls -la…" spellcheck="false" autocorrect="off" autocapitalize="off">
+        <button class="btn sm" type="submit">Run</button>
+      </form>
     </div>
 
     ${npmCard(site)}
@@ -1275,6 +1364,14 @@ function overviewTab(site) {
       <h3>${icon("zap")}Reverb WebSocket</h3>
       ${reverb}
     </div>` : ""}
+
+    <div class="card" id="tunnel-card-${esc(site.name)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+        <h3 style="margin:0">${icon("cloud")}${window.t ? window.t("cloudflare_tunnel", "Cloudflare Tunnel (Public URL)") : "Cloudflare Tunnel (Public URL)"}</h3>
+        <button type="button" class="btn sm ghost" data-share-site="${esc(site.name)}" title="Share &amp; QR">${icon("share")}Share &amp; QR</button>
+      </div>
+      ${renderTunnelCard(site)}
+    </div>
 
     ${(site.dev_tools?.horizon || site.dev_tools?.telescope || site.dev_tools?.pulse) ? `
     <div class="card">
@@ -1404,6 +1501,14 @@ function appOverviewTab(site) {
     </div>
 
     ${django ? npmCard(site) : ""}
+
+    <div class="card" id="tunnel-card-${esc(site.name)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+        <h3 style="margin:0">${icon("cloud")}${window.t ? window.t("cloudflare_tunnel", "Cloudflare Tunnel (Public URL)") : "Cloudflare Tunnel (Public URL)"}</h3>
+        <button type="button" class="btn sm ghost" data-share-site="${esc(site.name)}" title="Share &amp; QR">${icon("share")}Share &amp; QR</button>
+      </div>
+      ${renderTunnelCard(site)}
+    </div>
 
     <div class="card danger-zone">
       <h3>${icon("wrench")}Maintenance</h3>
@@ -2375,35 +2480,108 @@ function openShareModal(siteName) {
                 <div style="display:flex;align-items:center;gap:6px">
                   <span class="dot ${info.tunnel?.active ? "on" : "off"}"></span>
                   <span style="font-size:12px;color:var(--muted)">${info.tunnel?.active ? "Active" : "Stopped"}</span>
+                  ${info.tunnel?.mode ? `<span class="chip sm">${esc(info.tunnel.mode)}</span>` : ""}
                 </div>
               </div>
-              <p class="muted sm" style="margin:0 0 10px">Free public HTTPS link (trycloudflare.com) to share with external clients or test webhooks.</p>
+              <p class="muted sm" style="margin:0 0 10px">Encrypted public HTTPS tunnel via Cloudflare for client previews, webhooks, or mobile devices.</p>
               ${info.tunnel?.active ? `
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
-                  <input type="text" class="input sm" readonly value="${esc(info.tunnel.url)}" style="flex:1">
+                  <input type="text" class="input sm" readonly value="${esc(info.tunnel.url)}" style="flex:1;font-family:var(--mono)">
                   <button type="button" class="btn sm" data-copy="${esc(info.tunnel.url)}">${icon("copy")}Copy</button>
                   <button type="button" class="btn sm ghost" data-open-url="${esc(info.tunnel.url)}">${icon("browser")}Open</button>
+                  <button type="button" class="btn sm ghost" id="btn-toggle-share-tunnel-qr">${icon("qrcode")}QR</button>
                 </div>
-                <button type="button" class="btn sm danger" id="btn-stop-tunnel">${icon("stop")}Stop Public Tunnel</button>
+                <div id="share-tunnel-qr-pane" style="display:none;background:#fff;padding:12px;border-radius:8px;margin-bottom:10px;text-align:center">
+                  ${window.QRCode && info.tunnel?.url ? window.QRCode.generateSVG(info.tunnel.url, 140) : ""}
+                  <div style="font-size:11px;color:#333;margin-top:6px">Scan with your phone to open this tunnel</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn sm danger" id="btn-stop-tunnel">${icon("stop")}Stop Tunnel</button>
+                  <button type="button" class="btn sm" id="btn-restart-tunnel">${icon("refresh")}Restart</button>
+                  <button type="button" class="btn sm ghost" id="btn-view-share-tunnel-logs">${icon("terminal")}Logs</button>
+                </div>
               ` : `
-                <button type="button" class="btn sm primary" id="btn-start-tunnel">${icon("zap")}Start Public Tunnel</button>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">
+                  <div style="display:flex;gap:12px;font-size:12px;flex-wrap:wrap">
+                    <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+                      <input type="radio" name="modal-tunnel-mode" value="quick" checked> Quick Tunnel (free trycloudflare.com)
+                    </label>
+                    <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+                      <input type="radio" name="modal-tunnel-mode" value="token" ${info.tunnel?.has_token ? "checked" : ""}> Custom Domain (Token)
+                    </label>
+                  </div>
+                  <div id="modal-tunnel-token-wrap" style="${info.tunnel?.has_token ? "" : "display:none"}">
+                    <input type="password" class="input sm" id="modal-tunnel-token-input" placeholder="Cloudflare Zero Trust Token (eyJh...)" value="${esc(info.tunnel?.token || "")}" style="width:100%">
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button type="button" class="btn sm primary" id="btn-start-tunnel">${icon("zap")}Start Cloudflare Tunnel</button>
+                  <button type="button" class="btn sm ghost" id="btn-view-share-tunnel-logs">${icon("terminal")}Past Logs</button>
+                </div>
               `}
+              <div id="share-tunnel-logs-pane" style="display:none;margin-top:10px">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                  <small class="muted">cloudflared output</small>
+                  <button type="button" class="btn xs ghost" id="btn-refresh-share-logs">${icon("refresh")}Refresh</button>
+                </div>
+                <pre class="terminal" id="share-tunnel-logs-output" style="max-height:160px;overflow:auto;font-size:11px;padding:8px;margin:0"></pre>
+              </div>
             </div>
           </div>
         `;
+
+        root.querySelectorAll('input[name="modal-tunnel-mode"]').forEach((r) => {
+          r.addEventListener("change", () => {
+            const wrap = $("#modal-tunnel-token-wrap", root);
+            if (wrap) wrap.style.display = r.value === "token" ? "block" : "none";
+          });
+        });
+
+        $("#btn-toggle-share-tunnel-qr", root)?.addEventListener("click", () => {
+          const p = $("#share-tunnel-qr-pane", root);
+          if (p) p.style.display = p.style.display === "none" ? "block" : "none";
+        });
+
+        async function loadShareLogs() {
+          const out = $("#share-tunnel-logs-output", root);
+          if (!out) return;
+          out.textContent = "Loading logs…";
+          try {
+            const res = await LD.call("tunnel_logs", { name: siteName });
+            out.textContent = res.logs || "No logs available.";
+          } catch (err) {
+            out.textContent = `Error: ${err.message}`;
+          }
+        }
+
+        $("#btn-view-share-tunnel-logs", root)?.addEventListener("click", () => {
+          const p = $("#share-tunnel-logs-pane", root);
+          if (p) {
+            const isHidden = p.style.display === "none";
+            p.style.display = isHidden ? "block" : "none";
+            if (isHidden) loadShareLogs();
+          }
+        });
+
+        $("#btn-refresh-share-logs", root)?.addEventListener("click", loadShareLogs);
 
         $("#btn-start-tunnel", root)?.addEventListener("click", async (e) => {
           const b = e.currentTarget;
           b.disabled = true;
           b.textContent = "Starting tunnel…";
+          const modeEl = root.querySelector('input[name="modal-tunnel-mode"]:checked');
+          const mode = modeEl ? modeEl.value : "quick";
+          const tokenInput = $("#modal-tunnel-token-input", root);
+          const token = tokenInput ? tokenInput.value.trim() : "";
           try {
-            const res = await LD.call("tunnel_start", { name: siteName });
+            const res = await LD.call("tunnel_start", { name: siteName, mode, token });
             if (!res.ok) toast("error", "Tunnel failed", res.error || "Could not start tunnel");
             else toast("success", "Public tunnel active", res.url);
           } catch (err) {
             toast("error", "Tunnel failed", err.message);
           }
           update();
+          refreshSites();
         });
 
         $("#btn-stop-tunnel", root)?.addEventListener("click", async (e) => {
@@ -2417,6 +2595,22 @@ function openShareModal(siteName) {
             toast("error", "Stop failed", err.message);
           }
           update();
+          refreshSites();
+        });
+
+        $("#btn-restart-tunnel", root)?.addEventListener("click", async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          b.textContent = "Restarting tunnel…";
+          try {
+            const res = await LD.call("tunnel_restart", { name: siteName });
+            if (!res.ok) toast("error", "Tunnel restart failed", res.error || "Could not restart tunnel");
+            else toast("success", "Public tunnel restarted", res.url);
+          } catch (err) {
+            toast("error", "Restart failed", err.message);
+          }
+          update();
+          refreshSites();
         });
 
       } catch (err) {
@@ -2925,6 +3119,68 @@ document.addEventListener("click", async (e) => {
   const reverb = t.closest("[data-reverb]");
   if (reverb) return runAction("reverb", { name, op: reverb.dataset.reverb }, { show: false });
 
+  const tunnel = t.closest("[data-tunnel]");
+  if (tunnel) {
+    const op = tunnel.dataset.tunnel;
+    const tName = tunnel.dataset.name || name;
+    return runAction("tunnel", { name: tName, op }, { show: false });
+  }
+
+  const startCustomTunnel = t.closest("[data-start-custom-tunnel]");
+  if (startCustomTunnel) {
+    const tName = startCustomTunnel.dataset.startCustomTunnel || name;
+    const modeEl = $(`input[name="tunnel-mode-${tName}"]:checked`);
+    const mode = modeEl ? modeEl.value : "quick";
+    const tokenInput = $(`#tunnel-token-input-${tName}`);
+    const token = tokenInput ? tokenInput.value.trim() : "";
+    return runAction("tunnel", { name: tName, op: "start", mode, token }, { show: false });
+  }
+
+  const qrToggle = t.closest("[data-tunnel-qr-toggle]");
+  if (qrToggle) {
+    const tName = qrToggle.dataset.tunnelQrToggle || name;
+    const box = $(`#tunnel-qr-${tName}`);
+    if (box) box.style.display = box.style.display === "none" ? "block" : "none";
+    return;
+  }
+
+  const logToggle = t.closest("[data-tunnel-log-toggle]");
+  if (logToggle) {
+    const tName = logToggle.dataset.tunnelLogToggle || name;
+    const box = $(`#tunnel-log-box-${tName}`);
+    if (box) {
+      const isHidden = box.style.display === "none";
+      box.style.display = isHidden ? "block" : "none";
+      if (isHidden) {
+        const out = $(`#tunnel-log-content-${tName}`);
+        if (out) {
+          out.textContent = "Loading logs…";
+          LD.call("tunnel_logs", { name: tName }).then((res) => {
+            out.textContent = res.logs || "No logs available.";
+          }).catch((err) => {
+            out.textContent = `Error: ${err.message}`;
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  const logRefresh = t.closest("[data-tunnel-log-refresh]");
+  if (logRefresh) {
+    const tName = logRefresh.dataset.tunnelLogRefresh || name;
+    const out = $(`#tunnel-log-content-${tName}`);
+    if (out) {
+      out.textContent = "Refreshing logs…";
+      LD.call("tunnel_logs", { name: tName }).then((res) => {
+        out.textContent = res.logs || "No logs available.";
+      }).catch((err) => {
+        out.textContent = `Error: ${err.message}`;
+      });
+    }
+    return;
+  }
+
   const git = t.closest("[data-git]");
   if (git) return runAction("git", { name, op: git.dataset.git });
 
@@ -3041,6 +3297,13 @@ document.addEventListener("submit", (e) => {
     }
     form.elements.args.value = "";
   }
+  if (form.matches("[data-terminal-exec-form]")) {
+    e.preventDefault();
+    const cmd = form.elements.command.value.trim();
+    if (!cmd) return;
+    runAction("terminal", { name: state.drawer.name, command: cmd });
+    form.elements.command.value = "";
+  }
   if (form.matches("[data-composer-form]")) {
     e.preventDefault();
     const args = form.elements.args.value.trim().replace(/^composer\s+/i, "");
@@ -3077,7 +3340,14 @@ document.addEventListener("submit", (e) => {
 });
 
 document.addEventListener("change", (e) => {
-  const select = e.target;
+  const target = e.target;
+  if (target && target.name && target.name.startsWith("tunnel-mode-")) {
+    const tName = target.name.replace("tunnel-mode-", "");
+    const wrap = $(`#tunnel-token-wrap-${tName}`);
+    if (wrap) wrap.style.display = target.value === "token" ? "block" : "none";
+    return;
+  }
+  const select = target;
   if (!select.matches("[data-app-config] [name=mode]")) return;
   const defaults = state.drawer.details?.default_commands || {};
   const input = select.form.elements.command;
@@ -3193,7 +3463,7 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
-  if (ctrl && ["1", "2", "3", "4", "5"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "services", "settings"][+e.key - 1]); }
+  if (ctrl && ["1", "2", "3", "4", "5", "6"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "cloudflare", "services", "settings"][+e.key - 1]); }
 });
 
 function initA11yObserver() {
@@ -3306,8 +3576,84 @@ const Demo = {
       case "save": return ok({ settings: params.settings, prefs: params.prefs });
       case "php_info": return ok({ version: params.version || "8.4", xdebug: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
       case "share_info": return ok({ site: params.name, domain_url: `http://${params.name}.test`, lan_ip: "192.168.1.50", lan_port: "8000", lan_url: "http://192.168.1.50:8000", tunnel: { active: false, url: "", started: 0 } });
-      case "tunnel_start": return ok({ ok: true, url: "https://demo-quick-tunnel.trycloudflare.com" });
+      case "tunnel_info": return ok({ active: false, url: "", mode: "quick", started: 0 });
+      case "tunnel_start": return ok({ ok: true, url: "https://demo-quick-tunnel.trycloudflare.com", mode: params.mode || "quick" });
       case "tunnel_stop": return ok({ ok: true });
+      case "tunnel_restart": return ok({ ok: true, url: "https://demo-quick-tunnel.trycloudflare.com", mode: params.mode || "quick" });
+      case "tunnel_logs": return ok({ logs: "2026-11-09T17:00:00Z INF Tunnel started\n2026-11-09T17:00:01Z INF Registered tunnel connection\n2026-11-09T17:00:02Z INF Route configured for trycloudflare.com" });
+      case "tunnel_token": return ok({ ok: true, token: params.token || "" });
+      case "tunnel_list": return ok({ tunnels: [] });
+      case "cf_status": return ok({
+        configured: true,
+        account_id: "demo-account-123456",
+        account_name: "Demo Developer Account",
+        token_preview: "cf_t...demo",
+        token_masked: "cf_t...demo",
+        has_token: true,
+        total_accounts: 2,
+        accounts: [
+          { account_id: "demo-account-123456", account_name: "Demo Developer Account", token_preview: "cf_t...demo", is_active: true },
+          { account_id: "demo-account-789012", account_name: "Client Production Account", token_preview: "cf_t...prod", is_active: false }
+        ]
+      });
+      case "cf_accounts": return ok({
+        ok: true,
+        active_id: "demo-account-123456",
+        accounts: [
+          { account_id: "demo-account-123456", account_name: "Demo Developer Account", token_preview: "cf_t...demo", is_active: true },
+          { account_id: "demo-account-789012", account_name: "Client Production Account", token_preview: "cf_t...prod", is_active: false }
+        ]
+      });
+      case "cf_switch_account": return ok({ ok: true, account_id: params.account_id, account_name: "Switched Account" });
+      case "cf_remove_account": return ok({ ok: true, removed_id: params.account_id, remaining_count: 1 });
+      case "cf_verify_token": return ok({
+        valid: true,
+        token_id: "demo-token-id",
+        status: "active",
+        accounts: [{ id: "demo-account-123456", name: "Demo Developer Account" }]
+      });
+      case "cf_save_credentials": return ok({ ok: true });
+      case "cf_disconnect": return ok({ ok: true });
+      case "cf_zones": return ok({
+        zones: [
+          { id: "zone-1", name: "example.com", status: "active", paused: false, name_servers: ["ns1.cloudflare.com", "ns2.cloudflare.com"] },
+          { id: "zone-2", name: "myproject.dev", status: "active", paused: false, name_servers: ["ns1.cloudflare.com", "ns2.cloudflare.com"] }
+        ]
+      });
+      case "cf_dns_list": return ok({
+        records: [
+          { id: "rec-1", type: "A", name: "example.com", content: "192.0.2.1", proxied: true, ttl: 1 },
+          { id: "rec-2", type: "CNAME", name: "api.example.com", content: "example.com", proxied: true, ttl: 1 },
+          { id: "rec-3", type: "TXT", name: "example.com", content: "v=spf1 include:_spf.google.com ~all", proxied: false, ttl: 3600 }
+        ]
+      });
+      case "cf_dns_save": return ok({ ok: true, record: { id: params.record_id || "rec-new", ...params } });
+      case "cf_dns_proxy": return ok({ ok: true, proxied: params.proxied });
+      case "cf_dns_delete": return ok({ ok: true });
+      case "cf_purge_cache": return ok({ ok: true, purged: params.purge_everything ? "everything" : (params.files || []).length });
+      case "cf_dev_mode_get": return ok({ dev_mode: false, time_remaining: 0 });
+      case "cf_dev_mode_set": return ok({ ok: true, dev_mode: params.value });
+      case "cf_security_level_get": return ok({ level: "medium" });
+      case "cf_security_level_set": return ok({ ok: true, level: params.level });
+      case "cf_r2_buckets": return ok({
+        buckets: [
+          { name: "project-uploads", created_at: "2026-01-15T12:00:00Z", jurisdiction: "default" },
+          { name: "backups-archive", created_at: "2026-03-01T08:30:00Z", jurisdiction: "default" }
+        ],
+        account_id: "demo-account-123456"
+      });
+      case "cf_r2_create_bucket": return ok({ ok: true, name: params.name });
+      case "cf_r2_delete_bucket": return ok({ ok: true });
+      case "cf_r2_apply_site": return ok({ ok: true, applied_keys: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BUCKET", "AWS_ENDPOINT"] });
+      case "cf_tunnels": return ok({
+        tunnels: [
+          { id: "tun-demo-1", name: "laravel-dev-office", status: "healthy", created_at: "2026-02-10T11:00:00Z", connections: 2 },
+          { id: "tun-demo-2", name: "staging-api", status: "inactive", created_at: "2026-02-12T15:20:00Z", connections: 0 }
+        ]
+      });
+      case "cf_tunnel_create": return ok({ ok: true, tunnel: { id: "tun-new-1", name: params.name } });
+      case "cf_tunnel_token": return ok({ ok: true, token: "eyJhIjoiZGVtbyIsInQiOiJkZW1vLXRva2VuIn0=" });
+      case "cf_tunnel_delete": return ok({ ok: true });
       case "tests_run": return ok({
         ok: true,
         total: 3,

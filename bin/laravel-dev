@@ -68,6 +68,10 @@ source "$BASE_DIR/core/AppManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/ReverbManager.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/TunnelManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/CloudflareManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/ServiceManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/BackupManager.sh"
@@ -103,6 +107,8 @@ Usage:
   laravel-dev worker-config <project> [mode=queue|horizon] [queues=a,b] [processes=N] [tries=N] [timeout=SEC] [sleep=SEC]
   laravel-dev cron <enable|disable|status|log> <project> [php-version]
   laravel-dev reverb <start|stop|restart|status|log> <project>
+  laravel-dev tunnel <start|stop|restart|status|list|log|url|token|install> [project] [--mode quick|token] [--token TOKEN]
+  laravel-dev cloudflare <status|accounts|switch|remove|auth|logout|zones|dns|purge|dev-mode|security|r2|tunnels> ...
   laravel-dev service <start|stop|restart> <unit>
   laravel-dev service-install <mailpit|redis|meilisearch|minio>
   laravel-dev service-repair <mailpit|meilisearch|minio|all>
@@ -546,6 +552,113 @@ case "$COMMAND" in
     esac
     ;;
 
+  tunnel)
+    SUBCMD="${ARG1:-}"
+    TARGET_PROJECT="${ARG2:-}"
+
+    if [[ "$SUBCMD" =~ ^(start|stop|restart|status|log|logs|url|token|list|install)$ ]]; then
+      :
+    elif [[ -n "$SUBCMD" && ! "$SUBCMD" =~ ^- ]]; then
+      TARGET_PROJECT="$ARG1"
+      SUBCMD="${ARG2:-status}"
+    else
+      SUBCMD="list"
+    fi
+
+    TUNNEL_MODE="quick"
+    TUNNEL_TOKEN=""
+    TUNNEL_FORMAT="text"
+    TUNNEL_LINES="50"
+
+    # Process additional flags
+    for arg_item in "$@"; do
+      if [[ "$arg_item" == "--mode" ]]; then
+        TUNNEL_MODE="${ARG3:-quick}"
+      elif [[ "$arg_item" == "--json" ]]; then
+        TUNNEL_FORMAT="json"
+      fi
+    done
+    if [[ "${ARG3:-}" == "--mode" ]]; then
+      TUNNEL_MODE="${ARG4:-quick}"
+    elif [[ "${ARG3:-}" == "--token" ]]; then
+      TUNNEL_TOKEN="${ARG4:-}"
+    elif [[ "${ARG3:-}" == "--json" ]]; then
+      TUNNEL_FORMAT="json"
+    fi
+    if [[ "${5:-}" == "--token" ]]; then
+      TUNNEL_TOKEN="${6:-}"
+    fi
+
+    case "$SUBCMD" in
+      start)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel start <project> [--mode quick|token] [--token TOKEN]"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        start_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN"
+        ;;
+      stop)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel stop <project>"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        stop_tunnel "$TARGET_PROJECT"
+        ;;
+      restart)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel restart <project> [--mode quick|token] [--token TOKEN]"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        restart_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN"
+        ;;
+      status)
+        if [[ -n "$TARGET_PROJECT" ]]; then
+          validate_project_name "$TARGET_PROJECT"
+          status_tunnel "$TARGET_PROJECT" "$TUNNEL_FORMAT"
+        else
+          list_tunnels
+        fi
+        ;;
+      list)
+        list_tunnels
+        ;;
+      log|logs)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel log <project> [lines]"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        log_tunnel "$TARGET_PROJECT" "$TUNNEL_LINES"
+        ;;
+      url)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel url <project>"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        get_tunnel_url "$TARGET_PROJECT" || { echo "No active tunnel URL for '$TARGET_PROJECT'"; exit 1; }
+        ;;
+      token)
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel token <project> [token|--clear]"; exit 1; }
+        validate_project_name "$TARGET_PROJECT"
+        if [[ "${ARG3:-}" == "--clear" || "${ARG3:-}" == "clear" || "${TUNNEL_TOKEN:-}" == "--clear" ]]; then
+          set_tunnel_token "$TARGET_PROJECT" ""
+        elif [[ -n "$TUNNEL_TOKEN" ]]; then
+          set_tunnel_token "$TARGET_PROJECT" "$TUNNEL_TOKEN"
+        elif [[ -n "${ARG3:-}" && "${ARG3:-}" != "--"* ]]; then
+          set_tunnel_token "$TARGET_PROJECT" "$ARG3"
+        else
+          tok="$(get_tunnel_token "$TARGET_PROJECT")"
+          if [[ -n "$tok" ]]; then
+            echo "$tok"
+          else
+            echo "No token configured for '$TARGET_PROJECT'."
+          fi
+        fi
+        ;;
+      install)
+        install_cloudflared
+        ;;
+      *)
+        echo "Usage: laravel-dev tunnel <start|stop|restart|status|list|log|url|token|install> [project]"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  cloudflare|cf)
+    shift
+    manage_cloudflare "$@"
+    ;;
+
   service)
     SERVICE_ACTION="$ARG1"
     SERVICE_UNIT="$ARG2"
@@ -595,8 +708,9 @@ case "$COMMAND" in
     ;;
 
   list)
-    if list_registered_project_names | grep -q . 2>/dev/null; then
-      list_registered_project_names | sort -u
+    local_names="$(list_registered_project_names 2>/dev/null || true)"
+    if [[ -n "$local_names" ]]; then
+      printf '%s\n' "$local_names" | sort -u
     else
       ls -1 "$LARAVEL_SITES_DIR" 2>/dev/null || true
     fi

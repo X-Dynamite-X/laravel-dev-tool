@@ -383,6 +383,70 @@ def reverb_info(path, running_map):
     }
 
 
+def is_process_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def find_tunnel_processes():
+    tunnels = {}
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    candidates = [
+        HOME / ".config" / "laravel-dev" / "runtime" / "tunnels",
+        Path(f"/tmp/laravel-dev-{uid}/runtime/tunnels"),
+    ]
+    for rdir in candidates:
+        if not rdir.is_dir():
+            continue
+        for pid_file in rdir.glob("*.pid"):
+            site = pid_file.stem
+            try:
+                pid = int(pid_file.read_text().strip())
+                if pid > 0 and is_process_alive(pid):
+                    url_file = rdir / f"{site}.url"
+                    url = url_file.read_text().strip() if url_file.is_file() else ""
+                    json_file = rdir / f"{site}.json"
+                    mode = "quick"
+                    started = 0
+                    if json_file.is_file():
+                        try:
+                            meta = json.loads(json_file.read_text())
+                            mode = meta.get("mode", "quick")
+                            started = meta.get("started", 0)
+                            if not url:
+                                url = meta.get("url", "")
+                        except Exception:
+                            pass
+                    tunnels[site] = {
+                        "active": True,
+                        "pid": pid,
+                        "url": url,
+                        "mode": mode,
+                        "started": started,
+                    }
+            except Exception:
+                continue
+    return tunnels
+
+
+def tunnel_info(name, tunnel_map):
+    t = (tunnel_map or {}).get(name)
+    if t:
+        return t
+    return {
+        "active": False,
+        "pid": None,
+        "url": "",
+        "mode": "quick",
+        "started": 0,
+    }
+
+
 def running_workers():
     if not MANAGED:
         return []
@@ -583,6 +647,7 @@ def list_sites():
     root = sites_dir()
     workers = running_workers()
     reverb_map = find_reverb_processes()
+    tunnel_map = find_tunnel_processes()
     nginx = nginx_sites()
     cron_sites = crontab_active_sites()
     configured_workers = configured_worker_sites()
@@ -599,7 +664,7 @@ def list_sites():
         raw_type = record.get("PROJECT_TYPE") or "laravel"
         kind = raw_type if raw_type in ("laravel", *apps.APP_TYPES) else "node"  # e.g. nest, express
         site = site_entry(name, path, domain, True, workers, conf.get("php", ""), kind, bool(conf.get("ssl")),
-                          reverb_map, cron_sites=cron_sites, configured_workers=configured_workers)
+                          reverb_map, cron_sites=cron_sites, configured_workers=configured_workers, tunnel_map=tunnel_map)
         site["type_label"] = apps.TYPE_LABELS.get(raw_type, raw_type.capitalize())
         aliases_raw = record.get("ALIASES") or record.get("PROJECT_ALIASES") or ""
         site["aliases"] = [a.strip() for a in aliases_raw.replace(",", " ").split() if a.strip()]
@@ -625,7 +690,7 @@ def list_sites():
             conf = nginx_lookup(nginx, child.name, f"{child.name.lower()}.test", str(child)) if kind == "laravel" and MANAGED else None
             domain = conf["domain"] if conf and conf["domain"] else f"{child.name.lower()}.test"
             site = site_entry(child.name, str(child), domain, bool(conf), workers, (conf or {}).get("php", ""), kind,
-                              bool((conf or {}).get("ssl")), reverb_map, cron_sites=cron_sites, configured_workers=configured_workers)
+                              bool((conf or {}).get("ssl")), reverb_map, cron_sites=cron_sites, configured_workers=configured_workers, tunnel_map=tunnel_map)
             if not MANAGED:
                 site["domain"] = child.name
             sites.append(site)
@@ -635,10 +700,11 @@ def list_sites():
 
 
 def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=False, reverb_map=None,
-               cron_sites=None, configured_workers=None):
+               cron_sites=None, configured_workers=None, tunnel_map=None):
     exists = Path(path).is_dir()
     scheme = "https" if ssl else "http"
     reverb = reverb_info(path, reverb_map or {}) if kind == "laravel" and exists else None
+    tunnel = tunnel_info(name, tunnel_map or {})
     worker_on = worker_running(path, workers)
     worker_cfg = (name in configured_workers) if configured_workers is not None else (MANAGED and Path(f"/etc/supervisor/conf.d/laravel-dev-{name}.conf").exists())
     cron_on = (name in cron_sites) if cron_sites is not None else False
@@ -663,6 +729,7 @@ def site_entry(name, path, domain, linked, workers, php="", kind="laravel", ssl=
         "log_errors_today": err_count,
         "perf": nginx_perf_chip(name) if exists else None,
         "reverb": reverb,
+        "tunnel": tunnel,
         # Runs its own server process (start/stop in the UI) instead of nginx + php-fpm.
         "process": kind != "laravel" or not MANAGED,
         "in_www": os.path.realpath(os.path.dirname(os.path.abspath(path))) == os.path.realpath(sites_dir()),
@@ -738,6 +805,7 @@ def site_details(name):
         details["worker_settings"] = worker_settings(name, path)
         details["scheduler"] = scheduler_status(name)
     details["reverb"] = reverb_info(path, find_reverb_processes()) if site["type"] == "laravel" else None
+    details["tunnel"] = tunnel_info(name, find_tunnel_processes())
     details["has_env"] = (path / ".env").is_file()
     details["git"] = None
     if (path / ".git").exists():
@@ -1454,6 +1522,31 @@ def build_action(action, p):
         name = require(NAME_RE, p.get("name"), "site name")
         op = require(re.compile(r"start|stop|restart|status|log"), p.get("op"), "reverb action")
         return task(f"{op.capitalize()} Reverb · {name}", [run_step([CLI, "reverb", op, name])], name)
+
+    if action == "tunnel":
+        name = require(NAME_RE, p.get("name"), "site name")
+        op = require(re.compile(r"start|stop|restart|status|log|logs|token"), p.get("op"), "tunnel action")
+        mode = (p.get("mode") or "quick").strip()
+        token = (p.get("token") or "").strip()
+        cmd = [CLI, "tunnel", op, name]
+        if op in ("start", "restart"):
+            if mode:
+                cmd.extend(["--mode", mode])
+            if token:
+                cmd.extend(["--token", token])
+        elif op == "token" and token:
+            cmd.append(token)
+        return task(f"{op.capitalize()} Cloudflare Tunnel · {name}", [run_step(cmd)], name)
+
+    if action in ("terminal", "terminal-exec", "sh"):
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        cmd_str = (p.get("command") or p.get("cmd") or "").strip()
+        if not cmd_str:
+            raise ValueError("Command cannot be empty")
+        shell_bin = os.environ.get("SHELL") or "/bin/bash"
+        argv = [shell_bin, "-c", cmd_str]
+        display_cmd = cmd_str if len(cmd_str) <= 32 else f"{cmd_str[:29]}…"
+        return task(f"$ {display_cmd} · {site['name']}", [run_step(argv, site["path"])], site["name"])
 
     if action == "service":
         unit = require(UNIT_RE, p.get("unit"), "service")

@@ -294,16 +294,6 @@ expose_project() {
       php artisan serve --host=0.0.0.0 --port=8000
     fi
   else
-    if ! command -v cloudflared >/dev/null 2>&1; then
-      echo "Error: cloudflared is not installed. Please install cloudflared to use public tunnels."
-      exit 1
-    fi
-    if [[ -n "$port" ]]; then
-      echo "Creating Cloudflare Tunnel for $project (port $port)..."
-      exec cloudflared tunnel --url "http://127.0.0.1:${port}"
-    else
-      echo "Creating Cloudflare Tunnel for $domain..."
-      exec cloudflared tunnel --url "http://127.0.0.1:80" --http-host-header "$domain"
-    fi
+    start_tunnel "$project" "${mode:-quick}"
   fi
 }
