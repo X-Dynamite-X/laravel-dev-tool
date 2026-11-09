@@ -789,6 +789,18 @@ const LaravelDev = (() => {
   let cachedMailSource = "none";
   let messageBodies = new Map();
 
+  function prepareEmailHtml(rawHtml) {
+    const html = String(rawHtml || "");
+    const baseHead = `<meta charset="utf-8"><base target="_blank"><style>:root{color-scheme:light;}html,body{background-color:#ffffff;color:#18181b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}</style>`;
+    if (/<head[\s>]/i.test(html)) {
+      return html.replace(/<head([^>]*)>/i, `<head$1>${baseHead}`);
+    }
+    if (/<html[\s>]/i.test(html)) {
+      return html.replace(/<html([^>]*)>/i, `<html$1><head>${baseHead}</head>`);
+    }
+    return `<!DOCTYPE html><html lang="en"><head>${baseHead}</head><body style="margin:16px">${html}</body></html>`;
+  }
+
   function mountMail(container, site) {
     destroy();
     currentSite = site;
@@ -1000,8 +1012,10 @@ const LaravelDev = (() => {
 
           const isMob = previewDevice === "mobile";
           frameWrap.innerHTML = `
-            <iframe sandbox="allow-same-origin" srcdoc="${esc(res.html || '<html><body>(Empty output)</body></html>')}" style="width:${isMob ? '375px' : '100%'};height:100%;border:1px solid var(--border);border-radius:8px;background:#fff;${isMob ? 'box-shadow:0 4px 20px rgba(0,0,0,0.15);' : ''}"></iframe>
+            <iframe title="Mailable HTML preview" sandbox="allow-popups allow-popups-to-escape-sandbox" style="width:${isMob ? '375px' : '100%'};height:100%;min-height:460px;border:1px solid var(--border);border-radius:8px;background:#fff;color-scheme:light;display:block;${isMob ? 'box-shadow:0 4px 20px rgba(0,0,0,0.15);' : ''}"></iframe>
           `;
+          const ifr = frameWrap.querySelector("iframe");
+          if (ifr) ifr.srcdoc = prepareEmailHtml(res.html || "<p>(Empty output)</p>");
         } catch (err) {
           frameWrap.innerHTML = `
             <div class="card" style="padding:20px;color:var(--red);max-width:500px;margin:20px auto">
@@ -1155,10 +1169,12 @@ const LaravelDev = (() => {
                   <div class="muted" style="margin-top:2px">From: ${esc(prev.from || '')} · To: ${esc(prev.to || '')}</div>
                 </div>
                 <div style="flex:1;overflow:auto;display:flex;justify-content:center;padding:12px;background:var(--bg)">
-                  <iframe srcdoc="${esc(prev.html || '')}" style="width:100%;max-width:620px;height:480px;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>
+                  <iframe title="Notification email preview" sandbox="allow-popups allow-popups-to-escape-sandbox" style="width:100%;max-width:620px;height:480px;border:1px solid var(--border);border-radius:8px;background:#fff;color-scheme:light;display:block"></iframe>
                 </div>
               </div>
             `;
+            const notifIframe = pane.querySelector("iframe");
+            if (notifIframe) notifIframe.srcdoc = prepareEmailHtml(prev.html || "");
           }
         } catch (err) {
           pane.innerHTML = `<div class="card error-pane">${esc(err.message)}</div>`;
@@ -1295,6 +1311,7 @@ const LaravelDev = (() => {
           source: msgMeta?.source || "mailpit",
         });
         messageBodies.set(id, bodyRes);
+        renderMailList();
       } catch (err) {
         readerEl.innerHTML = `<div style="padding:24px;color:var(--danger)">Failed to load message: ${esc(err.message)}</div>`;
         return;
@@ -1388,16 +1405,18 @@ const LaravelDev = (() => {
     const hasHtml = Boolean(bodyData.html && bodyData.html.trim());
     const hasText = Boolean(bodyData.text && bodyData.text.trim());
 
-    if (mailViewFormat === "html" && !hasHtml && hasText) mailViewFormat = "text";
+    const effectiveFormat = (mailViewFormat === "html" && !hasHtml)
+      ? (hasText ? "text" : "raw")
+      : mailViewFormat;
 
     readerEl.innerHTML = `
       <div class="mail-reader-header">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
           <h3 class="mail-reader-subject">${esc(msgMeta.subject)}</h3>
           <div class="seg" id="mail-format-seg">
-            ${hasHtml ? `<button class="${mailViewFormat === "html" ? "active" : ""}" data-format="html">HTML</button>` : ""}
-            <button class="${mailViewFormat === "text" ? "active" : ""}" data-format="text">Text</button>
-            <button class="${mailViewFormat === "raw" ? "active" : ""}" data-format="raw">Headers</button>
+            ${hasHtml ? `<button type="button" class="${effectiveFormat === "html" ? "active" : ""}" data-format="html">HTML</button>` : ""}
+            <button type="button" class="${effectiveFormat === "text" ? "active" : ""}" data-format="text">Text</button>
+            <button type="button" class="${effectiveFormat === "raw" ? "active" : ""}" data-format="raw">Headers</button>
           </div>
         </div>
 
@@ -1409,13 +1428,18 @@ const LaravelDev = (() => {
       </div>
 
       <div class="mail-reader-body" id="mail-body-container">
-        ${mailViewFormat === "html" && hasHtml
-          ? `<iframe class="mail-iframe" sandbox="allow-same-origin" srcdoc="${esc(bodyData.html)}"></iframe>`
-          : mailViewFormat === "text"
+        ${effectiveFormat === "html" && hasHtml
+          ? `<iframe class="mail-iframe" title="Email HTML content" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>`
+          : effectiveFormat === "text"
             ? `<pre class="mail-text-view">${esc(bodyData.text || "(No plaintext content)")}</pre>`
             : `<pre class="mail-text-view">${esc(bodyData.raw || "(No raw headers recorded)")}</pre>`
         }
       </div>`;
+
+    if (effectiveFormat === "html" && hasHtml) {
+      const mailIframe = readerEl.querySelector(".mail-iframe");
+      if (mailIframe) mailIframe.srcdoc = prepareEmailHtml(bodyData.html);
+    }
 
     const seg = $("#mail-format-seg", readerEl);
     if (seg) {

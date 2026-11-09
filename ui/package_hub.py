@@ -22,10 +22,38 @@ def _find_bin(name: str) -> str:
     found = shutil.which(name)
     if found:
         return found
-    herd_bin = Path.home() / ".config" / "herd-lite" / "bin" / name
-    if herd_bin.is_file() and os.access(str(herd_bin), os.X_OK):
-        return str(herd_bin)
+    home = Path.home()
+    candidates = [
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+        home / ".local" / "bin" / name,
+        home / ".config" / "herd-lite" / "bin" / name,
+        home / ".volta" / "bin" / name,
+        home / ".local" / "share" / "pnpm" / name,
+        home / ".bun" / "bin" / name,
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
     return name
+
+
+def _is_php_script(path: str) -> bool:
+    if path.lower().endswith(".phar"):
+        return True
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(160)
+        return b"php" in head.splitlines()[0].lower() if head else False
+    except OSError:
+        return False
+
+
+def _composer_base_cmd(php_bin: str, composer_bin: str) -> list[str]:
+    if sys.platform.startswith("win") or not _is_php_script(composer_bin):
+        return [composer_bin]
+    resolved_php = shutil.which(php_bin) or _find_bin("php") if php_bin == "php" else (shutil.which(php_bin) or php_bin)
+    return [resolved_php, "-d", "memory_limit=-1", composer_bin]
 
 
 def list_packages(site_path: str, php_bin: str = "php") -> dict[str, Any]:
@@ -219,8 +247,8 @@ def check_outdated(site_path: str, php_bin: str = "php", force: bool = False) ->
     # Composer outdated
     if (sp / "composer.json").is_file():
         try:
-            cmd = [php_bin, composer_bin, "outdated", "--direct", "--format=json"] if not is_win else [composer_bin, "outdated", "--direct", "--format=json"]
-            proc = subprocess.run(cmd, cwd=str(sp), capture_output=True, text=True, timeout=40)
+            cmd = _composer_base_cmd(php_bin, composer_bin) + ["outdated", "--direct", "--format=json", "--no-interaction"]
+            proc = subprocess.run(cmd, cwd=str(sp), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
             raw = proc.stdout.strip()
             if raw:
                 data = json.loads(raw)
@@ -286,8 +314,8 @@ def audit_packages(site_path: str, php_bin: str = "php", force: bool = False) ->
 
     if has_composer:
         try:
-            cmd = [php_bin, composer_bin, "audit", "--format=json"] if not is_win else [composer_bin, "audit", "--format=json"]
-            proc = subprocess.run(cmd, cwd=str(sp), capture_output=True, text=True, timeout=40)
+            cmd = _composer_base_cmd(php_bin, composer_bin) + ["audit", "--format=json", "--no-interaction"]
+            proc = subprocess.run(cmd, cwd=str(sp), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
             raw = proc.stdout.strip()
             if raw:
                 try:
@@ -365,22 +393,22 @@ def manage_package(
 
     cmd = []
     if manager == "composer":
-        base_cmd = [php_bin, composer_bin] if not is_win else [composer_bin]
+        base_cmd = _composer_base_cmd(php_bin, composer_bin)
         if action == "update":
             if pkg:
-                cmd = base_cmd + ["update", pkg, "--with-all-dependencies"]
+                cmd = base_cmd + ["update", pkg, "--with-all-dependencies", "--no-interaction"]
             else:
-                cmd = base_cmd + ["update"]
+                cmd = base_cmd + ["update", "--no-interaction"]
         elif action == "install":
             if not pkg:
                 return {"ok": False, "error": "Package name is required for install"}
-            cmd = base_cmd + ["require", pkg]
+            cmd = base_cmd + ["require", pkg, "--no-interaction"]
             if dev:
                 cmd.append("--dev")
         elif action == "remove":
             if not pkg:
                 return {"ok": False, "error": "Package name is required for remove"}
-            cmd = base_cmd + ["remove", pkg]
+            cmd = base_cmd + ["remove", pkg, "--no-interaction"]
         else:
             return {"ok": False, "error": f"Unknown action: {action}"}
     elif manager == "npm":
@@ -402,8 +430,18 @@ def manage_package(
         else:
             return {"ok": False, "error": f"Unknown action: {action}"}
 
+    env = dict(os.environ)
+    env.update({
+        "COMPOSER_NO_INTERACTION": "1",
+        "COMPOSER_MEMORY_LIMIT": "-1",
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    for extra_dir in ("/usr/local/bin", str(Path.home() / ".local" / "bin"), str(Path.home() / ".config" / "herd-lite" / "bin")):
+        if os.path.isdir(extra_dir) and extra_dir not in env.get("PATH", ""):
+            env["PATH"] = f"{extra_dir}{os.pathsep}{env.get('PATH', '')}"
+
     try:
-        proc = subprocess.run(cmd, cwd=str(sp), capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(cmd, cwd=str(sp), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
         # Invalidate caches
         cache_key = str(sp)
         OUTDATED_CACHE.pop(cache_key, None)

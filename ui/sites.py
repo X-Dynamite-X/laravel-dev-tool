@@ -208,9 +208,43 @@ def php_versions():
 
 
 def php_binary(version):
-    if version and shutil.which(f"php{version}"):
-        return f"php{version}"
-    return shutil.which("php") or "php"
+    if version:
+        found = shutil.which(f"php{version}")
+        if found:
+            return found
+    found = shutil.which("php")
+    if found:
+        return found
+    for cand in (HOME / ".config" / "herd-lite" / "bin" / "php", Path("/usr/local/bin/php"), Path("/usr/bin/php")):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return "php"
+
+
+def composer_binary():
+    found = shutil.which("composer")
+    if found:
+        return found
+    for cand in (
+        Path("/usr/local/bin/composer"),
+        Path("/usr/bin/composer"),
+        HOME / ".local" / "bin" / "composer",
+        HOME / ".config" / "herd-lite" / "bin" / "composer",
+    ):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return ""
+
+
+def _is_php_script(path):
+    if str(path).lower().endswith(".phar"):
+        return True
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(160)
+        return b"php" in head.splitlines()[0].lower() if head else False
+    except OSError:
+        return False
 
 
 def php_config_info(version: str) -> dict:
@@ -357,7 +391,11 @@ def running_workers():
 
 
 def worker_running(path, workers):
-    return any(f"{path}/artisan queue:work" in line or line.endswith(f"{path}/artisan horizon") for line in workers)
+    candidates = {str(path).rstrip("/"), os.path.realpath(path).rstrip("/")}
+    return any(
+        any(f"{cand}/artisan queue:work" in line or f"{cand}/artisan horizon" in line for cand in candidates)
+        for line in workers
+    )
 
 
 # Same defaults as get_queue_config in core/SupervisorManager.sh.
@@ -682,12 +720,17 @@ def site_details(name):
         "pulse": "laravel/pulse" in packages_installed,
     }
 
+    details["has_package_json"] = (path / "package.json").is_file()
+    details["node_modules_installed"] = (path / "node_modules").is_dir()
+    details["npm_pm"] = apps.package_manager(path)
+    details["npm_scripts"] = apps.scripts(path) if details["has_package_json"] else {}
+
     if site["type"] != "laravel":
-        details["scripts"] = apps.scripts(path) if site["type"] != "django" else {}
-        details["package_manager"] = apps.package_manager(path) if site["type"] != "django" else ""
+        details["scripts"] = details["npm_scripts"] if site["type"] != "django" else {}
+        details["package_manager"] = details["npm_pm"] if site["type"] != "django" else ""
         details["python"] = apps.venv_python(path) if site["type"] == "django" else ""
         details["has_deps"] = (path / ("requirements.txt" if site["type"] == "django" else "package.json")).is_file()
-        details["deps_installed"] = (path / "node_modules").is_dir() if site["type"] != "django" else details["python"] not in ("python3", "python")
+        details["deps_installed"] = details["node_modules_installed"] if site["type"] != "django" else details["python"] not in ("python3", "python")
     if site["process"]:
         details["default_commands"] = {m: apps.default_command(site["type"], m, path) for m in ("dev", "prod")}
     details["worker_configured"] = MANAGED and Path(f"/etc/supervisor/conf.d/laravel-dev-{name}.conf").exists()
@@ -1175,33 +1218,57 @@ def build_action(action, p):
     if action in ("app-install", "app-build", "app-script", "manage"):
         site = find_site(require(NAME_RE, p.get("name"), "site name"))
         path = site["path"]
-        if site["type"] == "django":
+        if site["type"] == "django" and action in ("app-install", "manage"):
             py = apps.venv_python(path)
             if action == "app-install":
                 if not Path(path, "requirements.txt").is_file():
                     raise ValueError("No requirements.txt in this project")
                 return task(f"pip install · {site['name']}", [run_step([py, "-m", "pip", "install", "-r", "requirements.txt"], path)], site["name"])
-            if action == "manage":
-                args = shlex.split(p.get("args") or "")
-                if not args:
-                    raise ValueError("Type a manage.py command, e.g. migrate")
-                return task(f"manage.py {args[0]} · {site['name']}", [run_step([py, "manage.py", *args], path)], site["name"])
-            raise ValueError("Not available for Django projects")
-        if site["type"] == "laravel":
-            raise ValueError("Not available for Laravel projects")
+            args = shlex.split(p.get("args") or "")
+            if not args:
+                raise ValueError("Type a manage.py command, e.g. migrate")
+            return task(f"manage.py {args[0]} · {site['name']}", [run_step([py, "manage.py", *args], path)], site["name"])
+        if action == "manage":
+            raise ValueError("manage.py is only for Django projects")
+        if not Path(path, "package.json").is_file():
+            raise ValueError("No package.json in this project")
         pm = apps.package_manager(path)
         if action == "app-install":
             argv = [pm, "install"]
         elif action == "app-build":
             argv = [pm, "run", "build"]
-        elif action == "app-script":
+        else:
             script = (p.get("script") or "").strip()
             if script not in apps.scripts(path):
                 raise ValueError(f"package.json has no script called {script!r}")
             argv = [pm, "run", script]
-        else:
-            raise ValueError("manage.py is only for Django projects")
         return task(f"{' '.join(argv)} · {site['name']}", [node_step(argv, path)], site["name"])
+
+    if action == "npm":
+        site = find_site(require(NAME_RE, p.get("name"), "site name"))
+        path = site["path"]
+        pm = (p.get("pm") or "").strip() or apps.package_manager(path)
+        if pm not in ("npm", "pnpm", "yarn", "bun"):
+            raise ValueError(f"Unsupported package manager: {pm}")
+        raw_args = re.sub(r"^(npm|pnpm|yarn|bun)\s+", "", (p.get("args") or p.get("cmd") or "").strip())
+        args = shlex.split(raw_args)
+        if not args:
+            raise ValueError(f"Type a {pm} command, e.g. run build or install")
+        if args[0] not in ("init", "create") and not Path(path, "package.json").is_file():
+            raise ValueError("No package.json found in this project")
+        npm_builtins = {
+            "install", "i", "add", "ci", "update", "up", "uninstall", "remove", "rm",
+            "run", "run-script", "start", "test", "t", "stop", "restart", "init", "create",
+            "audit", "outdated", "ls", "list", "exec", "dlx", "pkg", "cache", "config",
+            "dedupe", "prune", "rebuild", "pack", "publish", "version", "view", "info",
+            "why", "explain", "doctor", "help", "--version", "-v",
+        }
+        if pm == "npm" and args[0] not in npm_builtins and not args[0].startswith("-"):
+            pkg_scripts = apps.scripts(path)
+            if args[0] in pkg_scripts or args[0] == "build":
+                args = ["run", *args]
+        argv = [pm, *args]
+        return task(f"{pm} {' '.join(args)} · {site['name']}", [node_step(argv, path)], site["name"])
 
     if action in ("unlink", "delete") and not MANAGED:
         name = require(NAME_RE, p.get("name"), "site name")
@@ -1229,13 +1296,15 @@ def build_action(action, p):
 
     if action in ("repair", "secure", "unlink", "delete", "diagnose", "worker-setup"):
         name = require(NAME_RE, p.get("name"), "site name")
+        site = next((s for s in list_sites() if s["name"] == name), None)
         if action in ("unlink", "delete"):
-            site = next((s for s in list_sites() if s["name"] == name), None)
             if site and site.get("running"):
                 PROCESSES.stop(name, site["path"])  # free the port and the folder first
         argv = [CLI, action, name]
-        if action in ("repair", "worker-setup") and php(optional=True):
-            argv.append(php())
+        if action in ("repair", "worker-setup"):
+            chosen_php = php(optional=True) or (site.get("php") if site and site.get("php") in versions else "")
+            if chosen_php:
+                argv.append(chosen_php)
         return task(f"{action.replace('-', ' ').capitalize()} {name}", [run_step(argv)], name)
 
     if action == "worker":
@@ -1435,19 +1504,35 @@ def build_action(action, p):
 
     if action in ("artisan", "composer"):
         site = find_site(require(NAME_RE, p.get("name"), "site name"))
-        args = shlex.split(p.get("args") or "")
+        raw_args = (p.get("args") or p.get("cmd") or "").strip()
         binary = php_binary(site["php"])
         if action == "artisan":
+            raw_args = re.sub(r"^(?:php\s+)?artisan\s+", "", raw_args)
+            args = shlex.split(raw_args)
             if not args:
                 raise ValueError("Type an artisan command, e.g. migrate")
             argv = [binary, "artisan", *args]
+            return task(f"artisan {' '.join(args)} · {site['name']}", [run_step(argv, site["path"])], site["name"])
+        raw_args = re.sub(r"^composer\s+", "", raw_args)
+        args = shlex.split(raw_args) or ["install"]
+        composer = composer_binary()
+        if not composer:
+            raise ValueError("composer is not installed")
+        display_args = list(args)
+        if "--no-interaction" not in args and "-n" not in args:
+            args = [*args, "--no-interaction"]
+        # composer is a PHP script on Linux/macOS (run it with the site's PHP and unlimited memory); a .bat on Windows.
+        if IS_WINDOWS or not _is_php_script(composer):
+            argv = [composer, *args]
         else:
-            composer = shutil.which("composer")
-            if not composer:
-                raise ValueError("composer is not installed")
-            # composer is a PHP script on Linux/macOS (run it with the site's PHP); a .bat on Windows.
-            argv = [composer, *(args or ["install"])] if IS_WINDOWS else [binary, composer, *(args or ["install"])]
-        return task(f"{action} {' '.join(args) or 'install'} · {site['name']}", [run_step(argv, site["path"])], site["name"])
+            argv = [binary, "-d", "memory_limit=-1", composer, *args]
+        env = dict(os.environ)
+        env["COMPOSER_MEMORY_LIMIT"] = "-1"
+        env["COMPOSER_NO_INTERACTION"] = "1"
+        php_dir = os.path.dirname(binary)
+        if php_dir and os.path.isdir(php_dir) and php_dir not in env.get("PATH", ""):
+            env["PATH"] = f"{php_dir}{os.pathsep}{env.get('PATH', '')}"
+        return task(f"composer {' '.join(display_args)} · {site['name']}", [run_step(argv, site["path"], env=env)], site["name"])
 
     if action == "php-xdebug":
         version = (p.get("version") or "").strip()

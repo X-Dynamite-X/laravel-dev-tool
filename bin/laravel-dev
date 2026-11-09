@@ -382,12 +382,9 @@ case "$COMMAND" in
       exit 1
     fi
     require_system_access
-    if ! supervisor_is_installed && ! ensure_supervisor_installed; then
-      exit 1
-    fi
+    ensure_supervisor_running
     create_supervisor_config "$PROJECT" "$WORKER_PATH" "$WORKER_PHP_BIN"
-    reload_supervisor
-    start_supervisor_worker "$PROJECT" || true
+    control_supervisor_worker "start" "$PROJECT"
     ;;
 
   link-app)
@@ -453,11 +450,11 @@ case "$COMMAND" in
       echo "Error: no queue worker configured for '$WORKER_PROJECT'. Run: laravel-dev worker-setup $WORKER_PROJECT"
       exit 1
     fi
-    require_system_access
     if [[ "$WORKER_ACTION" == "status" ]]; then
+      require_system_access
       status_supervisor_worker "$WORKER_PROJECT"
     else
-      sudo_cmd supervisorctl "$WORKER_ACTION" "laravel-dev-${WORKER_PROJECT}:*"
+      control_supervisor_worker "$WORKER_ACTION" "$WORKER_PROJECT"
     fi
     ;;
 
@@ -746,8 +743,11 @@ PY
     sudo_cmd systemctl start nginx || sudo_cmd service nginx start
     sudo_cmd systemctl start mysql || sudo_cmd systemctl start mariadb || sudo_cmd service mysql start || sudo_cmd service mariadb start
     while IFS= read -r unit; do
-      [[ -n "$unit" ]] && sudo_cmd systemctl start "$unit" >/dev/null 2>&1 && break
+      [[ -n "$unit" ]] && sudo_cmd systemctl start "$unit" >/dev/null 2>&1 || true
     done < <(list_php_fpm_services)
+    if supervisor_is_installed; then
+      ensure_supervisor_running >/dev/null 2>&1 || true
+    fi
     sudo_cmd systemctl start mailpit >/dev/null 2>&1 || true
     ;;
 
@@ -756,7 +756,7 @@ PY
     sudo_cmd systemctl stop nginx || sudo_cmd service nginx stop
     sudo_cmd systemctl stop mysql || sudo_cmd systemctl stop mariadb || sudo_cmd service mysql stop || sudo_cmd service mariadb stop
     while IFS= read -r unit; do
-      [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 && break
+      [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 || true
     done < <(list_php_fpm_services)
     sudo_cmd systemctl stop mailpit >/dev/null 2>&1 || true
     ;;

@@ -827,10 +827,18 @@ def fetch_mail_message(site_path: str, message_id: str, source: str = "mailpit",
             req = urllib.request.Request(url, headers={"Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=0.8) as resp:
                 detail = json.loads(resp.read().decode("utf-8"))
+            raw_headers = ""
+            try:
+                raw_req = urllib.request.Request(f"{url}/raw", headers={"Accept": "text/plain"})
+                with urllib.request.urlopen(raw_req, timeout=0.6) as raw_resp:
+                    raw_headers = raw_resp.read(8192).decode("utf-8", errors="replace")
+            except Exception:
+                pass
             return {
                 "id": message_id,
                 "html": detail.get("HTML") or "",
                 "text": detail.get("Text") or "",
+                "raw": raw_headers,
                 "source": "mailpit",
             }
         except Exception as exc:
@@ -877,7 +885,7 @@ def _fetch_log_mail(site_path: str, max_messages: int = 50) -> dict:
 
     # Pattern for Laravel log mailer entries
     mail_pattern = re.compile(
-        r"\[(?P<date>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+[a-zA-Z0-9_\-.]*DEBUG:\s+(?=(?:From:|To:|Subject:|Message-ID:))",
+        r"\[(?P<date>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+[a-zA-Z0-9_\-.]*DEBUG:\s+(?=(?i:From:|To:|Subject:|Message-ID:|Date:|MIME-Version:|Content-Type:))",
         re.MULTILINE,
     )
 
@@ -893,7 +901,7 @@ def _fetch_log_mail(site_path: str, max_messages: int = 50) -> dict:
         # Find where next log entry starts
         next_entry = re.search(r"\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", content[start:])
         raw_msg = content[start : start + next_entry.start()] if next_entry else content[start:]
-        raw_msg = raw_msg.strip()
+        raw_msg = re.sub(r"\s+\[\]\s+\[\]\s*$", "", raw_msg.strip())
 
         try:
             parsed = email.message_from_string(raw_msg, policy=policy.default)

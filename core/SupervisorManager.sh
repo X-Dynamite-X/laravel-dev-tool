@@ -82,14 +82,110 @@ get_supervisor_config_file() {
     echo "${SUPERVISOR_CONF_DIR}/laravel-dev-${project_name}.conf"
 }
 
+resolve_project_user() {
+    local project_path="${1:-}"
+    local owner=""
+    if [[ -n "$project_path" && -e "$project_path" ]]; then
+        owner="$(stat -c '%U' "$project_path" 2>/dev/null || true)"
+    fi
+    if [[ -n "$owner" && "$owner" != "root" && "$owner" != "UNKNOWN" ]]; then
+        echo "$owner"
+        return 0
+    fi
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        echo "$SUDO_USER"
+        return 0
+    fi
+    if [[ -n "${USER:-}" && "${USER}" != "root" ]]; then
+        echo "$USER"
+        return 0
+    fi
+    id -un
+}
+
+resolve_user_home() {
+    local target_user="${1:-}"
+    local user_home=""
+    if [[ -n "$target_user" ]] && command -v getent >/dev/null 2>&1; then
+        user_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    echo "${user_home:-$HOME}"
+}
+
 ensure_log_directory() {
-    if [[ ! -d "$SUPERVISOR_LOG_DIR" ]]; then
-        mkdir -p "$SUPERVISOR_LOG_DIR"
-        chmod 700 "$SUPERVISOR_LOG_DIR"
+    local project_path="${1:-}"
+    local target_user target_home log_dir
+    target_user="$(resolve_project_user "$project_path")"
+    target_home="$(resolve_user_home "$target_user")"
+    log_dir="${target_home}/.local/log/laravel-dev"
+
+    if [[ ! -d "$log_dir" ]]; then
+        mkdir -p "$log_dir" 2>/dev/null || sudo_cmd mkdir -p "$log_dir"
+        chmod 755 "$log_dir" 2>/dev/null || sudo_cmd chmod 755 "$log_dir" || true
     fi
-    if [[ -n "${SUDO_USER:-}" && "$(id -u)" -eq 0 ]]; then
-        chown -R "$SUDO_USER": "$SUPERVISOR_LOG_DIR" 2>/dev/null || true
+    if [[ -n "$target_user" && "$target_user" != "root" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            chown -R "$target_user": "$log_dir" 2>/dev/null || true
+        elif [[ ! -w "$log_dir" ]]; then
+            sudo_cmd chown -R "$target_user": "$log_dir" 2>/dev/null || true
+        fi
     fi
+    if [[ "$SUPERVISOR_LOG_DIR" != "$log_dir" && ! -d "$SUPERVISOR_LOG_DIR" ]]; then
+        mkdir -p "$SUPERVISOR_LOG_DIR" 2>/dev/null || true
+    fi
+}
+
+supervisor_is_running() {
+    supervisor_is_installed || return 1
+    sudo_cmd supervisorctl pid >/dev/null 2>&1
+}
+
+ensure_supervisor_running() {
+    if ! supervisor_is_installed; then
+        ensure_supervisor_installed || return 1
+    fi
+
+    ensure_log_directory
+
+    if supervisor_is_running; then
+        return 0
+    fi
+
+    require_system_access
+    echo "Starting Supervisor daemon..."
+
+    if command -v systemctl >/dev/null 2>&1; then
+        sudo_cmd systemctl unmask supervisor supervisord >/dev/null 2>&1 || true
+        sudo_cmd systemctl enable --now supervisor >/dev/null 2>&1 \
+            || sudo_cmd systemctl enable --now supervisord >/dev/null 2>&1 \
+            || sudo_cmd systemctl start supervisor >/dev/null 2>&1 \
+            || sudo_cmd systemctl start supervisord >/dev/null 2>&1 \
+            || true
+    fi
+
+    if ! supervisor_is_running && command -v service >/dev/null 2>&1; then
+        sudo_cmd service supervisor start >/dev/null 2>&1 \
+            || sudo_cmd service supervisord start >/dev/null 2>&1 \
+            || true
+    fi
+
+    if ! supervisor_is_running && [[ -f /etc/supervisor/supervisord.conf ]]; then
+        sudo_cmd supervisord -c /etc/supervisor/supervisord.conf >/dev/null 2>&1 || true
+    fi
+
+    local attempt
+    for attempt in {1..15}; do
+        if supervisor_is_running; then
+            return 0
+        fi
+        sleep 0.2
+    done
+
+    echo "Error: Supervisor daemon is not running and could not be started."
+    if command -v systemctl >/dev/null 2>&1; then
+        sudo_cmd systemctl status supervisor supervisord --no-pager -n 12 2>&1 || true
+    fi
+    return 1
 }
 
 get_queue_config() {
@@ -132,7 +228,18 @@ resolve_worker_mode() {
 }
 
 get_supervisor_log_file() {
-    echo "${SUPERVISOR_LOG_DIR}/laravel-dev-$1.log"
+    local project_name="$1"
+    local config_file
+    config_file="$(get_supervisor_config_file "$project_name")"
+    if [[ -f "$config_file" ]]; then
+        local configured_log
+        configured_log="$(awk -F= '/^stdout_logfile=/{print $2; exit}' "$config_file" 2>/dev/null || true)"
+        if [[ -n "$configured_log" ]]; then
+            echo "$configured_log"
+            return 0
+        fi
+    fi
+    echo "${SUPERVISOR_LOG_DIR}/laravel-dev-${project_name}.log"
 }
 
 create_supervisor_config() {
@@ -154,6 +261,10 @@ create_supervisor_config() {
     if [[ ! -f "$project_path/artisan" ]]; then
         echo "Warning: artisan not found in $project_path. Skipping supervisor config."
         return 0
+    fi
+
+    if [[ "$php_bin" != /* ]]; then
+        php_bin="$(command -v "$php_bin" 2>/dev/null || echo "$php_bin")"
     fi
 
     require_system_access
@@ -182,14 +293,13 @@ create_supervisor_config() {
         stopwait=3600
     fi
 
-    ensure_log_directory
+    ensure_log_directory "$project_path"
 
     # Generate supervisor config
-    local log_file
-    log_file="$(get_supervisor_log_file "$project_name")"
-    local current_user
-    # When invoked through sudo (e.g. from the dashboard) $USER is root.
-    current_user="${SUDO_USER:-${USER:-$(id -un)}}"
+    local current_user user_home log_file
+    current_user="$(resolve_project_user "$project_path")"
+    user_home="$(resolve_user_home "$current_user")"
+    log_file="${user_home}/.local/log/laravel-dev/laravel-dev-${project_name}.log"
 
     sudo_cmd mkdir -p "$SUPERVISOR_CONF_DIR"
 
@@ -224,6 +334,56 @@ EOF
     return 0
 }
 
+repair_supervisor_config_if_needed() {
+    local project_name="$1"
+    local config_file
+    config_file="$(get_supervisor_config_file "$project_name")"
+    [[ -f "$config_file" ]] || return 0
+
+    local dir_val user_val log_val cmd_val
+    dir_val="$(awk -F= '/^directory=/{sub(/^directory=/, ""); print; exit}' "$config_file" 2>/dev/null || true)"
+    user_val="$(awk -F= '/^user=/{sub(/^user=/, ""); print; exit}' "$config_file" 2>/dev/null || true)"
+    log_val="$(awk -F= '/^stdout_logfile=/{sub(/^stdout_logfile=/, ""); print; exit}' "$config_file" 2>/dev/null || true)"
+    cmd_val="$(awk -F= '/^command=/{sub(/^command=/, ""); print; exit}' "$config_file" 2>/dev/null || true)"
+
+    local expected_user
+    expected_user="$(resolve_project_user "$dir_val")"
+
+    ensure_log_directory "$dir_val"
+    if [[ -n "$log_val" ]]; then
+        local log_parent
+        log_parent="$(dirname "$log_val")"
+        if [[ ! -d "$log_parent" ]]; then
+            mkdir -p "$log_parent" 2>/dev/null || sudo_cmd mkdir -p "$log_parent"
+        fi
+        if [[ -n "$expected_user" && "$expected_user" != "root" && "$log_parent" != "/root"* ]]; then
+            sudo_cmd chown -R "$expected_user": "$log_parent" 2>/dev/null || true
+        fi
+    fi
+
+    if [[ "$user_val" == "root" && -n "$expected_user" && "$expected_user" != "root" ]]; then
+        local expected_home new_log
+        expected_home="$(resolve_user_home "$expected_user")"
+        new_log="${expected_home}/.local/log/laravel-dev/laravel-dev-${project_name}.log"
+        mkdir -p "$(dirname "$new_log")" 2>/dev/null || sudo_cmd mkdir -p "$(dirname "$new_log")"
+        sudo_cmd chown -R "$expected_user": "$(dirname "$new_log")" 2>/dev/null || true
+        sudo_cmd sed -i "s|^user=.*|user=${expected_user}|" "$config_file"
+        if [[ "$log_val" == "/root/"* ]]; then
+            sudo_cmd sed -i "s|^stdout_logfile=.*|stdout_logfile=${new_log}|" "$config_file"
+        fi
+    fi
+
+    local first_tok resolved_php
+    first_tok="${cmd_val%% *}"
+    if [[ -n "$first_tok" && "$first_tok" != /* ]]; then
+        resolved_php="$(command -v "$first_tok" 2>/dev/null || true)"
+        if [[ -n "$resolved_php" ]]; then
+            local rest_cmd="${cmd_val#"$first_tok"}"
+            sudo_cmd sed -i "s|^command=.*|command=${resolved_php}${rest_cmd}|" "$config_file"
+        fi
+    fi
+}
+
 remove_supervisor_config() {
     local project_name="$1"
 
@@ -248,6 +408,10 @@ remove_supervisor_config() {
     stop_supervisor_worker "$project_name" 2>/dev/null || true
 
     sudo_cmd rm -f "$config_file"
+    if supervisor_is_running; then
+        sudo_cmd supervisorctl reread >/dev/null 2>&1 || true
+        sudo_cmd supervisorctl update >/dev/null 2>&1 || true
+    fi
     echo "Removed supervisor config for: $project_name"
 }
 
@@ -257,40 +421,80 @@ reload_supervisor() {
     fi
 
     require_system_access
+    ensure_supervisor_running || return 1
 
     sudo_cmd supervisorctl reread >/dev/null 2>&1 || true
     sudo_cmd supervisorctl update >/dev/null 2>&1 || true
 }
 
-start_supervisor_worker() {
-    local project_name="$1"
+control_supervisor_worker() {
+    local action="$1"
+    local project_name="$2"
 
-    if ! supervisor_is_installed; then
-        return 0
+    if [[ ! "$action" =~ ^(start|stop|restart)$ ]]; then
+        echo "Error: Invalid worker action: $action"
+        return 1
+    fi
+
+    local config_file
+    config_file="$(get_supervisor_config_file "$project_name")"
+    if [[ ! -f "$config_file" ]]; then
+        echo "Error: no queue worker configured for '$project_name'. Run: laravel-dev worker-setup $project_name"
+        return 1
     fi
 
     require_system_access
 
-    local config_file
-    config_file="$(get_supervisor_config_file "$project_name")"
+    if [[ "$action" == "stop" ]]; then
+        if ! supervisor_is_running; then
+            echo "Queue worker for $project_name is already stopped."
+            return 0
+        fi
+        sudo_cmd supervisorctl stop "laravel-dev-${project_name}:*"
+        return 0
+    fi
 
-    if [[ ! -f "$config_file" ]]; then
-        echo "Warning: Supervisor config not found for $project_name"
+    repair_supervisor_config_if_needed "$project_name"
+    ensure_supervisor_running || return 1
+
+    sudo_cmd supervisorctl reread >/dev/null 2>&1 || true
+    sudo_cmd supervisorctl update >/dev/null 2>&1 || true
+
+    local current_state
+    current_state="$(sudo_cmd supervisorctl status "laravel-dev-${project_name}:*" 2>/dev/null || true)"
+    if [[ "$action" == "start" ]] && [[ -n "$current_state" ]] && ! grep -qv "RUNNING" <<< "$current_state"; then
+        echo "$current_state"
+    else
+        sudo_cmd supervisorctl "$action" "laravel-dev-${project_name}:*"
+    fi
+
+    sleep 0.8
+    local post_state
+    post_state="$(sudo_cmd supervisorctl status "laravel-dev-${project_name}:*" 2>/dev/null || true)"
+    if grep -Eq '\b(FATAL|BACKOFF)\b' <<< "$post_state"; then
+        echo "$post_state"
+        local log_file
+        log_file="$(get_supervisor_log_file "$project_name")"
+        if [[ -f "$log_file" ]]; then
+            echo ""
+            echo "--- Recent worker log ($log_file) ---"
+            tail -n 25 "$log_file" || true
+        fi
         return 1
     fi
 
-    sudo_cmd supervisorctl start "laravel-dev-${project_name}:*" >/dev/null 2>&1 || {
-        echo "Warning: Failed to start supervisor worker for $project_name"
-        return 1
-    }
+    return 0
+}
 
-    echo "Started queue worker for: $project_name"
+start_supervisor_worker() {
+    local project_name="$1"
+    control_supervisor_worker "start" "$project_name"
 }
 
 stop_supervisor_worker() {
     local project_name="$1"
 
-    if ! supervisor_is_installed; then
+    if ! supervisor_is_installed || ! supervisor_is_running; then
         return 0
     fi
 
@@ -315,9 +519,14 @@ status_supervisor_worker() {
         return 0
     fi
 
+    if ! supervisor_is_running; then
+        echo "supervisor=STOPPED"
+        return 0
+    fi
+
     local status
     status="$(sudo_cmd supervisorctl status "laravel-dev-${project_name}:*" 2>/dev/null | awk '{print $2}' | sort -u | paste -sd, - || echo "unknown")"
-    echo "supervisor=$status"
+    echo "supervisor=${status:-STOPPED}"
 }
 
 # Export queue configuration to registry for a project
@@ -347,11 +556,13 @@ create_supervisor_program() {
     fi
 
     require_system_access
-    ensure_log_directory
+    ensure_log_directory "$project_path"
 
+    local current_user user_home
+    current_user="$(resolve_project_user "$project_path")"
+    user_home="$(resolve_user_home "$current_user")"
     local config_file="${SUPERVISOR_CONF_DIR}/laravel-dev-${project_name}-${program_name}.conf"
-    local log_file="${SUPERVISOR_LOG_DIR}/laravel-dev-${project_name}-${program_name}.log"
-    local current_user="${SUDO_USER:-${USER:-$(id -un)}}"
+    local log_file="${user_home}/.local/log/laravel-dev/laravel-dev-${project_name}-${program_name}.log"
 
     sudo_cmd mkdir -p "$SUPERVISOR_CONF_DIR"
 
@@ -394,9 +605,13 @@ remove_supervisor_program() {
         return 0
     fi
 
-    sudo_cmd supervisorctl stop "laravel-dev-${project_name}-${program_name}:*" >/dev/null 2>&1 || true
+    if supervisor_is_running; then
+        sudo_cmd supervisorctl stop "laravel-dev-${project_name}-${program_name}:*" >/dev/null 2>&1 || true
+    fi
     sudo_cmd rm -f "$config_file"
-    reload_supervisor
+    if supervisor_is_running; then
+        reload_supervisor
+    fi
     echo "Removed supervisor program: ${program_name} for ${project_name}"
 }
 
@@ -410,7 +625,22 @@ control_supervisor_program() {
         return 1
     fi
 
+    if [[ "$program_name" == "worker" || -z "$program_name" ]]; then
+        if [[ -f "$(get_supervisor_config_file "$project_name")" ]]; then
+            control_supervisor_worker "$action" "$project_name"
+            return $?
+        fi
+    fi
+
     require_system_access
+    if [[ "$action" != "stop" ]]; then
+        ensure_supervisor_running || return 1
+        sudo_cmd supervisorctl reread >/dev/null 2>&1 || true
+        sudo_cmd supervisorctl update >/dev/null 2>&1 || true
+    elif ! supervisor_is_running; then
+        return 0
+    fi
+
     local target
     if [[ "$program_name" == "worker" || -z "$program_name" ]]; then
         target="laravel-dev-${project_name}:*"

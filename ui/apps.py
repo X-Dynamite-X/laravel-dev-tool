@@ -34,10 +34,13 @@ DEFAULT_COMMANDS = {
 
 # Lets node from nvm/fnm/volta work even though the desktop app has no shell profile.
 NODE_PRELUDE = (
+    '[ -d "/usr/local/bin" ] && PATH="/usr/local/bin:$PATH"; '
+    '[ -d "$HOME/.local/bin" ] && PATH="$HOME/.local/bin:$PATH"; '
     'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; '
     '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; '
     '[ -d "$HOME/.volta/bin" ] && PATH="$HOME/.volta/bin:$PATH"; '
     '[ -d "$HOME/.local/share/fnm" ] && PATH="$HOME/.local/share/fnm:$PATH" && eval "$(fnm env 2>/dev/null)"; '
+    '[ -d "$HOME/.local/share/pnpm" ] && PATH="$HOME/.local/share/pnpm:$PATH"; '
     '[ -d "$HOME/.bun/bin" ] && PATH="$HOME/.bun/bin:$PATH"; '
 )
 

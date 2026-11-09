@@ -109,6 +109,8 @@
       www_folder: "www folder",
       default_php: "Default PHP",
       notifications: "Desktop Notifications",
+      npm_commands: "NPM & Frontend Assets",
+      composer_commands: "Composer",
     },
     ar: {
       sites: "المواقع",
@@ -218,6 +220,8 @@
       www_folder: "مجلد المشاريع www",
       default_php: "إصدار PHP الافتراضي",
       notifications: "إشعارات سطح المكتب",
+      npm_commands: "أوامر NPM وتجميع الواجهات",
+      composer_commands: "أوامر Composer",
     },
   };
 

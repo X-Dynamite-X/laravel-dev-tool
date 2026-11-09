@@ -192,12 +192,17 @@ class GtkShell(Gtk.Application):
 
     def on_decide_policy(self, _view, decision, kind):
         if kind in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION, WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
-            uri = decision.get_navigation_action().get_request().get_uri()
-            if not uri.startswith("file://"):
-                if re.match(r"^https?://", uri):
-                    osutil.open_path(uri)
-                decision.ignore()
-                return True
+            uri = decision.get_navigation_action().get_request().get_uri() or ""
+            if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (
+                uri.startswith("file://")
+                or uri in ("about:blank", "about:srcdoc")
+                or uri.startswith("data:text/html")
+            ):
+                return False
+            if re.match(r"^(https?://|mailto:)", uri):
+                osutil.open_path(uri)
+            decision.ignore()
+            return True
         return False
 
     def on_message(self, _manager, result):

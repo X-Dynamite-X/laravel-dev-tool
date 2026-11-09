@@ -475,6 +475,24 @@ function startResourceMonitor(siteName) {
   }
 }
 
+const _overviewCache = new Map();
+const _overviewInflight = new Set();
+
+function getOverviewCache(siteName) {
+  if (!_overviewCache.has(siteName)) {
+    _overviewCache.set(siteName, { artisanHtml: "", doctorHtml: "", auditHtml: "", aboutHtml: "" });
+  }
+  return _overviewCache.get(siteName);
+}
+
+function hydrateOverview(site) {
+  if (!site || site.type !== "laravel") return;
+  populateArtisanDatalist(site.name);
+  loadDoctorDiagnostics(site.name);
+  loadPackageAudit(site.name);
+  loadFrameworkDiagnostics(site.name);
+}
+
 function renderDrawer(force = false) {
   const name = state.drawer.name;
   const site = state.drawer.details || siteByName(name);
@@ -485,7 +503,10 @@ function renderDrawer(force = false) {
   if (!force && state.drawer.currentKey === key) {
     if (state.drawer.tab === "overview") {
       const pane = $("#drawer-tab", el);
-      if (pane) pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
+      if (pane) {
+        pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
+        hydrateOverview(site);
+      }
     } else {
       window.LaravelDev?.update?.(site);
     }
@@ -621,12 +642,7 @@ function renderDrawer(force = false) {
   const pane = $("#drawer-tab", el);
   if (state.drawer.tab === "overview") {
     pane.innerHTML = isApp(site) ? appOverviewTab(site) : overviewTab(site);
-    if (site.type === "laravel") {
-      populateArtisanDatalist(site.name);
-      loadDoctorDiagnostics(site.name);
-      loadPackageAudit(site.name);
-      loadFrameworkDiagnostics(site.name);
-    }
+    hydrateOverview(site);
   }
   if (state.drawer.tab === "git") {
     pane.innerHTML = gitTab(site);
@@ -694,186 +710,186 @@ function renderDrawer(force = false) {
   startResourceMonitor(site.name);
 }
 
-async function populateArtisanDatalist(siteName) {
+async function populateArtisanDatalist(siteName, force = false) {
+  const cache = getOverviewCache(siteName);
   const dl = document.getElementById(`artisan-cmd-list-${siteName}`);
-  if (!dl || dl.children.length > 0) return;
+  if (!force && cache.artisanHtml) {
+    if (dl && !dl.children.length) dl.innerHTML = cache.artisanHtml;
+    return;
+  }
+  const flightKey = `artisan:${siteName}`;
+  if (!force && _overviewInflight.has(flightKey)) return;
+  _overviewInflight.add(flightKey);
   try {
     const cmds = await LD.call("artisan_commands", { name: siteName });
     if (cmds && cmds.length) {
-      dl.innerHTML = cmds.map((c) => `<option value="${esc(c.name)}">${esc(c.description || "")}</option>`).join("");
+      const html = cmds.map((c) => `<option value="${esc(c.name)}">${esc(c.description || "")}</option>`).join("");
+      cache.artisanHtml = html;
+      const liveDl = document.getElementById(`artisan-cmd-list-${siteName}`);
+      if (liveDl) liveDl.innerHTML = html;
     }
   } catch (err) {
     // Non-blocking
+  } finally {
+    _overviewInflight.delete(flightKey);
   }
 }
 
-async function loadDoctorDiagnostics(siteName) {
-  const container = document.getElementById(`doctor-results-${siteName}`);
-  if (!container) return;
-  container.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Running diagnostics…</p>`;
+async function loadDoctorDiagnostics(siteName, force = false) {
+  const cache = getOverviewCache(siteName);
+  const initialEl = document.getElementById(`doctor-results-${siteName}`);
+  if (!force && cache.doctorHtml) {
+    if (initialEl) initialEl.innerHTML = cache.doctorHtml;
+    return;
+  }
+  const flightKey = `doctor:${siteName}`;
+  if (!force && _overviewInflight.has(flightKey)) return;
+  _overviewInflight.add(flightKey);
+
+  if (initialEl && (force || !cache.doctorHtml)) {
+    initialEl.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Running diagnostics…</p>`;
+  }
   try {
     const checks = await LD.call("site_doctor", { name: siteName });
+    let html = "";
     if (!checks || !checks.length) {
-      container.innerHTML = `<p class="muted sm">No diagnostics available.</p>`;
-      return;
-    }
-    const issues = checks.filter((c) => c.status !== "ok");
-    const healHeader = issues.length > 0 ? `
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:8px">
-        <span class="chip sm warn" style="font-weight:600">${issues.length} issue(s) detected</span>
-        <button class="btn sm primary" id="btn-auto-heal-site">${icon("zap")} Auto-Heal Project</button>
-      </div>
-    ` : "";
-
-    const html = healHeader + checks.map((c) => {
-      const dotCls = c.status === "ok" ? "on" : (c.status === "warn" ? "warn" : "fail");
-      const dotStyle = c.status === "warn" ? 'style="background:var(--amber)"' : '';
-      const fixBtn = c.fix_label ? `<button class="btn sm primary" data-doctor-fix="${esc(c.id)}" data-site="${esc(siteName)}" data-action="${esc(c.fix_action || 'artisan')}" data-args="${esc(c.fix_params?.args || '')}" data-cmd="${esc(c.fix_params?.cmd || '')}">${esc(c.fix_label)}</button>` : "";
-      return `
-        <div class="doctor-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--border)">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0">
-            <span class="dot ${dotCls}" ${dotStyle}></span>
-            <div>
-              <b style="font-size:12.5px">${esc(c.name)}</b>
-              <div class="muted sm">${esc(c.message)}</div>
-            </div>
-          </div>
-          ${fixBtn}
+      html = `<p class="muted sm">No diagnostics available.</p>`;
+    } else {
+      const issues = checks.filter((c) => c.status !== "ok");
+      const healHeader = issues.length > 0 ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:8px">
+          <span class="chip sm warn" style="font-weight:600">${issues.length} issue(s) detected</span>
+          <button type="button" class="btn sm primary" data-auto-heal="${esc(siteName)}">${icon("zap")} Auto-Heal Project</button>
         </div>
-      `;
-    }).join("");
-    container.innerHTML = html;
+      ` : "";
 
-    $$("[data-doctor-fix]", container).forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const action = btn.dataset.action;
-        const sName = btn.dataset.site;
-        const args = btn.dataset.args;
-        const cmd = btn.dataset.cmd;
-        btn.disabled = true;
-        try {
-          if (action === "composer") {
-            await runAction("composer", { name: sName, cmd: cmd || "install" });
-          } else {
-            await runAction("artisan", { name: sName, args: args || "migrate" });
-          }
-          setTimeout(() => loadDoctorDiagnostics(sName), 1500);
-        } catch (err) {
-          toast("error", "Fix failed", err.message);
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-
-    $("#btn-auto-heal-site", container)?.addEventListener("click", async () => {
-      const btn = $("#btn-auto-heal-site", container);
-      btn.disabled = true;
-      try {
-        const res = await LD.call("site_doctor_heal", { name: siteName });
-        if (res.healed && res.healed.length) {
-          toast("success", "Project healed: " + res.healed.join(", "));
-        } else {
-          toast("info", "No issues required automatic healing");
-        }
-        setTimeout(() => loadDoctorDiagnostics(siteName), 1200);
-      } catch (e) {
-        toast("error", "Auto-heal failed", e.message);
-      } finally {
-        btn.disabled = false;
-      }
-    });
+      html = healHeader + checks.map((c) => {
+        const dotCls = c.status === "ok" ? "on" : (c.status === "warn" ? "warn" : "fail");
+        const dotStyle = c.status === "warn" ? 'style="background:var(--amber)"' : '';
+        const fixBtn = c.fix_label ? `<button type="button" class="btn sm primary" data-doctor-fix="${esc(c.id)}" data-site="${esc(siteName)}" data-fix-action="${esc(c.fix_action || 'artisan')}" data-args="${esc(c.fix_params?.args || '')}" data-cmd="${esc(c.fix_params?.cmd || '')}">${esc(c.fix_label)}</button>` : "";
+        return `
+          <div class="doctor-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--border)">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="dot ${dotCls}" ${dotStyle}></span>
+              <div>
+                <b style="font-size:12.5px">${esc(c.name)}</b>
+                <div class="muted sm">${esc(c.message)}</div>
+              </div>
+            </div>
+            ${fixBtn}
+          </div>
+        `;
+      }).join("");
+    }
+    cache.doctorHtml = html;
+    const liveEl = document.getElementById(`doctor-results-${siteName}`);
+    if (liveEl) liveEl.innerHTML = html;
   } catch (err) {
-    container.innerHTML = `<p style="color:var(--red);margin:0">Failed to run health check: ${esc(err.message)}</p>`;
+    const errHtml = `<p style="color:var(--red);margin:0">Failed to run health check: ${esc(err.message)}</p>`;
+    const liveEl = document.getElementById(`doctor-results-${siteName}`);
+    if (liveEl) liveEl.innerHTML = errHtml;
+  } finally {
+    _overviewInflight.delete(flightKey);
   }
 }
 
 async function loadPackageAudit(siteName, force = false) {
-  const container = document.getElementById(`package-audit-results-${siteName}`);
-  if (!container) return;
-  container.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Auditing packages…</p>`;
+  const cache = getOverviewCache(siteName);
+  const initialEl = document.getElementById(`package-audit-results-${siteName}`);
+  if (!force && cache.auditHtml) {
+    if (initialEl) initialEl.innerHTML = cache.auditHtml;
+    return;
+  }
+  const flightKey = `audit:${siteName}`;
+  if (!force && _overviewInflight.has(flightKey)) return;
+  _overviewInflight.add(flightKey);
+
+  if (initialEl && (force || !cache.auditHtml)) {
+    initialEl.innerHTML = `<p class="muted sm" style="margin:0"><span class="dot on"></span> Auditing packages…</p>`;
+  }
   try {
     const res = await LD.call("package_audit", { name: siteName, force });
     const totalAdv = (res.composer_advisories?.length || 0) + (res.npm_vulnerabilities || 0);
     const outdated = res.composer_outdated || [];
 
+    let html = "";
     if (totalAdv === 0 && outdated.length === 0) {
-      container.innerHTML = `
+      html = `
         <div style="display:flex;align-items:center;gap:8px;color:var(--green)">
           <span class="dot on"></span>
           <span>All packages are secure and up to date.</span>
         </div>
       `;
-      return;
+    } else {
+      if (totalAdv > 0) {
+        html += `
+          <div style="padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);border-radius:6px;margin-bottom:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <b style="color:var(--red);font-size:13px">${icon("alert")}${totalAdv} Security Vulnerabilit${totalAdv === 1 ? "y" : "ies"} Found</b>
+              ${res.npm_vulnerabilities > 0 ? `<button type="button" class="btn sm" data-run-npm-fix="${esc(siteName)}">npm audit fix</button>` : ""}
+            </div>
+            <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">
+              ${(res.composer_advisories || []).map((a) => `
+                <div style="font-size:12px">
+                  <b>${esc(a.package)}</b>: ${esc(a.title)} ${a.cve ? `<span class="chip sm" style="font-size:10px">${esc(a.cve)}</span>` : ""}
+                  ${a.link ? `<a href="${esc(a.link)}" target="_blank" rel="noopener" class="link" style="margin-left:4px">View</a>` : ""}
+                </div>
+              `).join("")}
+              ${res.npm_vulnerabilities > 0 ? `
+                <div style="font-size:12px;color:var(--muted)">${res.npm_vulnerabilities} npm package vulnerabilit${res.npm_vulnerabilities === 1 ? "y" : "ies"}.</div>
+              ` : ""}
+            </div>
+          </div>
+        `;
+      }
+
+      if (outdated.length > 0) {
+        html += `
+          <div style="padding:10px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+              <span style="font-size:13px;font-weight:600">${outdated.length} Outdated Package${outdated.length === 1 ? "" : "s"}</span>
+              <button type="button" class="btn sm primary" data-composer-update="${esc(siteName)}">${icon("download")}composer update</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px;max-height:160px;overflow-y:auto">
+              ${outdated.map((o) => `
+                <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)">
+                  <span><b>${esc(o.name)}</b> <span class="muted">${esc(o.version)}</span></span>
+                  <span class="chip sm" style="color:var(--accent);font-family:var(--mono)">→ ${esc(o.latest)}</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }
     }
 
-    let html = "";
-    if (totalAdv > 0) {
-      html += `
-        <div style="padding:10px 12px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);border-radius:6px;margin-bottom:10px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <b style="color:var(--red);font-size:13px">${icon("alert")}${totalAdv} Security Vulnerabilit${totalAdv === 1 ? "y" : "ies"} Found</b>
-            ${res.npm_vulnerabilities > 0 ? `<button class="btn sm" data-run-npm-fix="${esc(siteName)}">npm audit fix</button>` : ""}
-          </div>
-          <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">
-            ${(res.composer_advisories || []).map((a) => `
-              <div style="font-size:12px">
-                <b>${esc(a.package)}</b>: ${esc(a.title)} ${a.cve ? `<span class="chip sm" style="font-size:10px">${esc(a.cve)}</span>` : ""}
-                ${a.link ? `<a href="${esc(a.link)}" target="_blank" class="link" style="margin-left:4px">View</a>` : ""}
-              </div>
-            `).join("")}
-            ${res.npm_vulnerabilities > 0 ? `
-              <div style="font-size:12px;color:var(--muted)">${res.npm_vulnerabilities} npm package vulnerabilit${res.npm_vulnerabilities === 1 ? "y" : "ies"}.</div>
-            ` : ""}
-          </div>
-        </div>
-      `;
-    }
-
-    if (outdated.length > 0) {
-      html += `
-        <div style="padding:10px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-            <span style="font-size:13px;font-weight:600">${outdated.length} Outdated Package${outdated.length === 1 ? "" : "s"}</span>
-            <button class="btn sm primary" data-composer-update="${esc(siteName)}">${icon("download")}composer update</button>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;max-height:160px;overflow-y:auto">
-            ${outdated.map((o) => `
-              <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border)">
-                <span><b>${esc(o.name)}</b> <span class="muted">${esc(o.version)}</span></span>
-                <span class="chip sm" style="color:var(--accent);font-family:var(--mono)">→ ${esc(o.latest)}</span>
-              </div>
-            `).join("")}
-          </div>
-        </div>
-      `;
-    }
-
-    container.innerHTML = html;
-
-    $("[data-composer-update]", container)?.addEventListener("click", async () => {
-      await runAction("composer", { name: siteName, args: "update" });
-      setTimeout(() => loadPackageAudit(siteName, true), 2000);
-    });
-
-    $("[data-run-npm-fix]", container)?.addEventListener("click", async () => {
-      await runAction("npm", { name: siteName, cmd: "audit fix" });
-      setTimeout(() => loadPackageAudit(siteName, true), 2000);
-    });
-
+    cache.auditHtml = html;
+    const liveEl = document.getElementById(`package-audit-results-${siteName}`);
+    if (liveEl) liveEl.innerHTML = html;
   } catch (err) {
-    container.innerHTML = `<p style="color:var(--red);margin:0">Failed to audit packages: ${esc(err.message)}</p>`;
+    const liveEl = document.getElementById(`package-audit-results-${siteName}`);
+    if (liveEl) liveEl.innerHTML = `<p style="color:var(--red);margin:0">Failed to audit packages: ${esc(err.message)}</p>`;
+  } finally {
+    _overviewInflight.delete(flightKey);
   }
 }
 
-async function loadFrameworkDiagnostics(siteName) {
-  const container = document.getElementById(`laravel-about-content-${siteName}`);
-  if (!container) return;
+async function loadFrameworkDiagnostics(siteName, force = false) {
+  const cache = getOverviewCache(siteName);
+  const initialEl = document.getElementById(`laravel-about-content-${siteName}`);
+  if (!force && cache.aboutHtml) {
+    if (initialEl) initialEl.innerHTML = cache.aboutHtml;
+    return;
+  }
+  const flightKey = `about:${siteName}`;
+  if (!force && _overviewInflight.has(flightKey)) return;
+  _overviewInflight.add(flightKey);
 
   try {
     const res = await LD.call("about_info", { name: siteName });
+    let html = "";
     if (!res.ok) {
-      container.innerHTML = `<p class="muted sm" style="margin:0">Diagnostics unavailable (${esc(res.error || "artisan about failed")})</p>`;
+      html = `<p class="muted sm" style="margin:0">Diagnostics unavailable (${esc(res.error || "artisan about failed")})</p>`;
     } else {
       const ab = res.about || {};
       const envSection = ab.environment || ab.Environment || {};
@@ -887,7 +903,7 @@ async function loadFrameworkDiagnostics(siteName) {
       const dbD = drivers["Database"] || drivers["database"] || "mysql";
       const queueD = drivers["Queue"] || drivers["queue"] || "sync";
 
-      container.innerHTML = `
+      html = `
         <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(130px, 1fr));gap:8px;font-size:12px">
           <div style="background:var(--surface-2);padding:8px 10px;border-radius:6px">
             <span class="muted xs" style="display:block">Laravel</span>
@@ -916,171 +932,228 @@ async function loadFrameworkDiagnostics(siteName) {
         </div>
       `;
     }
+    cache.aboutHtml = html;
+    const liveEl = document.getElementById(`laravel-about-content-${siteName}`);
+    if (liveEl) liveEl.innerHTML = html;
   } catch (err) {
-    container.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
+    const liveEl = document.getElementById(`laravel-about-content-${siteName}`);
+    if (liveEl) liveEl.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
+  } finally {
+    _overviewInflight.delete(flightKey);
   }
+}
 
-  // Events modal
-  document.getElementById(`btn-open-events-modal-${siteName}`)?.addEventListener("click", async () => {
-    openModal({
-      title: "Registered Events & Listeners",
-      content: `<div id="events-modal-content" style="min-height:220px"><div class="loading-pane">${icon("pulse")} Loading events…</div></div>`,
-      actions: [{ label: "Close", primary: true, run: () => {} }],
-    });
+async function openEventsModal(siteName) {
+  openModal({
+    title: "Registered Events & Listeners",
+    content: `<div id="events-modal-content" style="min-height:220px"><div class="loading-pane">${icon("pulse")} Loading events…</div></div>`,
+    actions: [{ label: "Close", primary: true, run: () => {} }],
+  });
+  try {
+    const res = await LD.call("events_list", { name: siteName });
+    const mContent = document.getElementById("events-modal-content");
+    if (!mContent) return;
+    if (!res.ok) throw new Error(res.error || "Failed to load events");
+    const evs = res.events || [];
+    let items = [];
+    if (Array.isArray(evs)) {
+      items = evs;
+    } else if (typeof evs === "object") {
+      for (const [k, v] of Object.entries(evs)) {
+        items.push({ event: k, listeners: Array.isArray(v) ? v : [v] });
+      }
+    }
+    if (!items.length) {
+      mContent.innerHTML = `<div class="muted sm" style="padding:20px;text-align:center">No registered application events discovered.</div>`;
+      return;
+    }
+    mContent.innerHTML = `
+      <div style="max-height:65vh;overflow-y:auto">
+        <table class="routes-table" style="font-size:12px">
+          <thead><tr><th>Event</th><th>Listener(s)</th></tr></thead>
+          <tbody>
+            ${items.map((it) => `
+              <tr>
+                <td><b style="font-family:var(--mono);font-size:11.5px">${esc(it.event || it.name || "Event")}</b></td>
+                <td><span class="muted" style="font-family:var(--mono);font-size:11.5px">${esc(Array.isArray(it.listeners) ? it.listeners.join(", ") : String(it.listeners || "—"))}</span></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } catch (err) {
+    const mContent = document.getElementById("events-modal-content");
+    if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+  }
+}
+
+function openConfigInspectorModal(siteName) {
+  openModal({
+    title: "Config Inspector",
+    content: `
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="config-inspector-select" class="select sm" style="width:180px;font-family:var(--mono)">
+            <option value="app">config/app.php</option>
+            <option value="database">config/database.php</option>
+            <option value="auth">config/auth.php</option>
+            <option value="cache">config/cache.php</option>
+            <option value="queue">config/queue.php</option>
+            <option value="mail">config/mail.php</option>
+            <option value="services">config/services.php</option>
+            <option value="session">config/session.php</option>
+          </select>
+          <button type="button" class="btn sm" id="btn-config-inspect-load">${icon("refresh")} Load</button>
+        </div>
+        <pre id="config-inspector-output" class="terminal" style="max-height:420px;overflow:auto;padding:12px;font-size:12px">Select config file and click Load</pre>
+      </div>
+    `,
+    actions: [{ label: "Close", primary: true, run: () => {} }],
+  });
+
+  async function loadCfg() {
+    const sel = document.getElementById("config-inspector-select");
+    const out = document.getElementById("config-inspector-output");
+    if (!sel || !out) return;
+    out.textContent = "Loading configuration…";
     try {
-      const res = await LD.call("events_list", { name: siteName });
-      const mContent = document.getElementById("events-modal-content");
-      if (!mContent) return;
-      if (!res.ok) throw new Error(res.error || "Failed to load events");
-      const evs = res.events || [];
-      let items = [];
-      if (Array.isArray(evs)) {
-        items = evs;
-      } else if (typeof evs === "object") {
-        for (const [k, v] of Object.entries(evs)) {
-          items.push({ event: k, listeners: Array.isArray(v) ? v : [v] });
-        }
+      const res = await LD.call("config_show", { name: siteName, config: sel.value });
+      if (res.config) {
+        out.textContent = JSON.stringify(res.config, null, 2);
+      } else if (res.raw) {
+        out.textContent = res.raw;
+      } else {
+        out.textContent = res.error || "No config output.";
       }
-      if (!items.length) {
-        mContent.innerHTML = `<div class="muted sm" style="padding:20px;text-align:center">No registered application events discovered.</div>`;
-        return;
-      }
-      mContent.innerHTML = `
-        <div style="max-height:65vh;overflow-y:auto">
-          <table class="routes-table" style="font-size:12px">
-            <thead><tr><th>Event</th><th>Listener(s)</th></tr></thead>
-            <tbody>
-              ${items.map((it) => `
-                <tr>
-                  <td><b style="font-family:var(--mono);font-size:11.5px">${esc(it.event || it.name || "Event")}</b></td>
-                  <td><span class="muted" style="font-family:var(--mono);font-size:11.5px">${esc(Array.isArray(it.listeners) ? it.listeners.join(", ") : String(it.listeners || "—"))}</span></td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
-        </div>
-      `;
     } catch (err) {
-      const mContent = document.getElementById("events-modal-content");
-      if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+      out.textContent = `Error: ${err.message}`;
     }
-  });
+  }
+  document.getElementById("btn-config-inspect-load")?.addEventListener("click", loadCfg);
+  document.getElementById("config-inspector-select")?.addEventListener("change", loadCfg);
+  loadCfg();
+}
 
-  // Config Inspector modal
-  document.getElementById(`btn-open-config-modal-${siteName}`)?.addEventListener("click", () => {
-    openModal({
-      title: "Config Inspector",
-      content: `
-        <div style="display:flex;flex-direction:column;gap:10px">
-          <div style="display:flex;gap:8px;align-items:center">
-            <select id="config-inspector-select" class="select sm" style="width:180px;font-family:var(--mono)">
-              <option value="app">config/app.php</option>
-              <option value="database">config/database.php</option>
-              <option value="auth">config/auth.php</option>
-              <option value="cache">config/cache.php</option>
-              <option value="queue">config/queue.php</option>
-              <option value="mail">config/mail.php</option>
-              <option value="services">config/services.php</option>
-              <option value="session">config/session.php</option>
-            </select>
-            <button class="btn sm" id="btn-config-inspect-load">${icon("refresh")} Load</button>
+async function openUpgradeAssistantModal(siteName) {
+  openModal({
+    title: "Laravel Upgrade Assistant",
+    content: `<div id="upgrade-modal-content" style="min-height:180px"><div class="loading-pane">${icon("pulse")} Analyzing packages for compatibility…</div></div>`,
+    actions: [{ label: "Close", primary: true, run: () => {} }],
+  });
+  try {
+    const res = await LD.call("upgrade_check", { name: siteName });
+    const mContent = document.getElementById("upgrade-modal-content");
+    if (!mContent) return;
+    if (!res.ok) throw new Error(res.error || "Upgrade check failed");
+
+    mContent.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--surface-2);border-radius:8px">
+          <div>
+            <div class="muted sm">Current Version: <b style="color:var(--text)">${esc(res.current_version)}</b></div>
+            <div class="muted sm" style="margin-top:2px">Next Major Target: <b style="color:var(--accent)">${esc(res.target_version)}</b></div>
           </div>
-          <pre id="config-inspector-output" class="terminal" style="max-height:420px;overflow:auto;padding:12px;font-size:12px">Select config file and click Load</pre>
+          <button type="button" data-open-url="${esc(res.upgrade_guide_url)}" class="btn sm primary">${icon("browser")} Official Upgrade Guide</button>
         </div>
-      `,
-      actions: [{ label: "Close", primary: true, run: () => {} }],
-    });
 
-    async function loadCfg() {
-      const sel = document.getElementById("config-inspector-select");
-      const out = document.getElementById("config-inspector-output");
-      if (!sel || !out) return;
-      out.textContent = "Loading configuration…";
-      try {
-        const res = await LD.call("config_show", { name: siteName, config: sel.value });
-        if (res.config) {
-          out.textContent = JSON.stringify(res.config, null, 2);
-        } else if (res.raw) {
-          out.textContent = res.raw;
-        } else {
-          out.textContent = res.error || "No config output.";
-        }
-      } catch (err) {
-        out.textContent = `Error: ${err.message}`;
-      }
-    }
-    document.getElementById("btn-config-inspect-load")?.addEventListener("click", loadCfg);
-    document.getElementById("config-inspector-select")?.addEventListener("change", loadCfg);
-    loadCfg();
-  });
-
-  // Upgrade Assistant modal (Task 7.10)
-  document.getElementById(`btn-open-upgrade-modal-${siteName}`)?.addEventListener("click", async () => {
-    openModal({
-      title: "Laravel Upgrade Assistant",
-      content: `<div id="upgrade-modal-content" style="min-height:180px"><div class="loading-pane">${icon("pulse")} Analyzing packages for compatibility…</div></div>`,
-      actions: [{ label: "Close", primary: true, run: () => {} }],
-    });
-    try {
-      const res = await LD.call("upgrade_check", { name: siteName });
-      const mContent = document.getElementById("upgrade-modal-content");
-      if (!mContent) return;
-      if (!res.ok) throw new Error(res.error || "Upgrade check failed");
-
-      mContent.innerHTML = `
-        <div style="display:flex;flex-direction:column;gap:12px">
-          <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--surface-2);border-radius:8px">
-            <div>
-              <div class="muted sm">Current Version: <b style="color:var(--text)">${esc(res.current_version)}</b></div>
-              <div class="muted sm" style="margin-top:2px">Next Major Target: <b style="color:var(--accent)">${esc(res.target_version)}</b></div>
+        ${res.blockers && res.blockers.length ? `
+          <div>
+            <b style="color:var(--red);font-size:13px">${icon("alert")} ${res.blockers.length} Blocking Dependency Conflicts:</b>
+            <div class="card" style="margin-top:6px;max-height:220px;overflow-y:auto;background:var(--surface-1);padding:10px">
+              ${res.blockers.map((b) => `<div style="font-family:var(--mono);font-size:11.5px;padding:3px 0;color:var(--text)">${esc(b)}</div>`).join("")}
             </div>
-            <a href="#" data-open-url="${esc(res.upgrade_guide_url)}" class="btn sm primary">${icon("browser")} Official Upgrade Guide</a>
           </div>
+        ` : `
+          <div class="card" style="padding:14px;color:var(--green);display:flex;align-items:center;gap:8px">
+            ${icon("check")} No obvious composer blockers detected for ${esc(res.target_version)}. You can prepare for upgrade!
+          </div>
+        `}
+      </div>
+    `;
+  } catch (err) {
+    const mContent = document.getElementById("upgrade-modal-content");
+    if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
+  }
+}
 
-          ${res.blockers && res.blockers.length ? `
-            <div>
-              <b style="color:var(--red);font-size:13px">${icon("alert")} ${res.blockers.length} Blocking Dependency Conflicts:</b>
-              <div class="card" style="margin-top:6px;max-height:220px;overflow-y:auto;background:var(--surface-1);padding:10px">
-                ${res.blockers.map((b) => `<div style="font-family:var(--mono);font-size:11.5px;padding:3px 0;color:var(--text)">${esc(b)}</div>`).join("")}
-              </div>
-            </div>
-          ` : `
-            <div class="card" style="padding:14px;color:var(--green);display:flex;align-items:center;gap:8px">
-              ${icon("check")} No obvious composer blockers detected for ${esc(res.target_version)}. You can prepare for upgrade!
-            </div>
-          `}
+function npmCard(site) {
+  const d = state.drawer.details || site || {};
+  const loading = !state.drawer.details;
+  const pm = d.npm_pm || d.package_manager || "npm";
+  const hasPkg = Boolean(d.has_package_json || (d.npm_scripts && Object.keys(d.npm_scripts).length));
+  const scriptsObj = d.npm_scripts || d.scripts || {};
+  const scriptNames = Object.keys(scriptsObj);
+  const titleLabel = window.t ? window.t("npm_commands", "NPM & Frontend Assets") : "NPM & Frontend Assets";
+
+  const suggestions = [
+    ...scriptNames.map((s) => ({ val: `run ${s}`, desc: scriptsObj[s] || "" })),
+    ...(scriptsObj.build ? [] : [{ val: "run build", desc: "Build frontend assets" }]),
+    ...(scriptsObj.dev ? [] : [{ val: "run dev", desc: "Start frontend dev watcher" }]),
+    { val: "install", desc: "Install dependencies from package.json" },
+    { val: "ci", desc: "Clean install from lockfile" },
+    { val: "update", desc: "Update packages" },
+    { val: "audit fix", desc: "Fix vulnerable dependencies" },
+    { val: "outdated", desc: "Check outdated packages" },
+  ];
+
+  const statusChip = loading
+    ? `<span class="chip sm muted">Checking…</span>`
+    : hasPkg
+      ? `<span class="chip sm ${d.node_modules_installed ? "ok" : "warn"}">${d.node_modules_installed ? "node_modules ready" : "node_modules missing"}</span>`
+      : `<span class="chip sm muted">No package.json</span>`;
+
+  return `
+    <div class="card" id="npm-commands-card-${esc(site.name)}">
+      <h3>${icon("terminal")}${esc(titleLabel)}
+        <span class="right" style="display:flex;align-items:center;gap:6px">
+          ${statusChip}
+          <span class="chip sm mono">${esc(pm)}</span>
+        </span>
+      </h3>
+      ${!loading && !hasPkg ? `
+        <p class="muted sm" style="margin:0 0 10px">No <code>package.json</code> found yet. Initialize Node packages or run custom ${esc(pm)} commands below.</p>
+        <div class="btn-row">
+          <button type="button" class="btn sm" data-npm="init -y">${esc(pm)} init -y</button>
         </div>
-      `;
-
-      $$("[data-open-url]", mContent).forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          e.preventDefault();
-          LD.call("open_url", { url: btn.dataset.openUrl });
-        });
-      });
-    } catch (err) {
-      const mContent = document.getElementById("upgrade-modal-content");
-      if (mContent) mContent.innerHTML = `<div style="padding:16px;color:var(--red)">${esc(err.message)}</div>`;
-    }
-  });
+      ` : `
+        <div class="btn-row">
+          <button type="button" class="btn sm" data-npm="install">${esc(pm)} install</button>
+          <button type="button" class="btn sm primary" data-npm="run build" title="${esc(scriptsObj.build || "Build production assets")}">${icon("zap")}${esc(pm)} run build</button>
+          ${scriptNames.filter((s) => s !== "build").map((s) => `
+            <button type="button" class="btn sm" data-npm="run ${esc(s)}" title="${esc(scriptsObj[s])}">${esc(pm)} run ${esc(s)}</button>
+          `).join("")}
+          <button type="button" class="btn sm" data-npm="update">${esc(pm)} update</button>
+        </div>
+      `}
+      <form class="artisan-input" data-npm-form>
+        <span class="prefix">${esc(pm)}</span>
+        <input name="args" list="npm-cmd-list-${esc(site.name)}" aria-label="${esc(pm)} command" placeholder="run build, run dev, install axios, audit fix…" spellcheck="false" autocorrect="off" autocapitalize="off">
+        <datalist id="npm-cmd-list-${esc(site.name)}">
+          ${suggestions.map((it) => `<option value="${esc(it.val)}">${esc(it.desc)}</option>`).join("")}
+        </datalist>
+        <button class="btn sm" type="submit">Run</button>
+      </form>
+    </div>`;
 }
 
 function overviewTab(site) {
   const loading = !state.drawer.details;
+  const ovCache = getOverviewCache(site.name);
   const worker = loading
     ? `<span class="muted">Checking…</span>`
     : !site.worker_configured
       ? `<p class="muted" style="margin:0 0 10px">No queue worker yet. Laravel Dev can keep <code>queue:work</code> running with Supervisor.</p>
-         <button class="btn sm" data-action="worker-setup">${icon("layers")}Set up worker</button>`
+         <button type="button" class="btn sm" data-action="worker-setup">${icon("layers")}Set up worker</button>`
       : `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
            <span class="dot ${site.worker ? "on" : "off"}"></span>${site.worker ? "Running" : "Stopped"}
            ${site.worker_settings?.effective_mode === "horizon" ? `<span class="chip sm">Horizon</span>` : ""}
          </div>
          <div class="btn-row">
            ${site.worker
-             ? `<button class="btn sm" data-worker="restart">${icon("refresh")}Restart</button>
-                <button class="btn sm" data-worker="stop">${icon("stop")}Stop</button>`
-             : `<button class="btn sm" data-worker="start">${icon("play")}Start</button>`}
+             ? `<button type="button" class="btn sm" data-worker="restart">${icon("refresh")}Restart</button>
+                <button type="button" class="btn sm" data-worker="stop">${icon("stop")}Stop</button>`
+             : `<button type="button" class="btn sm" data-worker="start">${icon("play")}Start</button>`}
          </div>`;
 
   const sch = site.scheduler || {};
@@ -1092,9 +1165,9 @@ function overviewTab(site) {
        </div>
        <div class="btn-row">
          ${sch.enabled
-           ? `<button class="btn sm" data-cron="disable">${icon("stop")}Disable</button>`
-           : `<button class="btn sm" data-cron="enable">${icon("play")}Enable cron</button>`}
-         <button class="btn sm ghost" data-tab="queue">Tasks &amp; output</button>
+           ? `<button type="button" class="btn sm" data-cron="disable">${icon("stop")}Disable</button>`
+           : `<button type="button" class="btn sm" data-cron="enable">${icon("play")}Enable cron</button>`}
+         <button type="button" class="btn sm ghost" data-tab="queue">Tasks &amp; output</button>
        </div>`;
 
   const reverb = loading
@@ -1111,19 +1184,19 @@ function overviewTab(site) {
          </div>
          <div class="btn-row">
            ${site.reverb.running
-             ? `<button class="btn sm" data-reverb="restart">${icon("refresh")}Restart</button>
-                <button class="btn sm danger" data-reverb="stop">${icon("stop")}Stop</button>`
-             : `<button class="btn sm primary" data-reverb="start">${icon("play")}Start</button>`}
+             ? `<button type="button" class="btn sm" data-reverb="restart">${icon("refresh")}Restart</button>
+                <button type="button" class="btn sm danger" data-reverb="stop">${icon("stop")}Stop</button>`
+             : `<button type="button" class="btn sm primary" data-reverb="start">${icon("play")}Start</button>`}
          </div>`;
 
   return `
     ${runsServer(site) ? serverCard(site) : ""}
     <div class="card">
       <dl class="info">
-        <dt>${managed() ? "Domain" : "Local"}</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button> <button class="btn sm ghost" data-share-site="${esc(site.name)}">${icon("share")}Share</button></dd>
+        <dt>${managed() ? "Domain" : "Local"}</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button type="button" class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button> <button type="button" class="btn sm ghost" data-share-site="${esc(site.name)}">${icon("share")}Share</button></dd>
         ${site.aliases && site.aliases.length > 0 ? `<dt>Aliases</dt><dd class="text muted" style="font-size:12px;font-family:var(--mono)">${site.aliases.map(a => `<a class="link" data-open="browser" data-custom-url="http://${esc(a)}">${esc(a)}</a>`).join(", ")}</dd>` : ""}
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
-          <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
+          <button type="button" class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
         ${managed() ? `<dt>PHP</dt><dd>
           <form class="inline-form" data-php-form>
             <select name="php">${phpOptions(site.php || defaultPhp())}</select>
@@ -1135,39 +1208,56 @@ function overviewTab(site) {
     </div>
 
     <div class="card">
-      <h3>${icon("terminal")}Artisan</h3>
+      <h3>${icon("terminal")}Artisan &amp; Composer</h3>
       <div class="btn-row">
-        <button class="btn sm" data-artisan="migrate">migrate</button>
-        <button class="btn sm" data-artisan="migrate:fresh --seed" data-confirm="This drops every table in the database.">migrate:fresh --seed</button>
-        <button class="btn sm" data-artisan="optimize:clear">optimize:clear</button>
-        <button class="btn sm" data-artisan="storage:link">storage:link</button>
-        <button class="btn sm" data-composer="install">composer install</button>
+        <button type="button" class="btn sm" data-artisan="migrate">migrate</button>
+        <button type="button" class="btn sm" data-artisan="migrate:fresh --seed" data-confirm="This drops every table in the database.">migrate:fresh --seed</button>
+        <button type="button" class="btn sm" data-artisan="optimize:clear">optimize:clear</button>
+        <button type="button" class="btn sm" data-artisan="storage:link">storage:link</button>
+        <button type="button" class="btn sm" data-composer="install">composer install</button>
+        <button type="button" class="btn sm" data-composer="update">composer update</button>
+        <button type="button" class="btn sm" data-composer="dump-autoload">composer dump-autoload</button>
       </div>
       <form class="artisan-input" data-artisan-form>
         <span class="prefix">php artisan</span>
-        <input name="args" list="artisan-cmd-list-${esc(site.name)}" placeholder="make:model Post -m, route:list…" spellcheck="false" autocomplete="off">
-        <datalist id="artisan-cmd-list-${esc(site.name)}"></datalist>
+        <input name="args" list="artisan-cmd-list-${esc(site.name)}" aria-label="Artisan command" placeholder="make:model Post -m, route:list…" spellcheck="false" autocorrect="off" autocapitalize="off">
+        <datalist id="artisan-cmd-list-${esc(site.name)}">${ovCache.artisanHtml || ""}</datalist>
+        <button class="btn sm" type="submit">Run</button>
+      </form>
+      <form class="artisan-input" data-composer-form style="margin-top:8px">
+        <span class="prefix">composer</span>
+        <input name="args" list="composer-cmd-list-${esc(site.name)}" aria-label="Composer command" placeholder="update, require spatie/laravel-permission, dump-autoload…" spellcheck="false" autocorrect="off" autocapitalize="off">
+        <datalist id="composer-cmd-list-${esc(site.name)}">
+          <option value="update">Update dependencies to latest allowed versions</option>
+          <option value="install">Install dependencies from composer.lock</option>
+          <option value="dump-autoload">Regenerate Composer autoloader files</option>
+          <option value="outdated --direct">Show outdated direct dependencies</option>
+          <option value="audit">Scan dependencies for security advisories</option>
+          <option value="diagnose">Diagnose Composer environment issues</option>
+        </datalist>
         <button class="btn sm" type="submit">Run</button>
       </form>
     </div>
 
+    ${npmCard(site)}
+
     <div class="card" id="doctor-card" data-site="${esc(site.name)}">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
         <h3 style="margin:0">${icon("pulse")}Health & Diagnostics (Doctor)</h3>
-        <button class="btn sm ghost" data-doctor-refresh="${esc(site.name)}" title="Re-run health check">${icon("refresh")}Check</button>
+        <button type="button" class="btn sm ghost" data-doctor-refresh="${esc(site.name)}" title="Re-run health check">${icon("refresh")}Check</button>
       </div>
       <div id="doctor-results-${esc(site.name)}" class="doctor-results">
-        <p class="muted sm" style="margin:0">Scanning project health…</p>
+        ${ovCache.doctorHtml || `<p class="muted sm" style="margin:0">Scanning project health…</p>`}
       </div>
     </div>
 
     <div class="card" id="package-audit-card-${esc(site.name)}">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
         <h3 style="margin:0">${icon("layers")}Packages &amp; Security</h3>
-        <button class="btn sm ghost" data-audit-refresh="${esc(site.name)}" title="Re-scan package security and updates">${icon("refresh")}Audit</button>
+        <button type="button" class="btn sm ghost" data-audit-refresh="${esc(site.name)}" title="Re-scan package security and updates">${icon("refresh")}Audit</button>
       </div>
       <div id="package-audit-results-${esc(site.name)}" class="package-audit-results">
-        <p class="muted sm" style="margin:0">Checking package dependencies…</p>
+        ${ovCache.auditHtml || `<p class="muted sm" style="margin:0">Checking package dependencies…</p>`}
       </div>
     </div>
 
@@ -1193,9 +1283,9 @@ function overviewTab(site) {
       </div>
       <p class="muted sm" style="margin:0 0 10px">Quick access to web dashboards for installed Laravel packages:</p>
       <div class="btn-row">
-        ${site.dev_tools?.horizon ? `<button class="btn sm" data-open-url="${esc(site.url)}/horizon">${icon("layers")}Horizon</button>` : ""}
-        ${site.dev_tools?.telescope ? `<button class="btn sm" data-open-url="${esc(site.url)}/telescope">${icon("search")}Telescope</button>` : ""}
-        ${site.dev_tools?.pulse ? `<button class="btn sm" data-open-url="${esc(site.url)}/pulse">${icon("pulse")}Pulse</button>` : ""}
+        ${site.dev_tools?.horizon ? `<button type="button" class="btn sm" data-open-url="${esc(site.url)}/horizon">${icon("layers")}Horizon</button>` : ""}
+        ${site.dev_tools?.telescope ? `<button type="button" class="btn sm" data-open-url="${esc(site.url)}/telescope">${icon("search")}Telescope</button>` : ""}
+        ${site.dev_tools?.pulse ? `<button type="button" class="btn sm" data-open-url="${esc(site.url)}/pulse">${icon("pulse")}Pulse</button>` : ""}
       </div>
     </div>` : ""}
 
@@ -1204,28 +1294,28 @@ function overviewTab(site) {
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
         <h3 style="margin:0">${icon("zap")}Framework Diagnostics &amp; Tools</h3>
         <div style="display:flex;gap:6px">
-          <button class="btn sm ghost" id="btn-open-events-modal-${esc(site.name)}">${icon("pulse")} Events</button>
-          <button class="btn sm ghost" id="btn-open-config-modal-${esc(site.name)}">${icon("file")} Config</button>
-          <button class="btn sm ghost" id="btn-open-upgrade-modal-${esc(site.name)}">${icon("arrow-up")} Upgrade Check</button>
+          <button type="button" class="btn sm ghost" data-open-events-modal="${esc(site.name)}">${icon("pulse")} Events</button>
+          <button type="button" class="btn sm ghost" data-open-config-modal="${esc(site.name)}">${icon("file")} Config</button>
+          <button type="button" class="btn sm ghost" data-open-upgrade-modal="${esc(site.name)}">${icon("arrow-up")} Upgrade Check</button>
         </div>
       </div>
       <div id="laravel-about-content-${esc(site.name)}">
-        <div class="loading-pane sm">${icon("pulse")} Inspecting environment…</div>
+        ${ovCache.aboutHtml || `<div class="loading-pane sm">${icon("pulse")} Inspecting environment…</div>`}
       </div>
     </div>` : ""}
 
     <div class="card danger-zone">
       <h3>${icon("wrench")}Maintenance</h3>
       ${managed() ? `<div class="row-item"><div><b>Repair</b><small>Rewrite Nginx config, fix permissions and .env.</small></div>
-        <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
+        <button type="button" class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
       <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
-        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
+        <button type="button" class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>
       <div class="row-item"><div><b>Diagnose</b><small>Check folder, Nginx, hosts entry and HTTP response.</small></div>
-        <button class="btn sm" data-action="diagnose">${icon("pulse")}Diagnose</button></div>` : ""}
+        <button type="button" class="btn sm" data-action="diagnose">${icon("pulse")}Diagnose</button></div>` : ""}
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files and database stay.</small></div>
-        <button class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
+        <button type="button" class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
       <div class="row-item"><div><b>Delete</b><small>${managed() ? "Removes the folder, database and config." : "Removes the folder."} Cannot be undone.</small></div>
-        <button class="btn sm danger" data-action="delete">${icon("trash")}Delete</button></div>
+        <button type="button" class="btn sm danger" data-action="delete">${icon("trash")}Delete</button></div>
     </div>`;
 }
 
@@ -1240,13 +1330,13 @@ function serverCard(site) {
         ? `<span class="chip ok"><span class="dot on"></span>Running on :${esc(site.port)}</span>`
         : `<span class="chip">Stopped</span>`}</span></h3>
       ${depsMissing ? `<div class="notice">${icon("alert")}<span>Dependencies aren't installed yet.</span>
-        <button class="btn sm primary" data-app-run="app-install">${django ? "pip install" : `${esc(d.package_manager || "npm")} install`}</button></div>` : ""}
+        <button type="button" class="btn sm primary" data-app-run="app-install">${django ? "pip install" : `${esc(d.package_manager || "npm")} install`}</button></div>` : ""}
       <div class="btn-row">
         ${site.running
-          ? `<button class="btn sm" data-app="restart">${icon("refresh")}Restart</button>
-             <button class="btn sm" data-app="stop">${icon("stop")}Stop</button>
-             <button class="btn sm" data-tab="logs">${icon("pulse")}Output</button>`
-          : `<button class="btn sm primary" data-app="start">${icon("play")}Start</button>`}
+          ? `<button type="button" class="btn sm" data-app="restart">${icon("refresh")}Restart</button>
+             <button type="button" class="btn sm" data-app="stop">${icon("stop")}Stop</button>
+             <button type="button" class="btn sm" data-tab="logs">${icon("pulse")}Output</button>`
+          : `<button type="button" class="btn sm primary" data-app="start">${icon("play")}Start</button>`}
       </div>
       <form class="app-config" data-app-config>
         ${site.type === "laravel" ? `<input type="hidden" name="mode" value="dev">` : `
@@ -1268,16 +1358,17 @@ function serverCard(site) {
 function appOverviewTab(site) {
   const d = state.drawer.details || {};
   const django = site.type === "django";
+  const pm = d.package_manager || d.npm_pm || "npm";
   const scripts = Object.keys(d.scripts || {}).filter((n) => !["dev", "start", "preview"].includes(n));
   return `
     ${serverCard(site)}
 
     <div class="card">
       <dl class="info">
-        ${managed() ? `<dt>Domain</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button></dd>` : ""}
-        <dt>Local</dt><dd style="display:flex;align-items:center;gap:8px"><a class="link text mono" data-open="browser">localhost:${esc(site.port)}</a> <button class="btn sm ghost" data-share-site="${esc(site.name)}" style="margin-left:auto">${icon("share")}Share</button></dd>
+        ${managed() ? `<dt>Domain</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a class="link text" data-open="browser">${esc(site.domain)}</a> <button type="button" class="btn sm ghost" data-manage-domains="${esc(site.name)}" style="margin-left:auto">${icon("globe")}Domains</button></dd>` : ""}
+        <dt>Local</dt><dd style="display:flex;align-items:center;gap:8px"><a class="link text mono" data-open="browser">localhost:${esc(site.port)}</a> <button type="button" class="btn sm ghost" data-share-site="${esc(site.name)}" style="margin-left:auto">${icon("share")}Share</button></dd>
         <dt>Path</dt><dd><span class="text selectable" title="${esc(site.path)}">${esc(site.display_path)}</span>
-          <button class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
+          <button type="button" class="btn ghost icon-btn sm" data-copy="${esc(site.path)}" title="Copy path">${icon("copy")}</button></dd>
         <dt>Type</dt><dd>${typeChip(site)}</dd>
         ${django && d.python ? `<dt>Python</dt><dd><span class="text mono" title="${esc(d.python)}">${esc(d.python.replace(state.home, "~"))}</span></dd>` : ""}
         ${site.branch ? `<dt>Branch</dt><dd>${icon("branch")}${esc(site.branch)}</dd>` : ""}
@@ -1288,34 +1379,42 @@ function appOverviewTab(site) {
       ${django ? `
         <h3>${icon("terminal")}manage.py</h3>
         <div class="btn-row">
-          <button class="btn sm" data-manage="migrate">migrate</button>
-          <button class="btn sm" data-manage="makemigrations">makemigrations</button>
-          <button class="btn sm" data-manage="collectstatic --noinput">collectstatic</button>
-          <button class="btn sm" data-manage="check">check</button>
-          <button class="btn sm" data-app-run="app-install">pip install -r requirements.txt</button>
+          <button type="button" class="btn sm" data-manage="migrate">migrate</button>
+          <button type="button" class="btn sm" data-manage="makemigrations">makemigrations</button>
+          <button type="button" class="btn sm" data-manage="collectstatic --noinput">collectstatic</button>
+          <button type="button" class="btn sm" data-manage="check">check</button>
+          <button type="button" class="btn sm" data-app-run="app-install">pip install -r requirements.txt</button>
         </div>
         <form class="artisan-input" data-manage-form>
           <span class="prefix">python manage.py</span>
-          <input name="args" placeholder="startapp blog" spellcheck="false">
+          <input name="args" aria-label="Django manage.py command" placeholder="startapp blog" spellcheck="false" autocorrect="off" autocapitalize="off">
           <button class="btn sm" type="submit">Run</button>
         </form>` : `
-        <h3>${icon("terminal")}Scripts <span class="right muted">${esc(d.package_manager || "")}</span></h3>
+        <h3>${icon("terminal")}Scripts <span class="right muted">${esc(pm)}</span></h3>
         <div class="btn-row">
-          <button class="btn sm" data-app-run="app-install">${esc(d.package_manager || "npm")} install</button>
-          ${scripts.map((n) => `<button class="btn sm" data-script="${esc(n)}" title="${esc((d.scripts || {})[n])}">${esc(n)}</button>`).join("")}
-        </div>`}
+          <button type="button" class="btn sm" data-app-run="app-install">${esc(pm)} install</button>
+          <button type="button" class="btn sm primary" data-npm="run build">${icon("zap")}${esc(pm)} run build</button>
+          ${scripts.filter((n) => n !== "build").map((n) => `<button type="button" class="btn sm" data-script="${esc(n)}" title="${esc((d.scripts || {})[n])}">${esc(n)}</button>`).join("")}
+        </div>
+        <form class="artisan-input" data-npm-form>
+          <span class="prefix">${esc(pm)}</span>
+          <input name="args" aria-label="${esc(pm)} command" placeholder="run build, install axios, audit fix…" spellcheck="false" autocorrect="off" autocapitalize="off">
+          <button class="btn sm" type="submit">Run</button>
+        </form>`}
     </div>
+
+    ${django ? npmCard(site) : ""}
 
     <div class="card danger-zone">
       <h3>${icon("wrench")}Maintenance</h3>
       ${managed() ? `<div class="row-item"><div><b>Repair</b><small>Rewrite the nginx proxy and the .test domain.</small></div>
-        <button class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
+        <button type="button" class="btn sm" data-action="repair">${icon("wrench")}Repair</button></div>
       <div class="row-item"><div><b>HTTPS</b><small>${site.ssl ? "Trusted local certificate is active. Re-issue it if the browser complains." : "Issue a trusted local certificate and serve on https://."}</small></div>
-        <button class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>` : ""}
+        <button type="button" class="btn sm" data-action="secure">${icon("lock")}${site.ssl ? "Renew" : "Secure"}</button></div>` : ""}
       <div class="row-item"><div><b>Unlink</b><small>Stop serving it. Files stay.</small></div>
-        <button class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
+        <button type="button" class="btn sm danger" data-action="unlink">${icon("unlink")}Unlink</button></div>
       <div class="row-item"><div><b>Delete</b><small>Removes the folder and config. Cannot be undone.</small></div>
-        <button class="btn sm danger" data-action="delete">${icon("trash")}Delete</button></div>
+        <button type="button" class="btn sm danger" data-action="delete">${icon("trash")}Delete</button></div>
     </div>`;
 }
 
@@ -1551,16 +1650,38 @@ function onTaskEvent(task, done) {
   renderTasks();
   if (!done) return;
 
-  if (task.status === "success") toast("success", task.title, "Finished successfully");
-  else if (task.status === "error") toast("error", task.title, "Failed — see Activity for details");
+  if (task.status === "success") {
+    toast("success", task.title, "Finished successfully");
+  } else if (task.status === "error") {
+    state.activeTask = task.id;
+    renderTasks();
+    renderTaskOutput();
+    openActivity();
+    toast("error", task.title, "Failed — see Activity output");
+  }
 
   window.Servers?.onTaskDone(task);
   window.dispatchEvent(new CustomEvent("ld:task-done", { detail: task }));
+  const titleLower = (task.title || "").toLowerCase();
+  const isWorkerOrCron = titleLower.includes("worker") || titleLower.includes("scheduler") || titleLower.includes("cron");
+  const isPkgOrDiag = /^(composer|npm|pnpm|yarn|bun)\b/i.test(task.title || "") || titleLower.includes("repair");
   const shouldForce = Boolean(
     task.site &&
     task.site === state.drawer.name &&
-    ((task.title?.includes("Worker") || task.title?.includes("worker") || task.title?.includes("Scheduler") || task.title?.includes("cron")) && state.drawer.tab === "queue")
+    isWorkerOrCron &&
+    state.drawer.tab === "queue"
   );
+  if (task.site && isPkgOrDiag) {
+    const ovCache = _overviewCache.get(task.site);
+    if (ovCache) {
+      ovCache.doctorHtml = "";
+      ovCache.auditHtml = "";
+    }
+    if (task.site === state.drawer.name && state.drawer.tab === "overview") {
+      loadDoctorDiagnostics(task.site, true);
+      loadPackageAudit(task.site, true);
+    }
+  }
   if (task.site) refreshSites(shouldForce);
   if (task.site && task.site === state.drawer.name && state.drawer.tab === "git") {
     setTimeout(() => loadGitTabDetails(task.site), 500);
@@ -2697,10 +2818,49 @@ document.addEventListener("click", async (e) => {
   if (copy) return copyText(copy.dataset.copy);
 
   const docRef = t.closest("[data-doctor-refresh]");
-  if (docRef) return loadDoctorDiagnostics(docRef.dataset.doctorRefresh);
+  if (docRef) return loadDoctorDiagnostics(docRef.dataset.doctorRefresh, true);
 
   const auditRef = t.closest("[data-audit-refresh]");
   if (auditRef) return loadPackageAudit(auditRef.dataset.auditRefresh, true);
+
+  const compUpd = t.closest("[data-composer-update]");
+  if (compUpd) return runAction("composer", { name: compUpd.dataset.composerUpdate || state.drawer.name, args: "update" });
+
+  const npmFix = t.closest("[data-run-npm-fix]");
+  if (npmFix) return runAction("npm", { name: npmFix.dataset.runNpmFix || state.drawer.name, args: "audit fix" });
+
+  const docFix = t.closest("[data-doctor-fix]");
+  if (docFix) {
+    const fixAction = docFix.dataset.fixAction || "artisan";
+    const sName = docFix.dataset.site || state.drawer.name;
+    const fixArgs = docFix.dataset.args || docFix.dataset.cmd || (fixAction === "composer" ? "install" : "migrate");
+    return runAction(fixAction, { name: sName, args: fixArgs });
+  }
+
+  const autoHeal = t.closest("[data-auto-heal]");
+  if (autoHeal) {
+    const sName = autoHeal.dataset.autoHeal || state.drawer.name;
+    autoHeal.disabled = true;
+    try {
+      const res = await LD.call("site_doctor_heal", { name: sName });
+      toast(res.ok ? "success" : "info", "Auto-Heal Complete", `${(res.fixed || []).length} issue(s) resolved`);
+      await loadDoctorDiagnostics(sName, true);
+    } catch (err) {
+      toast("error", "Auto-Heal Failed", err.message);
+    } finally {
+      autoHeal.disabled = false;
+    }
+    return;
+  }
+
+  const evModal = t.closest("[data-open-events-modal]");
+  if (evModal) return openEventsModal(evModal.dataset.openEventsModal || state.drawer.name);
+
+  const cfgModal = t.closest("[data-open-config-modal]");
+  if (cfgModal) return openConfigInspectorModal(cfgModal.dataset.openConfigModal || state.drawer.name);
+
+  const upgModal = t.closest("[data-open-upgrade-modal]");
+  if (upgModal) return openUpgradeAssistantModal(upgModal.dataset.openUpgradeModal || state.drawer.name);
 
   const name = state.drawer.name;
 
@@ -2776,6 +2936,9 @@ document.addEventListener("click", async (e) => {
 
   const composer = t.closest("[data-composer]");
   if (composer) return runAction("composer", { name, args: composer.dataset.composer });
+
+  const npmBtn = t.closest("[data-npm]");
+  if (npmBtn) return runAction("npm", { name, args: npmBtn.dataset.npm });
 
   const service = t.closest("[data-service]");
   if (service) return runAction("service", { unit: service.dataset.unit, op: service.dataset.service }, { show: false });
@@ -2865,9 +3028,31 @@ document.addEventListener("submit", (e) => {
   }
   if (form.matches("[data-artisan-form]")) {
     e.preventDefault();
-    const args = form.elements.args.value.trim().replace(/^(php\s+)?artisan\s+/, "");
+    const raw = form.elements.args.value.trim();
+    if (!raw) return;
+    if (/^composer\s+/i.test(raw)) {
+      runAction("composer", { name: state.drawer.name, args: raw.replace(/^composer\s+/i, "") });
+    } else if (/^(npm|pnpm|yarn|bun)\s+/i.test(raw)) {
+      runAction("npm", { name: state.drawer.name, args: raw });
+    } else {
+      const args = raw.replace(/^(php\s+)?artisan\s+/i, "");
+      if (!args) return;
+      runAction("artisan", { name: state.drawer.name, args });
+    }
+    form.elements.args.value = "";
+  }
+  if (form.matches("[data-composer-form]")) {
+    e.preventDefault();
+    const args = form.elements.args.value.trim().replace(/^composer\s+/i, "");
     if (!args) return;
-    runAction("artisan", { name: state.drawer.name, args });
+    runAction("composer", { name: state.drawer.name, args });
+    form.elements.args.value = "";
+  }
+  if (form.matches("[data-npm-form]")) {
+    e.preventDefault();
+    const args = form.elements.args.value.trim().replace(/^(npm|pnpm|yarn|bun)\s+/i, "");
+    if (!args) return;
+    runAction("npm", { name: state.drawer.name, args });
     form.elements.args.value = "";
   }
   if (form.matches("[data-manage-form]")) {
