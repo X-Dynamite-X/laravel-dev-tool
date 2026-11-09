@@ -52,6 +52,7 @@ const ICONS = {
   "rotate-ccw": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   qrcode: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
+  git: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 15a9 9 0 0 0-9-9H6"/>',
 };
 
 function icon(name, cls = "") {
@@ -215,6 +216,7 @@ function setView(view) {
   if (view === "settings") renderSettings();
   if (view === "servers") window.Servers?.show();
   if (view === "cloudflare") window.Cloudflare?.show();
+  if (view === "github") window.GitHub?.show();
   if (view === "database") window.Database?.show();
 }
 
@@ -3463,7 +3465,7 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
-  if (ctrl && ["1", "2", "3", "4", "5", "6"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "cloudflare", "services", "settings"][+e.key - 1]); }
+  if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "cloudflare", "github", "services", "settings"][+e.key - 1]); }
 });
 
 function initA11yObserver() {
@@ -3654,6 +3656,135 @@ const Demo = {
       case "cf_tunnel_create": return ok({ ok: true, tunnel: { id: "tun-new-1", name: params.name } });
       case "cf_tunnel_token": return ok({ ok: true, token: "eyJhIjoiZGVtbyIsInQiOiJkZW1vLXRva2VuIn0=" });
       case "cf_tunnel_delete": return ok({ ok: true });
+      case "gh_status": return ok({
+        configured: true,
+        username: "demo-dev",
+        account_name: "Demo Developer",
+        avatar_url: "https://avatars.githubusercontent.com/u/583231",
+        email: "dev@example.com",
+        scopes: ["repo", "workflow", "read:org", "admin:public_key"],
+        rate_limit_remaining: 4950,
+        rate_limit_total: 5000,
+        total_accounts: 1
+      });
+      case "gh_accounts": return ok({
+        ok: true,
+        active_id: "demo-dev",
+        accounts: [{
+          account_id: "demo-dev",
+          username: "demo-dev",
+          account_name: "Demo Developer",
+          email: "dev@example.com",
+          token_preview: "ghp_****1234",
+          is_active: true
+        }]
+      });
+      case "gh_verify_token": return ok({
+        valid: true,
+        username: "demo-dev",
+        name: "Demo Developer",
+        avatar_url: "https://avatars.githubusercontent.com/u/583231",
+        email: "dev@example.com",
+        scopes: ["repo", "workflow", "read:org"]
+      });
+      case "gh_save_credentials": return ok({ ok: true });
+      case "gh_disconnect": return ok({ ok: true });
+      case "gh_repos": return ok({
+        ok: true,
+        repos: [
+          {
+            id: 101,
+            name: "laravel-app",
+            full_name: "demo-dev/laravel-app",
+            private: false,
+            html_url: "https://github.com/demo-dev/laravel-app",
+            description: "Modern Laravel web application",
+            fork: false,
+            default_branch: "main",
+            stargazers_count: 14,
+            forks_count: 2,
+            open_issues_count: 3,
+            language: "PHP",
+            updated_at: "2026-11-08T14:20:00Z"
+          },
+          {
+            id: 102,
+            name: "saas-api",
+            full_name: "demo-dev/saas-api",
+            private: true,
+            html_url: "https://github.com/demo-dev/saas-api",
+            description: "Private microservice backend",
+            fork: false,
+            default_branch: "main",
+            stargazers_count: 3,
+            forks_count: 0,
+            open_issues_count: 1,
+            language: "PHP",
+            updated_at: "2026-11-09T18:10:00Z"
+          }
+        ]
+      });
+      case "gh_create_repo": return ok({ ok: true, name: params.name, full_name: `demo-dev/${params.name}`, html_url: `https://github.com/demo-dev/${params.name}` });
+      case "gh_delete_repo": return ok({ ok: true });
+      case "gh_clone_repo": return ok({ ok: true, destination: "/home/user/Sites/" + (params.repo_full_name || "repo").split("/").pop() });
+      case "gh_pulls": return ok({
+        ok: true,
+        pulls: [
+          {
+            id: 201,
+            number: 14,
+            title: "Add Stripe payment webhooks",
+            state: "open",
+            user: "demo-dev",
+            html_url: "https://github.com/demo-dev/laravel-app/pull/14",
+            head: "feature/stripe-webhooks",
+            base: "main",
+            draft: false,
+            created_at: "2026-11-09T10:00:00Z",
+            comments: 2
+          }
+        ]
+      });
+      case "gh_create_pull": return ok({ ok: true, number: 15, title: params.title });
+      case "gh_merge_pull": return ok({ ok: true, merged: true, message: "Pull Request successfully merged" });
+      case "gh_close_pull": return ok({ ok: true });
+      case "gh_issues": return ok({
+        ok: true,
+        issues: [
+          {
+            id: 301,
+            number: 8,
+            title: "Refactor queue worker supervisor configs",
+            state: "open",
+            user: "demo-dev",
+            html_url: "https://github.com/demo-dev/laravel-app/issues/8",
+            labels: ["enhancement"],
+            comments: 1,
+            created_at: "2026-11-07T12:00:00Z"
+          }
+        ]
+      });
+      case "gh_create_issue": return ok({ ok: true, number: 9, title: params.title });
+      case "gh_close_issue": return ok({ ok: true });
+      case "gh_actions": return ok({
+        ok: true,
+        runs: [
+          {
+            id: 401,
+            name: "Tests & Code Style",
+            head_branch: "main",
+            event: "push",
+            status: "completed",
+            conclusion: "success",
+            html_url: "https://github.com/demo-dev/laravel-app/actions/runs/401",
+            created_at: "2026-11-09T18:00:00Z"
+          }
+        ]
+      });
+      case "gh_trigger_workflow": return ok({ ok: true });
+      case "gh_site_git_status": return ok({ ok: true, is_git: true, clean: true, branch: "main", unpushed: 0, remote_url: "https://github.com/demo-dev/laravel-app.git" });
+      case "gh_publish_site": return ok({ ok: true, full_name: `demo-dev/${params.repo_name || "project"}`, html_url: `https://github.com/demo-dev/${params.repo_name || "project"}` });
+      case "gh_link_site": return ok({ ok: true, remote_url: `https://github.com/${params.repo_full_name}.git` });
       case "tests_run": return ok({
         ok: true,
         total: 3,

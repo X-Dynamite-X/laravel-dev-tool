@@ -72,6 +72,8 @@ source "$BASE_DIR/core/TunnelManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/CloudflareManager.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/GitHubManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/ServiceManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/BackupManager.sh"
@@ -109,6 +111,7 @@ Usage:
   laravel-dev reverb <start|stop|restart|status|log> <project>
   laravel-dev tunnel <start|stop|restart|status|list|log|url|token|install> [project] [--mode quick|token] [--token TOKEN]
   laravel-dev cloudflare <status|accounts|switch|remove|auth|logout|zones|dns|purge|dev-mode|security|r2|tunnels> ...
+  laravel-dev github <status|accounts|switch|remove|auth|logout|repos|repo|pr|issues|actions|publish|link> ...
   laravel-dev service <start|stop|restart> <unit>
   laravel-dev service-install <mailpit|redis|meilisearch|minio>
   laravel-dev service-repair <mailpit|meilisearch|minio|all>
@@ -657,6 +660,11 @@ case "$COMMAND" in
   cloudflare|cf)
     shift
     manage_cloudflare "$@"
+    ;;
+
+  github|gh)
+    shift
+    manage_github "$@"
     ;;
 
   service)

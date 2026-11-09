@@ -68,6 +68,18 @@ const Productivity = (() => {
     });
     items.push({
       category: "Navigation",
+      title: "Go to Cloudflare",
+      icon: "cloud",
+      run: () => setView("cloudflare"),
+    });
+    items.push({
+      category: "Navigation",
+      title: "Go to GitHub",
+      icon: "git",
+      run: () => setView("github"),
+    });
+    items.push({
+      category: "Navigation",
       title: "Go to Settings",
       icon: "settings",
       run: () => setView("settings"),

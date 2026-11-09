@@ -25,6 +25,7 @@ from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
 from tasks import TaskRunner
 from vault import VaultManager
 from cloudflare import CloudflareClient
+from github import GitHubClient
 
 NON_EMPTY_RE = re.compile(r"^.+$")
 DUMPS_FORMAT = "tcp://127.0.0.1:9912"  # dumps.DUMPS_PORT
@@ -45,6 +46,7 @@ class Backend:
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
         self.vault = VaultManager(CONFIG_DIR)
         self.cf = CloudflareClient(CONFIG_DIR)
+        self.gh = GitHubClient(CONFIG_DIR)
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
         self._auto_cache = (0.0, [])
@@ -1790,4 +1792,256 @@ class Backend:
         if not tunnel_id:
             return {"ok": False, "error": "Tunnel ID is required"}
         return self.cf.delete_account_tunnel(tunnel_id)
+
+    # ── GitHub Hub (Feature 16) ──────────────────────────────────
+    def api_gh_status(self, _p):
+        return self.gh.get_status()
+
+    def api_gh_accounts(self, _p):
+        return {
+            "ok": True,
+            "accounts": self.gh.list_stored_accounts(),
+            "active_id": self.gh.get_active_account_id(),
+        }
+
+    def api_gh_switch_account(self, p):
+        account_id = str(p.get("account_id") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "Account ID is required"}
+        res = self.gh.switch_account(account_id)
+        if res.get("ok"):
+            res["status"] = self.gh.get_status()
+        return res
+
+    def api_gh_remove_account(self, p):
+        account_id = str(p.get("account_id") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "Account ID is required"}
+        res = self.gh.remove_account(account_id)
+        if res.get("ok"):
+            res["status"] = self.gh.get_status()
+        return res
+
+    def api_gh_verify_token(self, p):
+        token = str(p.get("token") or "").strip()
+        if not token:
+            return {"ok": False, "error": "Token is required"}
+        return self.gh.verify_token(token)
+
+    def api_gh_save_credentials(self, p):
+        token = str(p.get("token") or "").strip()
+        username = str(p.get("username") or "").strip()
+        account_name = str(p.get("account_name") or "").strip()
+        avatar_url = str(p.get("avatar_url") or "").strip()
+        email = str(p.get("email") or "").strip()
+        scopes = p.get("scopes") or []
+        if not token:
+            return {"ok": False, "error": "Token is required"}
+        ok = self.gh.save_credentials(
+            token=token,
+            username=username,
+            account_name=account_name,
+            avatar_url=avatar_url,
+            email=email,
+            scopes=scopes,
+            make_active=True,
+        )
+        return {"ok": ok, "status": self.gh.get_status()}
+
+    def api_gh_disconnect(self, _p):
+        return {"ok": self.gh.clear_credentials()}
+
+    def api_gh_repos(self, p):
+        visibility = str(p.get("visibility") or "all").strip()
+        affiliation = str(p.get("affiliation") or "owner,collaborator,organization_member").strip()
+        sort = str(p.get("sort") or "updated").strip()
+        direction = str(p.get("direction") or "desc").strip()
+        page = int(p.get("page", 1))
+        per_page = int(p.get("per_page", 30))
+        return self.gh.list_repos(
+            visibility=visibility,
+            affiliation=affiliation,
+            sort=sort,
+            direction=direction,
+            page=page,
+            per_page=per_page,
+        )
+
+    def api_gh_create_repo(self, p):
+        name = str(p.get("name") or "").strip()
+        description = str(p.get("description") or "").strip()
+        private = bool(p.get("private", True))
+        auto_init = bool(p.get("auto_init", False))
+        gitignore_template = str(p.get("gitignore_template") or "").strip()
+        license_template = str(p.get("license_template") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Repository name is required"}
+        return self.gh.create_repo(
+            name=name,
+            description=description,
+            private=private,
+            auto_init=auto_init,
+            gitignore_template=gitignore_template,
+            license_template=license_template,
+        )
+
+    def api_gh_delete_repo(self, p):
+        full_name = str(p.get("full_name") or "").strip()
+        if not full_name:
+            return {"ok": False, "error": "Repository full name is required"}
+        return self.gh.delete_repo(full_name)
+
+    def api_gh_clone_repo(self, p):
+        repo_full_name = str(p.get("repo_full_name") or "").strip()
+        target_dir = str(p.get("target_dir") or "").strip()
+        if not repo_full_name:
+            return {"ok": False, "error": "Repository full name is required"}
+        return self.gh.clone_repo(repo_full_name, target_dir)
+
+    def api_gh_branches(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        if not owner or not repo:
+            return {"ok": False, "error": "Owner and repository are required"}
+        return self.gh.list_branches(owner, repo)
+
+    def api_gh_pulls(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        state = str(p.get("state") or "open").strip()
+        page = int(p.get("page", 1))
+        per_page = int(p.get("per_page", 30))
+        if not owner or not repo:
+            return {"ok": False, "error": "Owner and repository are required"}
+        return self.gh.list_pulls(owner, repo, state=state, page=page, per_page=per_page)
+
+    def api_gh_create_pull(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        title = str(p.get("title") or "").strip()
+        head = str(p.get("head") or "").strip()
+        base = str(p.get("base") or "main").strip()
+        body = str(p.get("body") or "").strip()
+        if not owner or not repo or not title or not head:
+            return {"ok": False, "error": "Owner, repo, title, and head branch are required"}
+        return self.gh.create_pull(owner, repo, title, head, base=base, body=body)
+
+    def api_gh_merge_pull(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        pull_number = int(p.get("pull_number", 0))
+        commit_title = str(p.get("commit_title") or "").strip()
+        commit_message = str(p.get("commit_message") or "").strip()
+        merge_method = str(p.get("merge_method") or "merge").strip()
+        if not owner or not repo or not pull_number:
+            return {"ok": False, "error": "Owner, repo, and pull_number are required"}
+        return self.gh.merge_pull(
+            owner, repo, pull_number,
+            commit_title=commit_title,
+            commit_message=commit_message,
+            merge_method=merge_method,
+        )
+
+    def api_gh_close_pull(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        pull_number = int(p.get("pull_number", 0))
+        if not owner or not repo or not pull_number:
+            return {"ok": False, "error": "Owner, repo, and pull_number are required"}
+        return self.gh.close_pull(owner, repo, pull_number)
+
+    def api_gh_issues(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        state = str(p.get("state") or "open").strip()
+        page = int(p.get("page", 1))
+        per_page = int(p.get("per_page", 30))
+        if not owner or not repo:
+            return {"ok": False, "error": "Owner and repository are required"}
+        return self.gh.list_issues(owner, repo, state=state, page=page, per_page=per_page)
+
+    def api_gh_create_issue(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        title = str(p.get("title") or "").strip()
+        body = str(p.get("body") or "").strip()
+        labels = p.get("labels")
+        assignees = p.get("assignees")
+        if not owner or not repo or not title:
+            return {"ok": False, "error": "Owner, repo, and issue title are required"}
+        return self.gh.create_issue(owner, repo, title, body=body, labels=labels, assignees=assignees)
+
+    def api_gh_close_issue(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        issue_number = int(p.get("issue_number", 0))
+        state = str(p.get("state") or "closed").strip()
+        state_reason = str(p.get("state_reason") or "completed").strip()
+        if not owner or not repo or not issue_number:
+            return {"ok": False, "error": "Owner, repo, and issue_number are required"}
+        return self.gh.close_issue(owner, repo, issue_number, state=state, state_reason=state_reason)
+
+    def api_gh_actions(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        branch = str(p.get("branch") or "").strip()
+        event = str(p.get("event") or "").strip()
+        status = str(p.get("status") or "").strip()
+        page = int(p.get("page", 1))
+        per_page = int(p.get("per_page", 30))
+        if not owner or not repo:
+            return {"ok": False, "error": "Owner and repository are required"}
+        return self.gh.list_workflow_runs(
+            owner, repo,
+            branch=branch,
+            event=event,
+            status=status,
+            page=page,
+            per_page=per_page,
+        )
+
+    def api_gh_trigger_workflow(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        workflow_id = str(p.get("workflow_id") or "").strip()
+        ref = str(p.get("ref") or "main").strip()
+        inputs = p.get("inputs")
+        if not owner or not repo or not workflow_id:
+            return {"ok": False, "error": "Owner, repo, and workflow_id are required"}
+        return self.gh.trigger_workflow(owner, repo, workflow_id, ref=ref, inputs=inputs)
+
+    def api_gh_site_git_status(self, p):
+        site = str(p.get("site") or "").strip()
+        if not site:
+            return {"ok": False, "error": "Site name or path is required"}
+        return self.gh.get_site_git_status(site)
+
+    def api_gh_publish_site(self, p):
+        site = str(p.get("site") or "").strip()
+        repo_name = str(p.get("repo_name") or "").strip()
+        private = bool(p.get("private", True))
+        description = str(p.get("description") or "").strip()
+        if not site:
+            return {"ok": False, "error": "Site name or path is required"}
+        return self.gh.publish_site(site, repo_name=repo_name, private=private, description=description)
+
+    def api_gh_link_site(self, p):
+        site = str(p.get("site") or "").strip()
+        repo_full_name = str(p.get("repo_full_name") or "").strip()
+        if not site or not repo_full_name:
+            return {"ok": False, "error": "Site name and repo_full_name are required"}
+        return self.gh.link_site(site, repo_full_name)
+
+    def api_gh_ssh_keys(self, _p):
+        return self.gh.list_ssh_keys()
+
+    def api_gh_add_deploy_key(self, p):
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        title = str(p.get("title") or "").strip()
+        key = str(p.get("key") or "").strip()
+        read_only = bool(p.get("read_only", True))
+        if not owner or not repo or not title or not key:
+            return {"ok": False, "error": "Owner, repo, title, and SSH key are required"}
+        return self.gh.add_deploy_key(owner, repo, title, key, read_only=read_only)
 
