@@ -15,6 +15,8 @@ const Servers = (() => {
     files: { path: "", entries: [], hidden: false, loading: false, error: "" },
     site: null, // remote site open in the drawer
     siteTab: "actions",
+    provisionStatus: null,
+    releases: null,
     loaded: false,
   };
   let logTimer = null;
@@ -100,6 +102,10 @@ const Servers = (() => {
       S.infoError = "";
       const entry = server();
       if (entry) entry.connected = true;
+      try {
+        const pStatus = await LD.call("forge_provision_status", { server: id });
+        if (S.current === id) S.provisionStatus = pStatus.status;
+      } catch {}
       if (S.tab === "sites" && !S.sites) loadSites();
       if (S.tab === "files" && !S.files.path) loadFiles(info.home || "~");
     } catch (err) {
@@ -318,6 +324,21 @@ const Servers = (() => {
     const load = (i.load || "").split(" ");
     const cpuPct = i.cpus ? Math.min(100, Math.round((parseFloat(load[0]) / Number(i.cpus)) * 100)) : 0;
     const sudoLabel = { root: "Logged in as root", nopasswd: "Passwordless sudo", password: i.sudo_cached ? "Sudo unlocked" : "Sudo asks for a password" }[i.sudo];
+    const provisionBanner = S.provisionStatus ? `
+      <div class="card" style="border-left:4px solid var(--ok);margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;padding:12px 16px;">
+        <div><strong>${icon("check")} ${t("srv_provisioned_title", "Server Provisioned (Forge Mode)")}</strong>
+          <span class="muted" style="margin-inline-start:8px">${t("srv_provisioned_at", "Provisioned on")} ${esc(S.provisionStatus.provisioned_at?.split("T")[0] || "")}</span>
+        </div>
+        <span class="chip ok">${icon("check")} Ready</span>
+      </div>` : `
+      <div class="card" style="border:1px dashed var(--accent);margin-bottom:16px;padding:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+        <div>
+          <h3 style="margin:0 0 4px 0;display:flex;align-items:center;gap:8px;">${icon("zap")} ${t("srv_provision_cta", "Provision this server (Forge Mode)")}</h3>
+          <p class="muted" style="margin:0;font-size:13px">${t("srv_provision_desc", "Automate server setup with 1-click: Nginx, PHP 8.3 & 8.4, MySQL/MariaDB, Redis, Supervisor, Node LTS, Composer, and UFW firewall.")}</p>
+        </div>
+        <button class="btn primary sm" data-forge-provision>${icon("play")} ${t("srv_provision_btn", "Provision Server")}</button>
+      </div>`;
+
     return `
       <div class="stat-grid">
         <div class="card stat">
@@ -334,6 +355,8 @@ const Servers = (() => {
           <div class="stat-detail" style="margin-top:auto">${esc(i.hostname || "")}</div>
         </div>
       </div>
+
+      ${provisionBanner}
 
       <div class="two-col">
         <div class="card">
@@ -368,8 +391,15 @@ const Servers = (() => {
   function sitesTab() {
     if (!S.sites) return `<div class="connecting"><span class="status-icon running"></span>Looking for sites (nginx, pm2, /var/www, home folders)…</div>`;
     if (S.sites.error) return `<div class="card error-card"><h3>${icon("alert")}Couldn't scan sites</h3><p class="muted">${esc(S.sites.error)}</p></div>`;
-    if (!S.sites.length) return `<div class="empty"><div class="empty-icon">${icon("globe")}</div><h2>No sites found</h2><p>Laravel, Next.js, Nuxt and Django projects are discovered from nginx configs, pm2 processes and folders under /var/www, /srv and home directories.</p><button class="btn" data-srv-tab="files">${icon("folder")}Browse files</button></div>`;
-    return `<div class="site-list">${S.sites.map((site, idx) => {
+
+    const toolbar = `
+      <div class="sites-toolbar" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+        <span class="muted">${(S.sites && S.sites.length) ? `${S.sites.length} ${t("srv_sites_found", "site(s) found")}` : ""}</span>
+        <button class="btn primary sm" data-forge-new-site>${icon("plus")} ${t("srv_new_remote_site", "New Site (Forge)")}</button>
+      </div>`;
+
+    if (!S.sites.length) return `${toolbar}<div class="empty"><div class="empty-icon">${icon("globe")}</div><h2>No sites found</h2><p>Laravel, Next.js, Nuxt and Django projects are discovered from nginx configs, pm2 processes and folders under /var/www, /srv and home directories.</p><button class="btn" data-srv-tab="files">${icon("folder")}Browse files</button></div>`;
+    return `${toolbar}<div class="site-list">${S.sites.map((site, idx) => {
       const chips = [];
       if (site.down) chips.push(`<span class="chip warn">Maintenance</span>`);
       if (site.type && site.type !== "laravel") chips.push(typeChip(site));
@@ -452,6 +482,21 @@ const Servers = (() => {
   function renderSite() {
     const site = S.site;
     clearInterval(logTimer);
+    const laravel = (site.type || "laravel") === "laravel";
+    const tabs = laravel
+      ? ["actions", "deployments", "workers", "cron", "ssl", "database", "env", "logs"]
+      : ["actions", "env", "logs"];
+    const tabLabels = {
+      actions: t("srv_actions", "Actions"),
+      deployments: t("srv_deployments", "Deployments"),
+      workers: t("srv_workers", "Workers"),
+      cron: t("srv_cron", "Cron"),
+      ssl: t("srv_ssl", "SSL"),
+      database: t("srv_database", "Database"),
+      env: t("srv_env", "Environment"),
+      logs: t("srv_logs", "Logs"),
+    };
+
     const el = $("#site-drawer");
     el.innerHTML = `
       <div class="drawer-header">
@@ -470,13 +515,13 @@ const Servers = (() => {
           <button class="quick-action" data-rsite-tab="env">${icon("env")}Variables</button>
           <button class="quick-action" data-rsa="database">${icon("database")}Database</button>
         </div>
-        <div class="tabs">
-          ${["actions", "env", "logs"].map((t) => `<button class="tab ${t === S.siteTab ? "active" : ""}" data-rsite-tab="${t}">${{ actions: "Actions", env: "Environment", logs: "Logs" }[t]}</button>`).join("")}
+        <div class="tabs" style="overflow-x:auto;white-space:nowrap;">
+          ${tabs.map((tKey) => `<button class="tab ${tKey === S.siteTab ? "active" : ""}" data-rsite-tab="${tKey}">${tabLabels[tKey] || tKey}</button>`).join("")}
         </div>
         <div id="rsite-tab"></div>
       </div>`;
 
-    el.classList.toggle("wide", S.siteTab === "env");
+    el.classList.toggle("wide", S.siteTab === "env" || S.siteTab === "deployments");
     const pane = $("#rsite-tab", el);
     if (S.siteTab === "env") {
       const laravelSite = (site.type || "laravel") === "laravel";
@@ -498,7 +543,104 @@ const Servers = (() => {
       logTimer = setInterval(() => loadLog(false), 5000);
       return;
     }
-    const laravel = (site.type || "laravel") === "laravel";
+    if (S.siteTab === "deployments") {
+      pane.innerHTML = `<div class="connecting"><span class="status-icon running"></span>${t("srv_loading_releases", "Loading releases…")}</div>`;
+      LD.call("forge_list_releases", { server: S.current, path: site.path }).then((res) => {
+        if (S.siteTab !== "deployments") return;
+        const rels = res.releases || [];
+        const cur = res.current || "";
+        pane.innerHTML = `
+          <div class="card">
+            <h3>${icon("rocket")} ${t("srv_atomic_deploy_title", "Zero-Downtime Deployment")}</h3>
+            <p class="muted" style="margin-top:0">${t("srv_atomic_deploy_desc", "Clones the release in isolation, builds assets, runs migrations, clears opcache, and flips symlink atomically.")}</p>
+            <div style="display:grid;grid-template-columns:1fr 120px auto;gap:8px;align-items:end;margin-top:12px;">
+              <label class="field" style="margin:0;"><span>${t("srv_repo_label", "Git Repository URL")}</span><input id="fd-repo" class="input sm" placeholder="git@github.com:owner/repo.git" spellcheck="false" value="${esc(site.repo || "")}"></label>
+              <label class="field" style="margin:0;"><span>${t("srv_branch_label", "Branch")}</span><input id="fd-branch" class="input sm" value="${esc(site.branch || "main")}" spellcheck="false"></label>
+              <button class="btn primary sm" data-forge-do-deploy>${icon("rocket")} ${t("srv_deploy_btn", "Deploy Now")}</button>
+            </div>
+          </div>
+          <div class="card" style="margin-top:16px;">
+            <h3>${icon("history")} ${t("srv_rollback_title", "Release History & Rollback")}</h3>
+            ${cur ? `<div style="margin-bottom:12px;">${t("srv_active_release", "Active Release")}: <span class="chip ok">${esc(cur)}</span></div>` : ""}
+            ${rels.length ? `
+              <table class="files" style="width:100%;">
+                <thead><tr><th>Release ID</th><th>Date</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody>
+                  ${rels.map((r) => `
+                    <tr>
+                      <td class="mono font-semibold">${esc(r.id)}</td>
+                      <td class="muted">${fmtDate(r.timestamp)}</td>
+                      <td>${r.active ? `<span class="chip ok">Current</span>` : `<span class="chip">Stored</span>`}</td>
+                      <td>${r.active ? "—" : `<button class="btn sm ghost" data-forge-do-rollback="${esc(r.id)}">${icon("refresh")} ${t("srv_rollback_btn", "Rollback")}</button>`}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>` : `<p class="muted">No atomic releases detected yet. Use Deploy Now to create the first release.</p>`}
+          </div>`;
+      }).catch((err) => {
+        pane.innerHTML = `<div class="card error-card"><p>${esc(err.message)}</p></div>`;
+      });
+      return;
+    }
+    if (S.siteTab === "workers") {
+      pane.innerHTML = `
+        <div class="card">
+          <h3>${icon("cpu")} ${t("srv_worker_title", "Background Queue Workers (Supervisor)")}</h3>
+          <p class="muted" style="margin-top:0">${t("srv_worker_desc", "Manages persistent queue workers using Supervisor running under the web user.")}</p>
+          <div style="display:grid;grid-template-columns:1fr 120px auto;gap:8px;align-items:end;margin-top:12px;">
+            <label class="field" style="margin:0;"><span>${t("srv_worker_queue", "Queue Name(s)")}</span><input id="fw-queue" class="input sm" value="default" spellcheck="false"></label>
+            <label class="field" style="margin:0;"><span>${t("srv_worker_procs", "Number of Processes")}</span><input id="fw-procs" class="input sm" type="number" min="1" max="16" value="1"></label>
+            <button class="btn primary sm" data-forge-save-worker>${icon("play")} ${t("srv_worker_save_btn", "Save & Start Worker")}</button>
+          </div>
+        </div>`;
+      return;
+    }
+    if (S.siteTab === "cron") {
+      pane.innerHTML = `
+        <div class="card">
+          <h3>${icon("clock")} ${t("srv_cron_title", "Laravel Scheduler (Cron)")}</h3>
+          <p class="muted" style="margin-top:0">${t("srv_cron_desc", "Executes the Laravel scheduled console commands every minute.")}</p>
+          <pre class="log-view" style="height:auto;min-height:0;padding:8px 12px;margin:12px 0;">* * * * * cd ${esc(site.path)}/current && php artisan schedule:run >> /dev/null 2>&1</pre>
+          <div class="btn-row">
+            <button class="btn primary sm" data-forge-cron="enable">${icon("play")} ${t("srv_cron_enable_btn", "Enable Scheduler")}</button>
+            <button class="btn sm danger" data-forge-cron="disable">${icon("stop")} ${t("srv_cron_disable_btn", "Disable Scheduler")}</button>
+          </div>
+        </div>`;
+      return;
+    }
+    if (S.siteTab === "ssl") {
+      pane.innerHTML = `
+        <div class="card">
+          <h3>${icon("shield")} ${t("srv_ssl_title", "Automated SSL Certificate (Let's Encrypt)")}</h3>
+          <p class="muted" style="margin-top:0">${t("srv_ssl_desc", "Obtains and renews free SSL certificates via Certbot for Nginx.")}</p>
+          <div style="margin:12px 0;">
+            <span class="muted">Domain:</span> <strong>${esc(site.domains[0] || site.name)}</strong>
+            ${site.ssl ? `<span class="chip ok" style="margin-inline-start:8px">${icon("check")} SSL Active</span>` : `<span class="chip warn" style="margin-inline-start:8px">HTTP Only</span>`}
+          </div>
+          <div style="display:flex;gap:8px;align-items:end;margin-top:12px;">
+            <label class="field" style="margin:0;flex:1;"><span>${t("srv_ssl_email", "Contact Email")}</span><input id="fssl-email" class="input sm" type="email" placeholder="admin@example.com"></label>
+            <button class="btn primary sm" data-forge-issue-ssl>${icon("shield")} ${t("srv_ssl_issue_btn", "Issue Certificate")}</button>
+          </div>
+        </div>`;
+      return;
+    }
+    if (S.siteTab === "database") {
+      const localSites = (state.sites || []).map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+      pane.innerHTML = `
+        <div class="card">
+          <h3>${icon("database")} ${t("srv_db_pull_title", "Pull Production Database to Local")}</h3>
+          <p class="muted" style="margin-top:0">${t("srv_db_pull_desc", "Dumps the remote database via SSH and imports it directly into your local development database.")}</p>
+          <div class="notice" style="margin:12px 0;">${icon("shield")} <span>${t("srv_db_safety_notice", "Safety First: A complete local database snapshot will be created automatically before importing.")}</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px;">
+            <label class="field"><span>${t("srv_db_target_local", "Local Target Site")}</span><select id="fdb-local-site" class="input sm">${localSites}</select></label>
+            <label class="field"><span>${t("srv_db_exclude", "Exclude Tables")}</span><input id="fdb-exclude" class="input sm" value="sessions,jobs,telescope_entries"></label>
+          </div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="btn primary sm" data-forge-pull-db>${icon("download")} ${t("srv_db_pull_btn", "Pull Database Now")}</button>
+          </div>
+        </div>`;
+      return;
+    }
     const django = site.type === "django";
     const commands = laravel ? `
           <button class="btn sm" data-rsa="pull">${icon("download")}git pull</button>
@@ -629,6 +771,115 @@ const Servers = (() => {
     });
   }
 
+  /* ── forge remote site modal ─────────────────────────── */
+  async function forgeSiteModal() {
+    let ghRepos = [];
+    let cfZones = [];
+    try {
+      const g = await LD.call("gh_list_repos", {});
+      if (g && g.repos) ghRepos = g.repos;
+    } catch {}
+    try {
+      const c = await LD.call("cf_list_zones", {});
+      if (c && c.zones) cfZones = c.zones;
+    } catch {}
+
+    const repoOptions = `<option value="">— Manual URL —</option>` + ghRepos.map((r) => `<option value="${esc(r.clone_url || r.html_url)}">${esc(r.full_name)}</option>`).join("");
+    const zoneOptions = `<option value="">— None (Manage DNS elsewhere) —</option>` + cfZones.map((z) => `<option value="${esc(z.id)}">${esc(z.name)}</option>`).join("");
+
+    openModal(`
+      <form class="modal" id="forge-site-form" novalidate>
+        <div class="modal-header">
+          <h2>${icon("zap")} ${t("srv_create_site_title", "Create Remote Site")}</h2>
+          <p>${t("srv_provision_desc", "Creates /var/www/<domain> isolated atomic releases, Nginx vhost, and database.")}</p>
+        </div>
+        <div class="modal-body">
+          <div class="grid-2">
+            <label class="field"><span>${t("srv_domain_label", "Domain Name")}</span><input name="domain" placeholder="app.example.com" required spellcheck="false"></label>
+            <label class="field"><span>${t("srv_php_label", "PHP Version")}</span>
+              <select name="php" class="input sm">
+                <option value="8.3" selected>PHP 8.3</option>
+                <option value="8.4">PHP 8.4</option>
+                <option value="8.2">PHP 8.2</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field"><span>${t("srv_db_engine_label", "Database Engine")}</span>
+              <select name="db_engine" class="input sm">
+                <option value="mysql" selected>MySQL / MariaDB</option>
+                <option value="pgsql">PostgreSQL</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label class="field"><span>${t("srv_db_name_label", "Database Name (Optional)")}</span><input name="db_name" placeholder="Leave blank to auto-name" spellcheck="false"></label>
+          </div>
+          <label class="field"><span>${t("srv_repo_label", "Git Repository URL")}</span>
+            <div style="display:flex;gap:8px;">
+              <select id="fs-repo-picker" class="input sm" style="width:200px;">${repoOptions}</select>
+              <input name="repo_url" placeholder="git@github.com:owner/repo.git" style="flex:1;" spellcheck="false">
+            </div>
+          </label>
+          <div class="grid-2">
+            <label class="field"><span>${t("srv_branch_label", "Branch")}</span><input name="branch" value="main" spellcheck="false"></label>
+            <label class="field"><span>${t("srv_cf_zone_label", "Cloudflare DNS Zone")}</span><select name="cf_zone" class="input sm">${zoneOptions}</select></label>
+          </div>
+          <label class="checkbox" style="margin-top:8px;">
+            <input type="checkbox" name="cf_proxied" checked>
+            <span>${t("srv_cf_proxied", "Cloudflare Proxy (CDN + DDoS)")}</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>${t("cancel", "Cancel")}</button>
+          <button type="submit" class="btn primary">${icon("plus")} ${t("srv_create_site_btn", "Create Site")}</button>
+        </div>
+      </form>`, (root) => {
+      const form = $("#forge-site-form", root);
+      $("[data-dismiss]", form).addEventListener("click", closeModal);
+      $("#fs-repo-picker", form).addEventListener("change", (e) => {
+        if (e.target.value) form.elements.repo_url.value = e.target.value;
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = form.elements;
+        const domain = f.domain.value.trim();
+        if (!domain) return toast("error", "Domain required", "Please enter a valid domain name.");
+        const php = f.php.value;
+        const db_engine = f.db_engine.value;
+        const db_name = f.db_name.value.trim();
+        const repo_url = f.repo_url.value.trim();
+        const branch = f.branch.value.trim() || "main";
+        const cf_zone = f.cf_zone.value;
+        const cf_proxied = f.cf_proxied.checked;
+
+        closeModal();
+
+        // 1. Cloudflare DNS setup if zone selected
+        if (cf_zone) {
+          try {
+            toast("success", "Creating Cloudflare DNS record…");
+            await LD.call("forge_dns_setup", { zone_id: cf_zone, domain, server_ip: server().host, proxied: cf_proxied });
+          } catch (err) {
+            toast("error", "Cloudflare DNS failed", err.message);
+          }
+        }
+
+        // 2. Deploy key on server and GitHub if repo is provided
+        if (repo_url) {
+          try {
+            const m = repo_url.match(/[:/]([^/]+\/[^/.]+)(\.git)?$/);
+            const ghRepo = m ? m[1] : "";
+            await LD.call("forge_deploy_key", { server: S.current, domain, github_repo: ghRepo });
+          } catch {}
+        }
+
+        // 3. Create site task
+        await runRemote("forge-site-create", { domain, php, db_engine, db_name, repo_url, branch });
+        loadSites();
+      });
+    });
+  }
+
   /* ── events ───────────────────────────────────────────── */
   document.addEventListener("click", async (e) => {
     const t = e.target;
@@ -636,6 +887,66 @@ const Servers = (() => {
     let el;
 
     if (d("[data-srv-add]")) return serverModal();
+    if (d("[data-forge-provision]")) {
+      if (!(await confirmModal({
+        title: window.t("srv_provision_cta", "Provision this server (Forge Mode)"),
+        confirm: window.t("srv_provision_btn", "Provision Server"),
+        message: window.t("srv_provision_confirm", "Are you sure you want to provision this server? This will install system packages, web servers, databases, and configure UFW firewall rules.")
+      }))) return;
+      return runRemote("forge-provision", {});
+    }
+    if (d("[data-forge-new-site]")) return forgeSiteModal();
+    if (d("[data-forge-do-deploy]")) {
+      const repo = $("#fd-repo")?.value?.trim() || "";
+      const branch = $("#fd-branch")?.value?.trim() || "main";
+      if (!repo) return toast("error", "Repository required", "Enter a Git repository URL to deploy.");
+      return runRemote("forge-deploy", { path: S.site.path, repo_url: repo, branch, php: S.site.php || "8.3" });
+    }
+    if ((el = d("[data-forge-do-rollback]"))) {
+      const rel = el.dataset.forgeDoRollback;
+      if (!(await confirmModal({
+        title: window.t("srv_rollback_title", "Rollback Release"),
+        confirm: window.t("srv_rollback_btn", "Rollback"),
+        message: `Rollback ${esc(S.site.name)} to release <b>${esc(rel)}</b>?`
+      }))) return;
+      return runRemote("forge-rollback", { path: S.site.path, release: rel, php: S.site.php || "8.3" });
+    }
+    if (d("[data-forge-save-worker]")) {
+      const queue = $("#fw-queue")?.value?.trim() || "default";
+      const numprocs = +$("#fw-procs")?.value || 1;
+      return runRemote("forge-worker", { path: S.site.path, queue, numprocs, php: S.site.php || "8.3" });
+    }
+    if ((el = d("[data-forge-cron]"))) {
+      return runRemote("forge-cron", { path: S.site.path, php: S.site.php || "8.3", op: el.dataset.forgeCron });
+    }
+    if (d("[data-forge-issue-ssl]")) {
+      const email = $("#fssl-email")?.value?.trim() || "";
+      const domain = S.site.domains[0] || S.site.name;
+      return runRemote("forge-ssl", { domain, email });
+    }
+    if (d("[data-forge-pull-db]")) {
+      const localSite = $("#fdb-local-site")?.value || "";
+      const exclude = $("#fdb-exclude")?.value?.trim() || "sessions,jobs,telescope_entries";
+      if (!localSite) return toast("error", "Local site required", "Select a local target site to receive the database.");
+      if (!(await confirmModal({
+        title: window.t("srv_db_pull_title", "Pull Production Database to Local"),
+        confirm: window.t("srv_db_pull_btn", "Pull Database Now"),
+        danger: true,
+        message: `This will dump the remote database from <b>${esc(S.site.name)}</b> and import it into your local project <b>${esc(localSite)}</b>.<br><br><b>A local backup snapshot will be created automatically before importing.</b>`
+      }))) return;
+      try {
+        toast("success", "Pulling remote database… (creating snapshot first)");
+        const res = await LD.call("forge_db_pull", { server: S.current, path: S.site.path, local_site: localSite, exclude });
+        if (res.ok) {
+          toast("success", "Database imported", res.message);
+        } else {
+          toast("error", "Database pull failed", res.error);
+        }
+      } catch (err) {
+        toast("error", "Database pull failed", err.message);
+      }
+      return;
+    }
     if ((el = d("[data-srv-import]"))) return serverModal({ name: el.dataset.srvImport, host: el.dataset.srvImport });
     if (d("[data-srv-reload]")) { await loadList(); return render(); }
     if ((el = d("[data-srv-terminal]"))) { e.stopPropagation(); return api("server_terminal", { id: el.dataset.srvTerminal }); }

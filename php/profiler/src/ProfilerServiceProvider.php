@@ -97,10 +97,35 @@ class ProfilerServiceProvider extends ServiceProvider
             });
         } catch (\Throwable $e) {}
 
+        // 6b. Capture dump() output for the Studio Bar, still printing it as usual
+        if (StudioBar::enabled() && class_exists(\Symfony\Component\VarDumper\VarDumper::class)) {
+            try {
+                $previous = null;
+                $previous = \Symfony\Component\VarDumper\VarDumper::setHandler(function ($var, ?string $label = null) use (&$previous) {
+                    Collector::addDump($var, $label);
+                    if ($previous) {
+                        $previous($var, $label);
+                        return;
+                    }
+                    $cloner = new \Symfony\Component\VarDumper\Cloner\VarCloner();
+                    $dumper = \in_array(\PHP_SAPI, ['cli', 'phpdbg'], true)
+                        ? new \Symfony\Component\VarDumper\Dumper\CliDumper()
+                        : new \Symfony\Component\VarDumper\Dumper\HtmlDumper();
+                    $dumper->dump($cloner->cloneVar($var));
+                });
+            } catch (\Throwable $e) {}
+        }
+
         // 7. Response (status, headers, body preview) for the inspector
         try {
             Event::listen('Illuminate\Foundation\Http\Events\RequestHandled', function ($event) {
                 Collector::setResponse($event->response);
+                if (isset($event->request)) {
+                    Collector::captureWebhook($event->request, $event->response);
+                }
+                if (StudioBar::enabled()) {
+                    StudioBar::inject($event->response);
+                }
             });
         } catch (\Throwable $e) {}
 

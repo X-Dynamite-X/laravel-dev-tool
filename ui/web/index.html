@@ -88,6 +88,7 @@
         </header>
         <div class="view-body">
           <div class="service-grid" id="service-grid"></div>
+          <div id="custom-instances-card" style="margin-top:20px;margin-bottom:20px"></div>
           <h2 class="section-title" id="php-section-title" data-i18n="php_versions">PHP versions</h2>
           <div class="php-list" id="php-list"></div>
         </div>
@@ -171,6 +172,25 @@
 
             <div class="card" id="vault-settings-card"></div>
 
+            <div class="card" id="cli-shim-settings-card">
+              <div id="cli-shim-card-body">
+                <p class="muted sm" style="margin:0">Loading CLI shim status…</p>
+              </div>
+            </div>
+
+            <div class="card" id="ai-settings-card"></div>
+
+            <div class="card" id="mcp-settings-card"></div>
+
+            <div class="card" id="dns-park-settings-card">
+              <div id="dns-card-body" style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border)">
+                <p class="muted sm" style="margin:0">Loading DNS status…</p>
+              </div>
+              <div id="park-card-body">
+                <p class="muted sm" style="margin:0">Loading Parked sites status…</p>
+              </div>
+            </div>
+
             <div class="card" id="updates-settings-card">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                 <h3 style="margin:0"><span data-icon="refresh"></span>Software Updates</h3>
@@ -249,5 +269,6 @@
   <script src="cloudflare.js"></script>
   <script src="github.js"></script>
   <script src="productivity.js"></script>
+  <script src="diff_viewer.js"></script>
 </body>
 </html>

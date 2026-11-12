@@ -55,6 +55,18 @@ It also runs **Next.js, Nuxt, Vite, Node and Django** projects next to your Lara
 - **Local HTTPS** with `mkcert`, sharing over Wi-Fi with a QR code, and public tunnels through Cloudflare.
 - **Command palette** (`Ctrl+K`), an encrypted credential vault, and an Arabic interface with
   right-to-left layout.
+- **Model Context Protocol (MCP) Server.** Standard JSON-RPC 2.0 stdio server (`laravel-dev mcp`)
+  exposing projects, routes, models, logs, diagnostics, and artisan to Cursor, Claude Desktop, and agents.
+- **AI Assistant & Auto-Healer.** Intelligent diagnosis and unified diff code repair via Ollama,
+  OpenAI, Gemini, or Anthropic with one-click change application and `.ldbak` backup restoration.
+- **Git Workspaces (Worktrees).** Run parallel branch-specific isolated virtual hosts without switching
+  branches in your primary working directory.
+- **Team Configuration (`herd.yml`).** Standardize PHP, Node, and services across teams with automatic
+  divergence detection and one-click environment synchronization.
+- **Multi-Instance Custom Services.** Spin up and run isolated instances of Redis, MySQL, or PostgreSQL
+  on dedicated custom ports.
+- **Interactive Profiler Bar & Xdebug JIT.** In-browser floating StudioBar with live query summaries and
+  instant Xdebug JIT trigger cookies.
 
 ---
 

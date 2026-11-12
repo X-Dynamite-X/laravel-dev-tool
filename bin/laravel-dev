@@ -50,6 +50,8 @@ source "$BASE_DIR/core/AuthManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/RegistryManager.sh"
 # shellcheck source=/dev/null
+source "$BASE_DIR/core/ServiceManager.sh"
+# shellcheck source=/dev/null
 source "$BASE_DIR/core/ProjectManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/NginxManager.sh"
@@ -74,16 +76,30 @@ source "$BASE_DIR/core/CloudflareManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/GitHubManager.sh"
 # shellcheck source=/dev/null
-source "$BASE_DIR/core/ServiceManager.sh"
-# shellcheck source=/dev/null
 source "$BASE_DIR/core/BackupManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/NodeManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/ShimManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/DnsManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/ParkManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/OctaneManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/TeamManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/WorkspaceManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/DebugSessionManager.sh"
 
 load_config
 
 usage() {
   cat <<USAGE
 Usage:
-  laravel-dev create <project> <php-version> [domain] [--worker]
+  laravel-dev create <project> <php-version> [domain] [starter] [db] [pest] [addons] [--worker]
   laravel-dev link <project> <path> [php-version] [domain] [--worker]
   laravel-dev unlink <project>
   laravel-dev link-app <project> <path> [next|nuxt|vite|node|django] [port] [domain]
@@ -113,8 +129,18 @@ Usage:
   laravel-dev cloudflare <status|accounts|switch|remove|auth|logout|zones|dns|purge|dev-mode|security|r2|tunnels> ...
   laravel-dev github <status|accounts|switch|remove|auth|logout|repos|repo|pr|issues|actions|publish|link> ...
   laravel-dev service <start|stop|restart> <unit>
-  laravel-dev service-install <mailpit|redis|meilisearch|minio>
-  laravel-dev service-repair <mailpit|meilisearch|minio|all>
+  laravel-dev service-install <mailpit|redis|meilisearch|minio|postgresql>
+  laravel-dev service-repair <mailpit|meilisearch|minio|postgresql|all>
+  laravel-dev dns <enable|disable|status>
+  laravel-dev park <enable|disable|status>
+  laravel-dev octane <enable|disable|reload|restart|logs|status> <project> [server] [workers] [--watch]
+  laravel-dev team <inspect|apply|export> <project> [filename]
+  laravel-dev workspace <list|create|delete> <project> [branch] [source-branch]
+  laravel-dev instance <list|create|start|stop|delete> [redis|mysql|postgresql] [name] [port]
+  laravel-dev debug <project> [artisan] <command...>
+  laravel-dev debug-session <on|off|status> <project> [minutes]
+  laravel-dev php-jit <version>
+  laravel-dev mcp
   laravel-dev list
   laravel-dev php-versions
   laravel-dev php-fpm-services
@@ -159,11 +185,12 @@ open_desktop_app() {
 
 case "$COMMAND" in
   create)
-    # $3 is the PHP version; $4 is domain; $5 is starter; $6 is db; $7 is pest
+    # $3 is the PHP version; $4 is domain; $5 is starter; $6 is db; $7 is pest; $8 is addons
     CUSTOM_DOMAIN="${ARG3:-}"
     STARTER="${5:-none}"
     DB_ENGINE="${6:-sqlite}"
     PEST_FLAG="${7:-0}"
+    ADDONS="${8:-}"
     if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
       usage
       exit 1
@@ -173,8 +200,10 @@ case "$COMMAND" in
     validate_php_version "$PHP_VERSION"
     require_system_access
 
-    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN" "$STARTER" "$DB_ENGINE" "$PEST_FLAG"
-    if [[ "$DB_ENGINE" != "sqlite" ]]; then
+    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN" "$STARTER" "$DB_ENGINE" "$PEST_FLAG" "$ADDONS"
+    if [[ "$DB_ENGINE" == "pgsql" || "$DB_ENGINE" == "postgresql" ]]; then
+      create_pgsql_database "$PROJECT" "$SITES_DIR/$PROJECT"
+    elif [[ "$DB_ENGINE" != "sqlite" ]]; then
       configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
       create_database "$PROJECT"
       configure_project_env "$SITES_DIR/$PROJECT" "$PROJECT"
@@ -671,13 +700,16 @@ case "$COMMAND" in
     SERVICE_ACTION="$ARG1"
     SERVICE_UNIT="$ARG2"
     if [[ ! "$SERVICE_ACTION" =~ ^(start|stop|restart)$ \
-          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|redis|redis-server|supervisor|supervisord|cron|cronie|crond|mailpit|meilisearch|minio|php[0-9.]*-fpm)$ ]]; then
-      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|redis-server|supervisor|cron|mailpit|meilisearch|minio|phpX.Y-fpm>"
+          || ! "$SERVICE_UNIT" =~ ^(nginx|mysql|mariadb|postgresql|postgres|pgsql|redis|redis-server|supervisor|supervisord|cron|cronie|crond|mailpit|meilisearch|minio|php[0-9.]*-fpm)$ ]]; then
+      echo "Usage: laravel-dev service <start|stop|restart> <nginx|mysql|mariadb|postgresql|redis-server|supervisor|cron|mailpit|meilisearch|minio|phpX.Y-fpm>"
       exit 1
     fi
-    require_system_access
-    sudo_cmd systemctl "$SERVICE_ACTION" "$SERVICE_UNIT"
-    echo "$SERVICE_UNIT: $(systemctl is-active "$SERVICE_UNIT" 2>/dev/null || true)"
+    control_service "$SERVICE_ACTION" "$SERVICE_UNIT"
+    if is_service_active "$SERVICE_UNIT"; then
+      echo "$SERVICE_UNIT: active"
+    else
+      echo "$SERVICE_UNIT: inactive"
+    fi
     ;;
 
   service-install)
@@ -782,6 +814,112 @@ case "$COMMAND" in
     fi
     ;;
 
+  php-install)
+    TARGET_PHP="${ARG1:-}"
+    [[ "$TARGET_PHP" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Error: invalid PHP version '$TARGET_PHP'"; exit 1; }
+    php_install_version "$TARGET_PHP"
+    ;;
+
+  php-installable)
+    php_installable_versions
+    ;;
+
+  isolate)
+    [[ -z "$PROJECT" || -z "$PHP_VERSION" ]] && { echo "Usage: laravel-dev isolate <project> <php-version>"; exit 1; }
+    validate_project_name "$PROJECT"
+    isolate_project "$PROJECT" "$PHP_VERSION"
+    ;;
+
+  unisolate)
+    [[ -z "$PROJECT" ]] && { echo "Usage: laravel-dev unisolate <project>"; exit 1; }
+    validate_project_name "$PROJECT"
+    unisolate_project "$PROJECT"
+    ;;
+
+  node-install)
+    NODE_VER="${ARG1:-}"
+    [[ -z "$NODE_VER" ]] && { echo "Usage: laravel-dev node-install <version>"; exit 1; }
+    node_install "$NODE_VER"
+    ;;
+
+  node-versions)
+    list_node_versions
+    ;;
+
+  node-use)
+    NODE_VER="${ARG2:-}"
+    [[ -z "$PROJECT" || -z "$NODE_VER" ]] && { echo "Usage: laravel-dev node-use <project> <version>"; exit 1; }
+    validate_project_name "$PROJECT"
+    node_use_project "$PROJECT" "$NODE_VER"
+    ;;
+
+  shim)
+    SUBCMD="${ARG1:-status}"
+    case "$SUBCMD" in
+      enable)  shim_enable ;;
+      disable) shim_disable ;;
+      status)  shim_status ;;
+      *) echo "Usage: laravel-dev shim <status|enable|disable>"; exit 1 ;;
+    esac
+    ;;
+
+  dns)
+    DNS_OP="${ARG1:-status}"
+    case "$DNS_OP" in
+      enable)  dns_enable ;;
+      disable) dns_disable ;;
+      status)  dns_status ;;
+      *) echo "Usage: laravel-dev dns <enable|disable|status>"; exit 1 ;;
+    esac
+    ;;
+
+  park)
+    PARK_OP="${ARG1:-status}"
+    case "$PARK_OP" in
+      enable)  park_enable ;;
+      disable) park_disable ;;
+      status)  park_status ;;
+      *) echo "Usage: laravel-dev park <enable|disable|status>"; exit 1 ;;
+    esac
+    ;;
+
+  octane)
+    OCTANE_OP="${ARG1:-status}"
+    OCTANE_PROJECT="${ARG2:-}"
+    if [[ -z "$OCTANE_PROJECT" ]]; then
+      echo "Usage: laravel-dev octane <enable|disable|reload|restart|logs|status> <project> [server] [workers] [--watch]"
+      exit 1
+    fi
+    validate_project_name "$OCTANE_PROJECT"
+    case "$OCTANE_OP" in
+      enable)
+        OCTANE_SERVER="${ARG3:-frankenphp}"
+        OCTANE_WORKERS="${5:-auto}"
+        OCTANE_WATCH="${6:-0}"
+        octane_enable "$OCTANE_PROJECT" "$OCTANE_SERVER" "$OCTANE_WORKERS" "$OCTANE_WATCH"
+        ;;
+      disable)
+        octane_disable "$OCTANE_PROJECT"
+        ;;
+      reload)
+        octane_reload "$OCTANE_PROJECT"
+        ;;
+      restart)
+        octane_restart "$OCTANE_PROJECT"
+        ;;
+      logs)
+        octane_logs "$OCTANE_PROJECT" "${ARG3:-80}"
+        ;;
+      status)
+        octane_status "$OCTANE_PROJECT"
+        ;;
+      *)
+        echo "Usage: laravel-dev octane <enable|disable|reload|restart|logs|status> <project> [server] [workers] [--watch]"
+        exit 1
+        ;;
+    esac
+    ;;
+
   backup-schedule)
     TARGET="${ARG1:-}"
     FREQ="${ARG2:-daily}"
@@ -862,25 +1000,46 @@ PY
 
   start)
     require_system_access
-    sudo_cmd systemctl start nginx || sudo_cmd service nginx start
-    sudo_cmd systemctl start mysql || sudo_cmd systemctl start mariadb || sudo_cmd service mysql start || sudo_cmd service mariadb start
+    control_service "start" "nginx" || true
+    if is_service_installed "mysql" || is_service_installed "mariadb"; then
+      control_service "start" "mysql" || true
+    fi
+    if is_service_installed "postgresql"; then
+      control_service "start" "postgresql" || true
+    fi
+    if is_service_installed "redis-server" || is_service_installed "redis"; then
+      control_service "start" "redis-server" || true
+    fi
     while IFS= read -r unit; do
-      [[ -n "$unit" ]] && sudo_cmd systemctl start "$unit" >/dev/null 2>&1 || true
+      [[ -n "$unit" ]] && control_service "start" "$unit" >/dev/null 2>&1 || true
     done < <(list_php_fpm_services)
     if supervisor_is_installed; then
       ensure_supervisor_running >/dev/null 2>&1 || true
     fi
-    sudo_cmd systemctl start mailpit >/dev/null 2>&1 || true
+    if is_service_installed "mailpit"; then
+      control_service "start" "mailpit" >/dev/null 2>&1 || true
+    fi
+    if is_service_installed "meilisearch"; then
+      control_service "start" "meilisearch" >/dev/null 2>&1 || true
+    fi
+    if is_service_installed "minio"; then
+      control_service "start" "minio" >/dev/null 2>&1 || true
+    fi
     ;;
 
   stop)
     require_system_access
-    sudo_cmd systemctl stop nginx || sudo_cmd service nginx stop
-    sudo_cmd systemctl stop mysql || sudo_cmd systemctl stop mariadb || sudo_cmd service mysql stop || sudo_cmd service mariadb stop
+    control_service "stop" "nginx" || true
+    control_service "stop" "mysql" 2>/dev/null || true
+    control_service "stop" "mariadb" 2>/dev/null || true
+    control_service "stop" "postgresql" 2>/dev/null || true
+    control_service "stop" "redis-server" 2>/dev/null || true
     while IFS= read -r unit; do
-      [[ -n "$unit" ]] && sudo_cmd systemctl stop "$unit" >/dev/null 2>&1 || true
+      [[ -n "$unit" ]] && control_service "stop" "$unit" >/dev/null 2>&1 || true
     done < <(list_php_fpm_services)
-    sudo_cmd systemctl stop mailpit >/dev/null 2>&1 || true
+    control_service "stop" "mailpit" 2>/dev/null || true
+    control_service "stop" "meilisearch" 2>/dev/null || true
+    control_service "stop" "minio" 2>/dev/null || true
     ;;
 
   doctor)
@@ -987,6 +1146,9 @@ for s in site_list:
           else
             echo -e "\nLARAVEL_DEV_PROFILER=true" >> "$SITE_PATH/.env"
           fi
+          if ! grep -q '^LARAVEL_DEV_STUDIO=' "$SITE_PATH/.env"; then
+            echo "LARAVEL_DEV_STUDIO=true" >> "$SITE_PATH/.env"
+          fi
           if grep -q '^LARAVEL_DEV_SITE=' "$SITE_PATH/.env"; then
             sed -i "s/^LARAVEL_DEV_SITE=.*/LARAVEL_DEV_SITE=$TARGET/" "$SITE_PATH/.env"
           else
@@ -1006,6 +1168,115 @@ for s in site_list:
         fi
         (cd "$SITE_PATH" && composer config --unset repositories.laravel-dev-profiler >/dev/null 2>&1 || true)
         echo "Laravel Dev Profiler disabled successfully for $TARGET."
+        ;;
+    esac
+    ;;
+
+  team)
+    sub_cmd="${ARG1:-inspect}"
+    target_proj="${ARG2:-}"
+    if [[ -z "$target_proj" ]]; then
+      echo "Usage: laravel-dev team <inspect|apply|export> <project> [filename]"
+      exit 1
+    fi
+    case "$sub_cmd" in
+      inspect)
+        team_inspect "$target_proj"
+        ;;
+      apply)
+        team_apply "$target_proj"
+        ;;
+      export)
+        team_export "$target_proj" "${ARG3:-herd.yml}"
+        ;;
+      *)
+        echo "Usage: laravel-dev team <inspect|apply|export> <project> [filename]"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  workspace)
+    ws_sub="${ARG1:-list}"
+    ws_proj="${ARG2:-}"
+    case "$ws_sub" in
+      list)
+        workspace_list "$ws_proj"
+        ;;
+      create)
+        workspace_create "$ws_proj" "${ARG3:-}" "${ARG4:-}"
+        ;;
+      delete)
+        workspace_delete "$ws_proj" "${ARG3:-}"
+        ;;
+      *)
+        echo "Usage: laravel-dev workspace <list|create|delete> <project> [branch]"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  mcp)
+    python3 "$BASE_DIR/ui/mcp_server.py"
+    ;;
+
+  debug)
+    shift
+    debug_proj="${1:-}"
+    shift || true
+    if [[ "${1:-}" == "artisan" ]]; then
+      shift || true
+    fi
+    if [[ -z "$debug_proj" || $# -eq 0 ]]; then
+      echo "Usage: laravel-dev debug <project> [artisan] <command...>"
+      echo "Example: laravel-dev debug blog artisan test --filter=UserTest"
+      exit 1
+    fi
+    php_debug_artisan "$debug_proj" "$@"
+    ;;
+
+  debug-session)
+    dbg_op="${ARG1:-status}"
+    dbg_proj="${ARG2:-}"
+    if [[ -z "$dbg_proj" ]]; then
+      echo "Usage: laravel-dev debug-session <on|off|status> <project> [minutes]"
+      exit 1
+    fi
+    validate_project_name "$dbg_proj"
+    case "$dbg_op" in
+      on) debug_session_on "$dbg_proj" "${ARG3:-30}" ;;
+      off) debug_session_off "$dbg_proj" ;;
+      status) debug_session_status "$dbg_proj" ;;
+      *) echo "Usage: laravel-dev debug-session <on|off|status> <project> [minutes]"; exit 1 ;;
+    esac
+    ;;
+
+  php-jit)
+    if [[ -z "${ARG1:-}" ]]; then
+      echo "Usage: laravel-dev php-jit <version>"
+      exit 1
+    fi
+    php_xdebug_configure_jit "$ARG1"
+    ;;
+
+  instance)
+    inst_sub="${ARG1:-list}"
+    case "$inst_sub" in
+      list)
+        service_instance_list
+        ;;
+      create)
+        service_instance_create "${ARG2:-}" "${ARG3:-}" "${ARG4:-}"
+        ;;
+      start|stop)
+        service_instance_control "$inst_sub" "${ARG2:-}" "${ARG3:-}"
+        ;;
+      delete)
+        service_instance_delete "${ARG2:-}" "${ARG3:-}"
+        ;;
+      *)
+        echo "Usage: laravel-dev instance <list|create|start|stop|delete> <redis|mysql|postgresql> [name] [port]"
+        exit 1
         ;;
     esac
     ;;

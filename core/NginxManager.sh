@@ -381,6 +381,7 @@ create_nginx() {
   # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
   sudo_cmd sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
   sudo_cmd sed -i "s#PHP_SOCKET#$socket#g" "$config"
+  sudo_cmd sed -i "s#LARAVEL_DEV_DEBUG_PREPEND#$BASE_DIR/php/debug_prepend.php#g" "$config"
   sudo_cmd sed -i "s/server_name PROJECT_DOMAIN \*\.PROJECT_DOMAIN;/server_name $server_names;/g" "$config"
   sudo_cmd sed -i "s/PROJECT_DOMAIN/$domain/g" "$config"
   sudo_cmd sed -i "s/PROJECT/$name/g" "$config"

@@ -19,11 +19,80 @@ import laravel_dev
 import osutil
 import perf
 import sites
+import webhooks
+import team_config
+import ai_assistant
 from database import DatabaseManager, DBError, friendly_error, spec_from_env
 from remote import Remote, RemoteError
 from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
 from tasks import TaskRunner
-from vault import VaultManager
+from vault import VaultManager, VaultError
+
+
+XDEBUG_LAUNCH_CONFIG = {
+    "name": "Listen for Xdebug (Laravel Dev)",
+    "type": "php",
+    "request": "launch",
+    "port": 9003,
+}
+
+
+def _strip_jsonc(text: str) -> str:
+    """Removes // and /* */ comments and trailing commas (VS Code's JSON-with-comments),
+    leaving string contents untouched."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        else:
+            out.append(c)
+        i += 1
+    import re as _re
+    return _re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def write_xdebug_launch_json(project_path: str) -> dict:
+    """Adds the 'Listen for Xdebug' config to <project>/.vscode/launch.json (creating it if
+    needed). VS Code only reads launch.json from the folder that is open, so it must live in
+    the project being debugged."""
+    path = Path(project_path) / ".vscode" / "launch.json"
+    if path.is_file():
+        raw = path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(_strip_jsonc(raw))
+        except ValueError as exc:
+            return {"ok": False, "path": str(path), "error": f"Could not parse existing launch.json ({exc}). Add the config manually."}
+        configs = data.setdefault("configurations", [])
+        if any(c.get("type") == "php" and c.get("request") == "launch" and int(c.get("port") or 0) == 9003
+               and not c.get("program") and not c.get("runtimeArgs") for c in configs if isinstance(c, dict)):
+            return {"ok": True, "path": str(path), "created": False, "message": "launch.json already has an Xdebug listener on port 9003."}
+        configs.insert(0, dict(XDEBUG_LAUNCH_CONFIG))
+        backup = path.with_suffix(".json.bak")
+        backup.write_text(raw, encoding="utf-8")
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return {"ok": True, "path": str(path), "created": False, "backup": str(backup),
+                "message": "Added the Xdebug listener to the existing launch.json (comments were not kept; original saved as launch.json.bak)."}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": "0.2.0", "configurations": [XDEBUG_LAUNCH_CONFIG]}, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, "path": str(path), "created": True, "message": "Created .vscode/launch.json."}
 from cloudflare import CloudflareClient
 from github import GitHubClient
 
@@ -45,6 +114,7 @@ class Backend:
         self.runner = TaskRunner(self.emit, shell.post, {"LARAVEL_DEV_BASE_DIR": str(BASE_DIR), "LARAVEL_DEV_GUI": "1"})
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
         self.vault = VaultManager(CONFIG_DIR)
+        self.ai_settings = ai_assistant.AISettings(CONFIG_DIR, self.vault)
         self.cf = CloudflareClient(CONFIG_DIR)
         self.gh = GitHubClient(CONFIG_DIR)
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
@@ -230,17 +300,17 @@ class Backend:
         self.workers.submit(work)
 
     def start_action(self, action, params):
-        if action.startswith("remote-"):
+        if action.startswith("remote-") or action.startswith("forge-"):
             title, argv, env, data = self.remote.build_task(action, params)
-            site_name = params.get("site_name") or params.get("name")
+            site_name = params.get("site_name") or params.get("name") or params.get("domain")
             task = self.runner.start(title, argv, site=site_name, env_extra=env, stdin_data=data)
-            if action in ("remote-deploy", "remote-rollback") and site_name:
+            if action in ("remote-deploy", "remote-rollback", "forge-deploy", "forge-rollback") and site_name:
                 def on_task_finish(t):
                     try:
                         laravel_dev.record_deploy_history(
                             CONFIG_DIR,
                             site_name,
-                            action="rollback" if action == "remote-rollback" else "deploy",
+                            action="rollback" if "rollback" in action else "deploy",
                             server_id=params.get("server", ""),
                             status=t.status,
                             message=f"Exit code: {t.code}" if t.code != 0 else "Completed successfully",
@@ -308,6 +378,233 @@ class Backend:
     def api_php_info(self, p):
         version = p.get("version") or (sites.php_versions()[0] if sites.php_versions() else "8.4")
         return sites.php_config_info(version)
+
+    def api_php_installable(self, _p):
+        return {"versions": sites.php_installable_list()}
+
+    def api_node_versions(self, _p):
+        code, out = sites.run_quiet([sites.CLI, "node-versions"])
+        versions = [v.strip() for v in out.splitlines() if v.strip()] if code == 0 else []
+        return {"versions": versions}
+
+    def api_shim_status(self, _p):
+        code, out = sites.run_quiet([sites.CLI, "shim", "status"])
+        return {"status": out.strip() if code == 0 else "disabled"}
+
+    def api_dns_status(self, _p):
+        return sites.dns_status_info()
+
+    def api_park_status(self, _p):
+        return sites.park_status_info()
+
+    def api_octane_status(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        return sites.octane_status_info(site_name)
+
+    def api_octane_logs(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        return {"log": sites.octane_logs(site_name, int(p.get("lines") or 80))}
+
+    def api_debug_write_launch_json(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return write_xdebug_launch_json(site["path"])
+
+    def api_debug_session_status(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        return sites.debug_session_info(site_name)
+
+    def api_team_config_status(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        details = sites.site_details(site_name)
+        srv_map = {}
+        for s in sites.list_services():
+            active = s.get("status") == "active"
+            unit = s.get("unit", "").lower()
+            label = s.get("label", "").lower()
+            if "mysql" in unit or "mariadb" in unit or "database" in label:
+                srv_map["mysql"] = active
+                srv_map["mariadb"] = active
+            elif "postgres" in unit:
+                srv_map["postgresql"] = active
+                srv_map["pgsql"] = active
+            elif "redis" in unit:
+                srv_map["redis"] = active
+            elif "mailpit" in unit:
+                srv_map["mail"] = active
+                srv_map["mailpit"] = active
+            elif "meilisearch" in unit:
+                srv_map["meilisearch"] = active
+            elif "minio" in unit:
+                srv_map["minio"] = active
+        curr_env = {
+            "php": details.get("php") or site.get("php", ""),
+            "node": details.get("node_version") or details.get("node", ""),
+            "services": srv_map,
+        }
+        return team_config.inspect_team_config(site["path"], curr_env)
+
+    def api_workspaces_list(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        code, out = sites.run_quiet([sites.CLI, "workspace", "list", site_name])
+        if code == 0 and out.strip():
+            try:
+                return {"workspaces": json.loads(out)}
+            except Exception:
+                pass
+        return {"workspaces": []}
+
+    def api_instances_list(self, _p):
+        code, out = sites.run_quiet([sites.CLI, "instance", "list"])
+        if code == 0 and out.strip():
+            try:
+                return {"instances": json.loads(out)}
+            except Exception:
+                pass
+        return {"instances": []}
+
+    def api_mcp_status(self, _p):
+        import mcp_server
+        resp = mcp_server.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        tools = resp.get("result", {}).get("tools", []) if isinstance(resp, dict) else []
+        return {
+            "ok": True,
+            "cli": str(sites.CLI),
+            "command": f"{sites.CLI} mcp",
+            "tools": [{"name": t["name"], "description": t["description"]} for t in tools],
+            "clients": mcp_server.client_configs(),
+        }
+
+    def api_mcp_test(self, _p):
+        import mcp_server
+        return mcp_server.self_test(str(sites.CLI))
+
+    def api_ai_settings(self, _p):
+        return self.ai_settings.public()
+
+    def api_ai_settings_save(self, p):
+        api_key = p.get("api_key")
+        if p.get("clear_key"):
+            api_key = ""
+        elif not api_key:
+            api_key = None  # keep the stored key
+        try:
+            return self.ai_settings.save(
+                provider=str(p.get("provider") or "ollama"),
+                model=str(p.get("model") or ""),
+                ollama_url=str(p.get("ollama_url") or ""),
+                api_key=str(api_key) if api_key is not None else None,
+            )
+        except VaultError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def api_ai_test(self, _p):
+        cfg = self.ai_settings.call_config()
+        reply, err = ai_assistant.ask_llm("Reply with the single word: pong", cfg)
+        if err:
+            return {"ok": False, "provider": cfg["provider"], "error": err}
+        return {"ok": True, "provider": cfg["provider"], "reply": (reply or "").strip()[:200]}
+
+    def api_ai_propose_fix(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        ai_cfg = self.ai_settings.call_config()
+        return ai_assistant.propose_fix(
+            project_path=site["path"],
+            error_message=str(p.get("message") or ""),
+            file_path=str(p.get("file") or ""),
+            line=int(p.get("line") or 1),
+            trace=str(p.get("trace") or ""),
+            custom_prompt=str(p.get("prompt") or ""),
+            ai_config=ai_cfg,
+        )
+
+    def api_ai_generate_diff(self, p):
+        original = p.get("original") or ""
+        new_text = p.get("new_text") or ""
+        filename = p.get("filename") or "file"
+        diff = ai_assistant.generate_diff(original, new_text, filename)
+        return {"diff": diff}
+
+    def _ai_file_root(self, p):
+        """Project root a file edit/revert is confined to: the named site, or the registered
+        project that contains the file. Raises when the file is outside every project."""
+        site_name = p.get("name")
+        if site_name:
+            return sites.find_site(require(NAME_RE, site_name, "site name"))["path"]
+        resolved = Path(str(p.get("file_path") or "").strip()).resolve()
+        matched_root = next(
+            (s["path"] for s in sites.list_sites() if s.get("path") and resolved.is_relative_to(Path(s["path"]).resolve())),
+            None,
+        )
+        if not matched_root:
+            raise ValueError("Target file must belong to a registered project.")
+        return matched_root
+
+    def api_ai_apply_changes(self, p):
+        try:
+            allowed_root = self._ai_file_root(p)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        file_path = str(p.get("file_path") or "").strip()
+        new_content = p.get("new_content") or ""
+        return ai_assistant.apply_file_changes(file_path, new_content, allowed_root=allowed_root)
+
+    def api_ai_revert_changes(self, p):
+        try:
+            allowed_root = self._ai_file_root(p)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        file_path = str(p.get("file_path") or "").strip()
+        return ai_assistant.revert_file_changes(file_path, allowed_root=allowed_root)
+
+    def api_webhooks_list(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        limit = int(p.get("limit") or 100)
+        return {"webhooks": webhooks.list_webhooks(site["path"], limit=limit)}
+
+    def api_webhooks_get(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        wh_id = str(p.get("id") or "").strip()
+        data = webhooks.get_webhook(site["path"], wh_id)
+        if not data:
+            raise ValueError("Webhook not found")
+        return {"webhook": data}
+
+    def api_webhooks_clear(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        ok = webhooks.clear_webhooks(site["path"])
+        return {"ok": ok}
+
+    def api_webhooks_replay(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        wh_id = str(p.get("id") or "").strip()
+        wh_data = webhooks.get_webhook(site["path"], wh_id) if wh_id else p.get("webhook")
+        if not wh_data:
+            raise ValueError("Webhook data required for replay")
+        custom_body = p.get("custom_body")
+        site_url = site.get("url") or f"http://{site['domain']}"
+        res = webhooks.replay_webhook(site_url, wh_data, custom_body=custom_body)
+        return res
+
+    def api_webhooks_curl(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        wh_id = str(p.get("id") or "").strip()
+        wh_data = webhooks.get_webhook(site["path"], wh_id) if wh_id else p.get("webhook")
+        if not wh_data:
+            raise ValueError("Webhook data required for cURL export")
+        site_url = site.get("url") or f"http://{site['domain']}"
+        cmd = webhooks.export_curl(wh_data, site_url=site_url)
+        return {"curl": cmd}
+
+    def api_webhooks_patterns(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return {"patterns": webhooks.get_patterns(site["path"])}
+
+    def api_webhooks_save_patterns(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        patterns = p.get("patterns") or []
+        ok = webhooks.save_patterns(site["path"], patterns)
+        return {"ok": ok}
 
     def api_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -714,7 +1011,7 @@ class Backend:
         return self.vault.set_master_key(
             p.get("password", ""),
             old_password=p.get("old_password"),
-            migrator=self.db.rekey_secrets,
+            migrator=self._rekey_all_secrets,
         )
 
     def api_vault_unlock(self, p):
@@ -726,8 +1023,12 @@ class Backend:
     def api_vault_disable(self, p):
         return self.vault.disable_vault(
             p.get("password", ""),
-            migrator=self.db.rekey_secrets,
+            migrator=self._rekey_all_secrets,
         )
+
+    def _rekey_all_secrets(self, old_key, new_key):
+        self.db.rekey_secrets(old_key, new_key)
+        self.ai_settings.rekey(old_key, new_key)
 
     def api_clear_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -932,6 +1233,113 @@ class Backend:
 
     def api_server_terminal(self, p):
         return osutil.open_terminal(command=self.remote.terminal_argv(p.get("id", ""), p.get("path", "")))
+
+    def api_forge_provision_status(self, p):
+        import forge
+        return {"ok": True, "status": forge.get_provision_status(self.remote, p.get("server", ""))}
+
+    def api_forge_list_releases(self, p):
+        import forge
+        return {"ok": True, **forge.list_releases(self.remote, p.get("server", ""), p.get("path", ""))}
+
+    def api_forge_deploy_key(self, p):
+        server_id = p.get("server", "")
+        domain = p.get("domain", "")
+        github_repo = p.get("github_repo", "")
+        server = self.remote.get(server_id)
+        key_name = f"ld_{domain.replace('.', '_')}"
+        script = f"""
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+KEY_FILE="$HOME/.ssh/{key_name}"
+if [ ! -f "$KEY_FILE" ]; then
+  ssh-keygen -t ed25519 -N "" -f "$KEY_FILE" -C "laravel-dev-{domain}" >/dev/null
+fi
+cat "$KEY_FILE.pub"
+"""
+        code, pubkey, err = self.remote.run(server, script)
+        if code != 0 or not pubkey.strip():
+            return {"ok": False, "error": f"Failed to generate deploy key: {err}"}
+        pubkey = pubkey.strip()
+        gh_res = None
+        if github_repo and "/" in github_repo:
+            owner, repo = github_repo.split("/", 1)
+            gh_res = self.gh.add_deploy_key(owner, repo, f"Laravel Dev Tool ({server['name']})", pubkey, read_only=True)
+        return {"ok": True, "public_key": pubkey, "github_result": gh_res}
+
+    def api_forge_dns_setup(self, p):
+        zone_id = p.get("zone_id", "")
+        domain = p.get("domain", "")
+        server_ip = p.get("server_ip", "")
+        proxied = bool(p.get("proxied", True))
+        if not zone_id or not domain or not server_ip:
+            return {"ok": False, "error": "zone_id, domain, and server_ip are required"}
+        return self.cf.create_dns_record(zone_id, "A", domain, server_ip, proxied=proxied)
+
+    def api_forge_db_pull(self, p):
+        import forge
+        import gzip
+        import shutil
+        server_id = p.get("server", "")
+        app_dir = p.get("path", "")
+        local_site_name = p.get("local_site", "")
+        exclude = p.get("exclude", "sessions,jobs,telescope_entries")
+
+        all_sites = sites.list_sites()
+        local_site = next((s for s in all_sites if s["name"] == local_site_name), None)
+        if not local_site:
+            return {"ok": False, "error": f"Local site '{local_site_name}' not found."}
+
+        # 1. Snapshot local database first
+        snap_res = laravel_dev.create_db_snapshot(local_site["path"], local_site["name"], "pre_forge_pull", "Pre-pull backup before remote DB sync")
+
+        # 2. Dump from remote
+        server = self.remote.get(server_id)
+        script_path = forge.FORGE_SCRIPTS_DIR / "db_dump.sh"
+        script_content = script_path.read_text(encoding="utf-8")
+        code, raw_dump, err = self.remote.run(server, script_content, app_dir, exclude, binary=True, timeout=600)
+        if code != 0 or not raw_dump:
+            return {"ok": False, "error": f"Remote database dump failed: {err.strip() or 'No data returned'}"}
+
+        # 3. Import locally
+        try:
+            sql_bytes = gzip.decompress(raw_dump)
+        except Exception:
+            sql_bytes = raw_dump
+
+        spec = laravel_dev.get_site_db_spec(Path(local_site["path"]))
+        if not spec:
+            return {"ok": False, "error": "No database connection configured in local site .env"}
+
+        driver = spec.get("driver")
+        if driver in ("mysql", "mariadb"):
+            tool = shutil.which("mysql")
+            if not tool:
+                return {"ok": False, "error": "Local mysql client not found"}
+            sql_bytes = re.sub(rb"/\*M!999999\\?-? enable the sandbox mode \*/\s*", b"", sql_bytes)
+            env = os.environ.copy()
+            env["MYSQL_PWD"] = spec.get("password") or ""
+            argv = [tool, "-h", spec.get("host") or "127.0.0.1", "-P", str(spec.get("port") or "3306"),
+                    "-u", spec.get("user") or "root", spec["database"]]
+            proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _, stderr = proc.communicate(input=sql_bytes)
+            if proc.returncode != 0:
+                return {"ok": False, "error": f"MySQL local import failed: {stderr.decode('utf-8', errors='replace').strip()}"}
+        elif driver in ("pgsql", "postgres", "postgresql"):
+            tool = shutil.which("psql")
+            if not tool:
+                return {"ok": False, "error": "Local psql client not found"}
+            env = os.environ.copy()
+            env["PGPASSWORD"] = spec.get("password") or ""
+            argv = [tool, "-h", spec.get("host") or "127.0.0.1", "-p", str(spec.get("port") or "5432"),
+                    "-U", spec.get("user") or "postgres", "-d", spec["database"]]
+            proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _, stderr = proc.communicate(input=sql_bytes)
+            if proc.returncode != 0:
+                return {"ok": False, "error": f"PostgreSQL local import failed: {stderr.decode('utf-8', errors='replace').strip()}"}
+        else:
+            return {"ok": False, "error": f"Unsupported database driver: {driver}"}
+
+        return {"ok": True, "message": f"Successfully pulled remote DB to local '{local_site_name}'!", "snapshot": snap_res.get("snapshot")}
 
     def _transfer(self, label, work):
         def run():

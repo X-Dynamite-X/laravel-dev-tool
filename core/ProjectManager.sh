@@ -82,10 +82,10 @@ configure_project_env() {
   # Map DB_TYPE values to Laravel connection driver names.
   local db_connection
   case "${DB_TYPE:-mysql}" in
-    mariadb)           db_connection="mysql"   ;;  # MariaDB uses the mysql driver in Laravel
-    postgresql|postgres) db_connection="pgsql" ;;
-    sqlite)            db_connection="sqlite"  ;;
-    *)                 db_connection="${DB_TYPE:-mysql}" ;;
+    mariadb)                   db_connection="mysql"   ;;  # MariaDB uses the mysql driver in Laravel
+    postgresql|postgres|pgsql) db_connection="pgsql"   ;;
+    sqlite)                    db_connection="sqlite"  ;;
+    *)                         db_connection="${DB_TYPE:-mysql}" ;;
   esac
 
   local db_name="$name"
@@ -93,9 +93,14 @@ configure_project_env() {
     db_name="$(project_database_name "$dir" "$name")"
   fi
 
+  local default_port="3306"
+  if [[ "$db_connection" == "pgsql" ]]; then
+    default_port="5432"
+  fi
+
   update_env_key "$env_file" "DB_CONNECTION" "$db_connection"
   update_env_key "$env_file" "DB_HOST" "$DB_HOST"
-  update_env_key "$env_file" "DB_PORT" "${DB_PORT:-3306}"
+  update_env_key "$env_file" "DB_PORT" "${DB_PORT:-$default_port}"
   update_env_key "$env_file" "DB_DATABASE" "$db_name"
   update_env_key "$env_file" "DB_USERNAME" "$DB_USER"
   update_env_key "$env_file" "DB_PASSWORD" "${DB_PASSWORD:-}"
@@ -268,6 +273,7 @@ create_project() {
   local starter="${4:-none}"
   local db_engine="${5:-sqlite}"
   local pest_flag="${6:-0}"
+  local addons="${7:-}"
   local dir="$LARAVEL_SITES_DIR/$name"
   local php_bin=""
   local domain="${custom_domain:-${name}.test}"
@@ -299,7 +305,7 @@ create_project() {
       sed -i 's/^DB_USERNAME=/#DB_USERNAME=/' "$dir/.env"
       sed -i 's/^DB_PASSWORD=/#DB_PASSWORD=/' "$dir/.env"
       mkdir -p "$dir/database" && touch "$dir/database/database.sqlite" || true
-    elif [[ "$db_engine" == "pgsql" ]]; then
+    elif [[ "$db_engine" == "pgsql" || "$db_engine" == "postgresql" ]]; then
       sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=pgsql/' "$dir/.env"
       sed -i 's/^DB_PORT=.*/DB_PORT=5432/' "$dir/.env"
     fi
@@ -310,21 +316,72 @@ create_project() {
     (cd "$dir" && "$php_bin" "$(command -v composer)" require pestphp/pest --dev --no-interaction && "$php_bin" ./vendor/bin/pest --init --no-interaction || true)
   fi
 
-  # 3. Starter kits (Breeze)
-  if [[ "$starter" == "breeze-blade" ]]; then
-    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install blade --no-interaction || true)
-  elif [[ "$starter" == "breeze-react" ]]; then
-    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install react --no-interaction || true)
-  elif [[ "$starter" == "breeze-vue" ]]; then
-    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install vue --no-interaction || true)
-  elif [[ "$starter" == "breeze-api" || "$starter" == "api" ]]; then
-    (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install api --no-interaction || true)
+  # 3. Starter kits (Laravel 12 / Breeze)
+  case "$starter" in
+    react|breeze-react)
+      echo "Installing React starter kit..."
+      (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install react --no-interaction || true)
+      ;;
+    vue|breeze-vue)
+      echo "Installing Vue starter kit..."
+      (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install vue --no-interaction || true)
+      ;;
+    livewire|breeze-livewire)
+      echo "Installing Livewire starter kit..."
+      (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install livewire --no-interaction || true)
+      ;;
+    blade|breeze-blade)
+      echo "Installing Blade starter kit..."
+      (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install blade --no-interaction || true)
+      ;;
+    api|breeze-api)
+      echo "Installing API scaffolding..."
+      (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/breeze --dev --no-interaction && "$php_bin" artisan breeze:install api --no-interaction || true)
+      ;;
+  esac
+
+  # 4. Add-on packages (comma-separated: filament,api,horizon,telescope)
+  if [[ -n "$addons" ]]; then
+    local old_ifs="$IFS"
+    IFS=','
+    for addon in $addons; do
+      addon="$(echo "$addon" | tr -d ' ')"
+      case "$addon" in
+        filament)
+          echo "Installing Filament Admin Panel..."
+          (cd "$dir" && "$php_bin" "$(command -v composer)" require filament/filament:"^3.2" -W --no-interaction && "$php_bin" artisan filament:install --panels -n || true)
+          ;;
+        api)
+          if [[ "$starter" != "api" && "$starter" != "breeze-api" ]]; then
+            echo "Installing Laravel Sanctum API..."
+            (cd "$dir" && "$php_bin" artisan install:api -n || true)
+          fi
+          ;;
+        horizon)
+          echo "Installing Laravel Horizon..."
+          (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/horizon --no-interaction && "$php_bin" artisan horizon:install -n || true)
+          ;;
+        telescope)
+          echo "Installing Laravel Telescope..."
+          (cd "$dir" && "$php_bin" "$(command -v composer)" require laravel/telescope --dev --no-interaction && "$php_bin" artisan telescope:install -n || true)
+          ;;
+      esac
+    done
+    IFS="$old_ifs"
   fi
+
+  # 5. Build frontend assets if package.json exists and npm is available
+  if [[ -f "$dir/package.json" ]] && command -v npm >/dev/null 2>&1; then
+    echo "Compiling frontend assets..."
+    (cd "$dir" && npm install --silent && npm run build --silent || true)
+  fi
+
   fix_project_permissions "$dir"
   if declare -F write_project_record >/dev/null 2>&1; then
     write_project_record "$name" \
       "PROJECT_TYPE" "laravel" \
       "RUNTIME" "php-fpm" \
+      "PHP_VERSION" "$php_version" \
       "APP_ROLE" "fullstack" \
       "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
       "PROJECT_PATH" "$dir" \
@@ -562,6 +619,7 @@ link_project() {
     write_project_record "$name" \
       "PROJECT_TYPE" "laravel" \
       "RUNTIME" "php-fpm" \
+      "PHP_VERSION" "$php_version" \
       "APP_ROLE" "fullstack" \
       "STORAGE_ROOT" "$LARAVEL_SITES_DIR" \
       "PROJECT_PATH" "$path" \
@@ -576,3 +634,70 @@ link_project() {
 
   echo "Successfully linked project: $name"
 }
+
+isolate_project() {
+  local name="$1"
+  local version="$2"
+  require_system_access
+
+  if ! list_available_php_versions | grep -qx "$version"; then
+    echo "Error: PHP $version is not installed. Run 'laravel-dev php-install $version' first."
+    exit 1
+  fi
+
+  local dir
+  dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || echo "$LARAVEL_SITES_DIR/$name")"
+  local php_bin
+  php_bin="$(resolve_php_binary "$version")"
+
+  update_project_record "$name" "PHP_VERSION" "$version"
+  create_nginx "$name" "$version" "$dir" ""
+
+  if [[ -f "/etc/supervisor/conf.d/laravel-dev-$name.conf" ]] && declare -F create_supervisor_config >/dev/null 2>&1; then
+    create_supervisor_config "$name" "$dir" "$php_bin"
+    reload_supervisor
+    start_supervisor_worker "$name" || true
+  fi
+
+  if declare -F project_cron_enabled >/dev/null 2>&1 && project_cron_enabled "$name"; then
+    enable_project_cron "$name" "$dir" "$php_bin"
+  fi
+
+  if [[ -d "$dir" && "${WRITE_PHP_VERSION_FILE:-1}" == "1" ]]; then
+    printf "%s\n" "$version" > "$dir/.php-version"
+  fi
+
+  echo "Site '$name' isolated on PHP $version successfully."
+}
+
+unisolate_project() {
+  local name="$1"
+  require_system_access
+
+  local def_version
+  def_version="$(default_php_version)"
+  local dir
+  dir="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || echo "$LARAVEL_SITES_DIR/$name")"
+  local php_bin
+  php_bin="$(resolve_php_binary "$def_version")"
+
+  update_project_record "$name" "PHP_VERSION" ""
+  create_nginx "$name" "$def_version" "$dir" ""
+
+  if [[ -f "/etc/supervisor/conf.d/laravel-dev-$name.conf" ]] && declare -F create_supervisor_config >/dev/null 2>&1; then
+    create_supervisor_config "$name" "$dir" "$php_bin"
+    reload_supervisor
+    start_supervisor_worker "$name" || true
+  fi
+
+  if declare -F project_cron_enabled >/dev/null 2>&1 && project_cron_enabled "$name"; then
+    enable_project_cron "$name" "$dir" "$php_bin"
+  fi
+
+  if [[ -f "$dir/.php-version" ]]; then
+    rm -f "$dir/.php-version"
+  fi
+
+  echo "Site '$name' returned to default PHP $def_version."
+}
+

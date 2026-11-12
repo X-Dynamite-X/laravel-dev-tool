@@ -509,3 +509,110 @@ ui/perf.py يقرأ الملف تزايدياً  ←  ui/perf.py يستقبل و
 | 5 | 5.6 | إكمال الواجهة العربية |
 | 6 | 7.1 ← 7.4 ← 7.3 ← 7.2 | أدوات يومية للمطوّر |
 | 7 | 6.4 ← 6.5 ← بقية المرحلة 7 | حسب الحاجة |
+
+---
+
+# الجولة الثالثة: النواقص والتطوير المتقدم (2026-11-10)
+
+## المرحلة 0: أساس الاختبارات الآلية والتحقق
+- [x] إنشاء حزمة الاختبارات الآلية `tests/` بمكتبة `unittest` القياسية:
+  - `tests/test_build_action.py`: التحقق الصارم من مدخلات الأوامر وحماية النظام من الحقن.
+  - `tests/test_envfile.py`: اختبار قراءة وتعديل ملفات `.env` والتعليقات والحقول السرية.
+  - `tests/test_error_analyzers.py`: اختبار تشخيص أخطاء GitHub وCloudflare ثنائي اللغة.
+  - `tests/test_log_parser.py`: اختبار تحليل سجلات Laravel والـ stack traces.
+- [x] إنشاء سكربت التحقق الموحد `scripts/check.sh` لتجميع بايثون، فحص سينتكس JS، فحص نصوص Bash، وتشغيل حزمة الاختبارات بالكامل.
+
+## المرحلة 1: إدارة إصدارات PHP و Node لكل موقع وعزل المشاريع
+- [x] `core/PHPManager.sh`: إضافة `php_install_version` (دعم PPA وDebian Sury وRemi على Fedora)، و`php_installable_versions`.
+- [x] `core/ProjectManager.sh`: إضافة `isolate_project` و`unisolate_project` لتغيير سوكت Nginx، وتحديث عمال Supervisor، وتحديث مهام Cron، وتوليد ملف `.php-version` في جذر المشروع.
+- [x] `core/NodeManager.sh`: دعم إدارة إصدارات Node.js عبر `fnm` / `nvm`، وتثبيت وتحديد إصدار Node لكل مشروع (`node-use`).
+- [x] `config/php-shim.sh` و `core/ShimManager.sh`: سكربت PHP Shim خفيف لتوجيه أمر `php` في التيرمينال تلقائياً حسب `.php-version` مع إمكانية التفعيل والتعطيل في `~/.bashrc` و`~/.zshrc`.
+- [x] أوامر CLI جديدة في `bin/laravel-dev`: `php-install`، `php-installable`، `isolate`، `unisolate`، `node-install`، `node-use`، `node-versions`، `shim`.
+- [x] الواجهة الرسومية:
+  - تبديل سريع لإصدار PHP لكل مشروع من بطاقة Overview بزر تطبيق فوري ورابط للرجوع للإصدار الافتراضي.
+  - شبكة تثبيت إصدارات PHP (7.4 حتى 8.5) في صفحة Services / PHP مع حالات التثبيت وزر التثبيت الفوري.
+  - بطاقة تفعيل وتعطيل الـ CLI Shim في Settings مع مؤشر الحالة (مفعّل / معطّل).
+
+## المرحلة 2: دعم PostgreSQL كامل وقوالب Laravel 12 الرسمية
+- [x] `core/DatabaseManager.sh`: إضافة `create_pgsql_database`، وفحص الاتصال `can_connect_pgsql`، وتوليد مستخدم وكلمة مرور آمنة ومنح الصلاحيات.
+- [x] `core/ServiceManager.sh`: دعم تثبيت وإصلاح PostgreSQL عبر مدير الحزم (`apt`, `dnf`, `pacman`).
+- [x] `core/ProjectManager.sh`: تحديث `create_project` لدعم قوالب Laravel 12 الرسمية (`react`, `vue`, `livewire`, `api`, `blade`) وحزم الإضافات الاختيارية (`filament`, `api`, `horizon`, `telescope`)، وبناء الأصول تلقائياً بـ `npm run build`.
+- [x] الواجهة: إضافة خيارات PostgreSQL وقوالب Laravel 12 والإضافات إلى نافذة New Project مع التحقق الصارم في `build_action`.
+
+## المرحلة 3: DNS للنطاقات الفرعية (Wildcard *.test) والمجلدات المركونة (Park)
+- [x] `core/DnsManager.sh`: تشغيل `dnsmasq` على منفذ مستقل 5354 وربطه عبر `systemd-resolved` بحل `~test` بدون المساس بالمنفذ 53 العام.
+- [x] `config/nginx-park-template.conf` و `core/ParkManager.sh`: قالب vhost موحد للمجلدات غير المربوطة في `~/Sites` على طريقة Laravel Valet.
+- [x] أوامر CLI: `laravel-dev dns enable|disable|status` و `laravel-dev park enable|disable|status`.
+- [x] الواجهة: بطاقات تفعيل/تعطيل Wildcard DNS والمجلدات المركونة مع شارة "Parked" في قائمة المشاريع.
+
+## المرحلة 4: Laravel Octane فائق السرعة
+- [x] `core/OctaneManager.sh`: أوامر `octane enable|disable|reload|status` لدعم محركات FrankenPHP، RoadRunner، و Swoole.
+- [x] إدارة العمليات بالخلفية عبر Supervisor، والتحويل التلقائي لـ Nginx إلى Reverse Proxy يدعم WebSockets عبر `create_nginx_proxy`.
+- [x] الواجهة: بطاقة تفاعلية متكاملة لـ Laravel Octane في صفحة Overview لكل موقع، توضح الحالة اللحظية، وتتيح تعديل المعالجات، والمراقبة (Watch)، وإعادة التحميل، والإلغاء للرجوع إلى PHP-FPM.
+
+## المرحلة 5: فاحص طلبات الـ Webhooks الواردة وإعادة إرسالها
+- [x] البروفايلر الداخلي (`php/profiler/src/Collector.php`): التقاط الـ Webhooks الواردة مع كامل الـ Headers والـ Payload (حتى 256KB) والمدة الزمنية وكود الاستجابة.
+- [x] `ui/webhooks.py`: وحدة بايثون قياسية متكاملة لإدارة وفحص وتصفية الـ Webhooks، والتصدير كأمر cURL، وإعادة الإرسال المباشرة (Replay) وتعديل الطلبات (Edit & Replay).
+- [x] الواجهة: تبويب فرعي للـ Webhooks في صفحة فاحص الأداء والمراقب، مع نافذة فحص الـ JSON وتنبيهات بخصوص فوارق التوقيت (Tolerance) لمزودي الخدمات مثل Stripe.
+
+## المرحلة 6: وضع Forge للسيرفرات (إدارة ونشر متقدم)
+- [x] سكربتات الخادم في `ui/forge_scripts/`:
+  - `provision.sh`: تهيئة خوادم Ubuntu/Debian/Fedora وتثبيت Nginx, PHP 8.3/8.4, MySQL, Redis, Supervisor, Composer, Node LTS, وضبط UFW firewall.
+  - `create_site.sh`: إنشاء مسار الموقع `/var/www/<domain>/{releases,shared}`، وإنشاء vhost مع `$realpath_root`، وضبط قاعدة البيانات والـ `.env` الآمن.
+  - `deploy_atomic.sh`: نشر ذري بدون انقطاع عبر التبديل الآني للرابط الرمزي `ln -sfn ... && mv -Tf ...`، وإعادة تشغيل الطوابير، ومسح Opcache، وحفظ آخر 5 إصدارات.
+  - `db_dump.sh`: تصدير قاعدة بيانات التطبيق البعيد وبثها مضغوطة gzip عبر SSH مع استثناء الجداول غير الضرورية.
+- [x] `ui/forge.py`: إدارة مهام Forge وعمليات السيرفر البعيد عبر SSH دون الحاجة لأي تبعيات خارجية.
+- [x] الربط مع GitHub Hub (توليد Deploy Key على السيرفر وربطه بالمستودع) وCloudflare Hub (إنشاء سجل A تلقائياً وتفعيل الوسيط).
+- [x] سحب قاعدة الإنتاج بأمان (`forge-db-pull`): أخذ نقطة استعادة (Snapshot) محلية تلقائياً قبل الاستيراد لحماية البيانات.
+- [x] الواجهة: بطاقة تهيئة السيرفر، ومعالج إنشاء الموقع الجديد، وتبويبات درج الموقع البعيد (Deployments, Workers, Cron, SSL, Database).
+
+## المرحلة 7: تعريب الواجهة 100% ودعم RTL
+- [x] إضافة 335 مفتاح ترجمة متطابق في كل من `en` و `ar` في `ui/web/i18n.js` مع البوادئ التخصصية (`srv_`, `db_`, `ld_`, `env_`, `pal_`, `insp_`).
+- [x] ربط وحدات الخوادم والـ Forge بنظام الترجمة `t("key", fallback)`.
+- [x] سكربت الفحص الآلي `scripts/i18n_check.py` للتحقق من تطابق قواميس اللغات 100% وإدراجه في `scripts/check.sh`.
+
+## المرحلة 8: نظام التحديث التلقائي الآمن مع التحقق من البصمة SHA-256
+- [x] `ui/sites.py`: تحديث `check_for_updates` للبحث عن ملفات الإصدار المبني `laravel-dev-<version>.tar.gz` وملف التوقيع الرقمي `.sha256` المرافق له من GitHub Releases.
+- [x] `build_action("app-update")`: تنزيل الأرشيف، والتحقق الصارم من البصمة الرقمية `hashlib.sha256` وإيقاف العملية عند أي اختلاف، واستخراج الملفات بمرشح الأمان `filter="data"`، وتشغيل `install.sh` الخاص بالإصدار المستخرج.
+- [x] اختبارات الوحدة: اختبار التحقق من مهمة التحديث في `tests/test_build_action.py` وضمان اجتياز جميع الفحوصات.
+
+---
+
+# الجولة الرابعة: ميزات التكافؤ الكامل والتفوق على Laravel Herd (2026-11-10)
+
+## المرحلة 1: التوافق مع ملف تكوين الفريق (`herd.yml` / `laravel-dev.yml`)
+- [x] `ui/team_config.py`: محرك قراءة وفحص ومقارنة وتصدير ملفات `herd.yml` متوافق 100% مع مواصفات لارافيل الرسمية مع fallback مدمج.
+- [x] `core/TeamManager.sh`: إضافة دوال `team_inspect` و `team_apply` و `team_export` لتطبيق عزل إصدار PHP و Node والخدمات آلياً.
+- [x] `tests/test_team_config.py`: حزمة اختبارات شاملة لقراءة ملفات الإعداد واكتشاف الفروقات والتصدير.
+
+## المرحلة 2: مساحات عمل فروع Git والنطاقات الفرعية (Branch Workspaces & Subdomains)
+- [x] `core/WorkspaceManager.sh`: إدارة مساحات العمل المعزولة عبر `git worktree` وربط كل فرع بنطاق فرعي تلقائي `feature-auth.project.test`.
+- [x] تكامل Nginx: إنشاء ملفات vhosts معزولة لكل مساحة عمل مع شهادات SSL الموثوقة والـ FastCGI السريع.
+- [x] `tests/test_workspaces.py`: اختبارات آلية لعزل وإنشاء الـ worktrees وقراءة الفروع النشطة.
+
+## المرحلة 3: خادم بروتوكول سياق النماذج المدمج (MCP Server)
+- [x] `ui/mcp_server.py`: خادم MCP كامل القياسات عبر JSON-RPC 2.0 (stdio) لكشف المسارات والنماذج والسجلات وتشخيصات Doctor لأدوات الذكاء الاصطناعي (Claude Code, Cursor, Windsurf, Antigravity).
+- [x] سطر الأوامر: إضافة أمر `laravel-dev mcp`.
+- [x] `tests/test_mcp_server.py`: اختبار تهيئة الخادم، استعراض الأدوات، وتنفيذ طلبات الفحص بنجاح.
+
+## المرحلة 4: تصحيح Xdebug اللحظي الذكي (Just-in-Time Mode)
+- [x] `core/PHPManager.sh`: إضافة دالة `php_xdebug_configure_jit` لضبط Xdebug بنمط التريجر الذكي `xdebug.start_with_request=trigger` ليعمل الموقع بأقصى سرعة ولا ينشط المنقح إلا عند الحاجة.
+- [x] سطر الأوامر: إضافة أمر `laravel-dev debug <project> artisan <args...>` لتشغيل أوامر Artisan مع تفعيل المنقح فورياً.
+
+## المرحلة 5: شريط استوديو المطور في المتصفح (In-Browser Studio Bar)
+- [x] `php/profiler/src/StudioBar.php`: شريط تحكم عائم خفيف وأنيق يُحقن تلقائياً في استجابات HTML للمشاريع المحلية.
+- [x] يعرض زمن الاستجابة، استهلاك الذاكرة، عدد استعلامات SQL، المسار الحالي، وزر تفعيل التصحيح وفتح لوحة التحكم.
+
+## المرحلة 6: مساعد البرمجة الذكي وعارض الفروقات (AI Assistant & Diff Viewer)
+- [x] `ui/ai_assistant.py`: محرك توليد الفروقات الموحدة (Unified Diff)، وتطبيق التعديلات البرمجية بأمان مع أخذ نسخ احتياطية `.ldbak`، ودعم الاسترجاع الفوري.
+- [x] `ui/web/diff_viewer.js`: مكون رسومي لعرض أسطر الإضافة والحذف بدقة وتنسيق.
+- [x] `tests/test_ai_assistant.py`: اختبارات آلية لتوليد الـ Diffs وتطبيق التعديلات واسترجاع النسخ الاحتياطية.
+
+## المرحلة 7: تعدد نسخ الخدمات وقواعد البيانات (Multi-Instance Services)
+- [x] `core/ServiceManager.sh`: إضافة دوال `service_instance_list` و `service_instance_create` و `service_instance_delete` لتشغيل نسخ مستقلة بمنافذ معزولة (مثل Redis على 6380، MySQL على 3307).
+
+## المرحلة 8: التعريب 100% والتكامل والتحقق النهائي
+- [x] إضافة 12 مفتاح ترجمة متطابق في كل من `en` و `ar` في `ui/web/i18n.js` (إجمالي 347 مفتاحاً بنسبة تطابق 100%).
+- [x] تمرير جميع الفحوصات واختبارات الوحدة الـ 52 بنجاح عبر `./scripts/check.sh`.
+
+

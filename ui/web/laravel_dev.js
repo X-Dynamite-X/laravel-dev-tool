@@ -470,6 +470,7 @@ const LaravelDev = (() => {
                     ${i.resolved ? `<span class="chip sm" style="color:var(--green)">✓ Resolved</span>` : `<span class="chip sm text-red">Active</span>`}
                   </div>
                   <div style="display:flex;align-items:center;gap:6px">
+                    <button class="btn xs ghost" data-ai-fix-agg="${esc(i.signature)}" title="Analyze and fix with AI">${icon("sparkles")} ${t("ai_fix", "AI Fix")}</button>
                     <button class="btn xs ${i.resolved ? 'ghost' : 'primary'}" data-resolve-sig="${esc(i.signature)}" data-current-state="${i.resolved}">${i.resolved ? 'Reopen' : 'Mark Resolved'}</button>
                     ${i.trace ? `<button class="btn xs ghost" data-toggle-sig-trace="${esc(i.signature)}">${icon("code")} Trace</button>` : ''}
                   </div>
@@ -492,6 +493,20 @@ const LaravelDev = (() => {
           btn.addEventListener("click", () => {
             aggFilter = btn.dataset.aggFilter;
             renderAggregatedIssues();
+          });
+        });
+        $$("[data-ai-fix-agg]", area).forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sig = btn.dataset.aiFixAgg;
+            const issue = issues.find(x => x.signature === sig);
+            if (issue && window.openAiFixModal) {
+              window.openAiFixModal(site.name, {
+                message: `${issue.type}: ${issue.message}`,
+                file: issue.file || "",
+                line: issue.line || 1,
+                trace: issue.trace || "",
+              });
+            }
           });
         });
         $$("[data-resolve-sig]", area).forEach(btn => {
@@ -565,6 +580,21 @@ const LaravelDev = (() => {
     const cardsArea = $("#log-cards", container);
     if (cardsArea) {
       cardsArea.addEventListener("click", (e) => {
+        const aiFixBtn = e.target.closest("[data-ai-fix-log]");
+        if (aiFixBtn) {
+          const id = aiFixBtn.dataset.aiFixLog;
+          const entry = cachedLogEntries.find((item) => String(item.id) === String(id));
+          if (entry && window.openAiFixModal && currentSite) {
+            window.openAiFixModal(currentSite.name, {
+              message: entry.message,
+              trace: entry.trace || "",
+              file: entry.file || "",
+              line: entry.line || 1,
+            });
+          }
+          return;
+        }
+
         const traceBtn = e.target.closest("[data-toggle-trace]");
         if (traceBtn) {
           const id = traceBtn.dataset.toggleTrace;
@@ -650,6 +680,7 @@ const LaravelDev = (() => {
             <span class="log-date">${esc(e.date)}</span>
             <span class="chip sm" style="font-family:var(--mono);font-size:11px">${esc(e.env)}</span>
             <div style="margin-left:auto;display:flex;gap:4px">
+              ${isErr ? `<button class="btn ghost sm" data-ai-fix-log="${e.id}" title="Analyze and fix with AI">${icon("sparkles")} ${t("ai_fix", "AI Fix")}</button>` : ""}
               ${hasTrace ? `<button class="btn ghost sm" data-toggle-trace="${e.id}">${icon("code")}${isOpen ? "Hide Trace" : `Trace (${traceLines})`}</button>` : ""}
               ${hasTrace ? `<button class="btn ghost icon-btn sm" data-copy-trace="${e.id}" title="Copy Trace">${icon("copy")}</button>` : ""}
             </div>
@@ -3869,6 +3900,10 @@ ${d.html || esc(d.raw || '')}
                 ${icon("share")} HTTP Mocks &amp; Calls
                 <span class="chip sm" id="pill-count-http">0</span>
               </button>
+              <button class="telescope-nav-pill" data-cat="webhooks" role="tab" aria-selected="false">
+                ${icon("cloud")} ${window.t ? window.t("webhooks", "Webhooks") : "Webhooks"}
+                <span class="chip sm" id="pill-count-webhooks">0</span>
+              </button>
             </div>
 
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -3931,6 +3966,7 @@ ${d.html || esc(d.raw || '')}
     const pillCountQueries = $("#pill-count-queries", container);
     const pillCountErrors = $("#pill-count-errors", container);
     const pillCountSlow = $("#pill-count-slow", container);
+    const pillCountWebhooks = $("#pill-count-webhooks", container);
     const frameworkBadge = $("#telescope-framework-badge", container);
 
     const profilerToggleWrap = $("#perf-profiler-toggle-wrap", container);
@@ -4107,7 +4143,23 @@ ${d.html || esc(d.raw || '')}
           </div>
         `;
 
+        if (pillCountWebhooks) {
+          LD.call("webhooks_list", { name: site.name, limit: 1 }).then(r => {
+            pillCountWebhooks.textContent = (r.webhooks || []).length;
+          }).catch(() => {});
+        }
+
         // Render Active Category
+        if (activeCategory === "webhooks") {
+          statsGrid.style.display = "none";
+          document.getElementById("perf-filters-strip")?.style.setProperty("display", "none");
+          renderWebhooksView();
+          return;
+        } else {
+          statsGrid.style.display = "grid";
+          document.getElementById("perf-filters-strip")?.style.removeProperty("display");
+        }
+
         if (activeCategory === "requests") {
           renderRequestsView(feed.requests || feed.items || []);
         } else if (activeCategory === "queries") {
@@ -4704,6 +4756,218 @@ ${d.html || esc(d.raw || '')}
 
       } catch (err) {
         mainPane.innerHTML = `<div class="card error-pane">${icon("alert")} Failed to load HTTP Mocks: ${esc(err.message)}</div>`;
+      }
+    }
+
+    // ── 6. INCOMING WEBHOOKS INSPECTOR VIEW (Phase 5) ─────────────────────
+    async function renderWebhooksView() {
+      mainPane.innerHTML = `<div class="loading-pane sm">${icon("pulse")} Loading incoming webhooks...</div>`;
+
+      try {
+        const res = await LD.call("webhooks_list", { name: site.name, limit: 100 });
+        const list = res.webhooks || [];
+        if (pillCountWebhooks) pillCountWebhooks.textContent = list.length;
+
+        if (!list.length) {
+          mainPane.innerHTML = `
+            <div class="empty" style="padding:40px 20px">
+              <div class="empty-icon">${icon("cloud")}</div>
+              <h3>${window.t ? window.t("webhooks_empty", "No webhooks captured yet") : "No webhooks captured yet"}</h3>
+              <p class="muted sm" style="max-width:480px;margin:8px auto 16px">${window.t ? window.t("webhooks_empty_desc", "Incoming requests matching webhook patterns are logged here automatically.") : "Incoming requests matching webhook patterns are logged here automatically."}</p>
+              <div style="background:rgba(99, 102, 241, 0.08);border:1px solid rgba(99, 102, 241, 0.2);border-radius:8px;padding:12px 16px;max-width:540px;margin:0 auto;text-align:left">
+                <span style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">${window.t ? window.t("webhook_patterns", "Monitored Patterns") : "Monitored Patterns"}:</span>
+                <code style="font-size:11.5px;color:var(--text)">webhook*, */webhook*, stripe/*, api/payments/*/callback, api/webhooks/*</code>
+                <div class="muted sm" style="margin-top:8px">${window.t ? window.t("webhook_tolerance_tip", "Tip: Providers like Stripe enforce a 5-minute timestamp tolerance. When replaying older events, relax tolerance in local configs.") : "Tip: Providers like Stripe enforce a 5-minute timestamp tolerance. When replaying older events, relax tolerance in local configs."}</div>
+              </div>
+            </div>
+          `;
+          return;
+        }
+
+        mainPane.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+            <div>
+              <b style="font-size:14px">${window.t ? window.t("webhooks_title", "Incoming Webhooks Inspector") : "Incoming Webhooks Inspector"}</b>
+              <div class="muted sm">${list.length} captured webhook payload(s)</div>
+            </div>
+            <button class="btn sm ghost danger" id="btn-clear-webhooks">${icon("trash")} ${window.t ? window.t("webhook_clear", "Clear All Webhooks") : "Clear All Webhooks"}</button>
+          </div>
+          <div class="telescope-feed" id="webhooks-feed-list">
+            ${list.map(wh => `
+              <div class="telescope-entry" data-wh-id="${esc(wh.id)}" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:8px;margin-bottom:8px">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <span class="perf-status-badge ${wh.status >= 500 ? 's5xx' : (wh.status >= 400 ? 's4xx' : (wh.status >= 300 ? 's3xx' : 's2xx'))}">${esc(wh.status)}</span>
+                  <span class="perf-method ${(wh.method || 'post').toLowerCase()}">${esc(wh.method)}</span>
+                  <code style="font-family:var(--mono);font-weight:600;font-size:13px">${esc(wh.uri)}</code>
+                  <span class="chip sm" style="font-family:var(--mono)">${wh.body_size} B</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="muted sm" style="font-size:11.5px">${esc(wh.created_at || "")}</span>
+                  <button class="btn sm ghost icon-btn" data-wh-curl="${esc(wh.id)}" title="${window.t ? window.t("webhook_curl", "Copy as cURL") : "Copy as cURL"}">${icon("copy")}</button>
+                  <button class="btn sm ghost" data-wh-inspect="${esc(wh.id)}">${icon("eye")}Inspect</button>
+                  <button class="btn sm primary ghost" data-wh-replay="${esc(wh.id)}">${icon("refresh")}${window.t ? window.t("webhook_replay", "Replay") : "Replay"}</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+
+        $("#btn-clear-webhooks", mainPane)?.addEventListener("click", async () => {
+          await LD.call("webhooks_clear", { name: site.name });
+          toast("info", "Webhooks cleared");
+          renderWebhooksView();
+        });
+
+        $$("[data-wh-curl]", mainPane).forEach(btn => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const id = btn.dataset.whCurl;
+            try {
+              const res = await LD.call("webhooks_curl", { name: site.name, id });
+              if (res.curl) {
+                await navigator.clipboard.writeText(res.curl);
+                toast("ok", "cURL command copied to clipboard!");
+              }
+            } catch (err) {
+              toast("error", "Failed to generate cURL", err.message);
+            }
+          });
+        });
+
+        $$("[data-wh-replay]", mainPane).forEach(btn => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const id = btn.dataset.whReplay;
+            btn.disabled = true;
+            try {
+              const res = await LD.call("webhooks_replay", { name: site.name, id });
+              if (res.status >= 200 && res.status < 400) {
+                toast("ok", `Replay Success: HTTP ${res.status} (${res.duration_ms} ms)`);
+              } else {
+                toast("warn", `Replay Finished: HTTP ${res.status || 'ERR'} (${res.duration_ms} ms)`);
+              }
+              renderWebhooksView();
+            } catch (err) {
+              toast("error", "Replay failed", err.message);
+            } finally {
+              btn.disabled = false;
+            }
+          });
+        });
+
+        $$("[data-wh-inspect], .telescope-entry", mainPane).forEach(el => {
+          el.addEventListener("click", async (e) => {
+            if (e.target.closest("button")) return;
+            const id = el.dataset.whInspect || el.dataset.whId;
+            openWebhookModal(id);
+          });
+        });
+
+      } catch (err) {
+        mainPane.innerHTML = `<div class="card error-pane">${icon("alert")} Failed to load webhooks: ${esc(err.message)}</div>`;
+      }
+    }
+
+    async function openWebhookModal(whId) {
+      try {
+        const res = await LD.call("webhooks_get", { name: site.name, id: whId });
+        const wh = res.webhook;
+        if (!wh) return;
+
+        let formattedBody = wh.body || "";
+        try {
+          formattedBody = JSON.stringify(JSON.parse(wh.body), null, 2);
+        } catch {}
+
+        modal({
+          title: `Webhook: ${wh.method} ${wh.uri}`,
+          html: `
+            <div style="display:flex;flex-direction:column;gap:14px;max-height:75vh;overflow-y:auto">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="perf-status-badge ${wh.status >= 500 ? 's5xx' : (wh.status >= 400 ? 's4xx' : 's2xx')}">${wh.status}</span>
+                  <span class="perf-method ${(wh.method || 'post').toLowerCase()}">${esc(wh.method)}</span>
+                  <b style="font-family:var(--mono);font-size:13px">${esc(wh.url || wh.uri)}</b>
+                </div>
+                <div class="muted sm">${esc(wh.created_at || "")} · ${wh.duration_ms || 0} ms</div>
+              </div>
+
+              <div>
+                <b style="font-size:12px;margin-bottom:6px;display:block">${window.t ? window.t("webhook_headers", "Headers") : "Headers"}</b>
+                <pre style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:11.5px;max-height:140px;overflow-y:auto;font-family:var(--mono)">${esc(Object.entries(wh.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n"))}</pre>
+              </div>
+
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                  <b style="font-size:12px">${window.t ? window.t("webhook_payload", "Payload / Body") : "Payload / Body"}</b>
+                  <button type="button" class="btn sm ghost" id="modal-btn-copy-body">${icon("copy")}Copy Payload</button>
+                </div>
+                <textarea id="modal-webhook-body" style="width:100%;height:180px;font-family:var(--mono);font-size:12px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;resize:vertical">${esc(formattedBody)}</textarea>
+              </div>
+
+              ${wh.response_preview ? `
+                <div>
+                  <b style="font-size:12px;margin-bottom:6px;display:block">${window.t ? window.t("webhook_response", "Response") : "Response"} (${wh.status})</b>
+                  <pre style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:11.5px;max-height:100px;overflow-y:auto;font-family:var(--mono)">${esc(wh.response_preview)}</pre>
+                </div>
+              ` : ""}
+
+              <div id="modal-replay-result" style="display:none;padding:10px 12px;border-radius:6px;border:1px solid var(--border)"></div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border)">
+                <button type="button" class="btn sm" id="modal-btn-curl">${icon("copy")}${window.t ? window.t("webhook_curl", "Copy as cURL") : "Copy as cURL"}</button>
+                <div class="btn-row">
+                  <button type="button" class="btn sm" data-dismiss>Close</button>
+                  <button type="button" class="btn sm primary" id="modal-btn-replay">${icon("refresh")}${window.t ? window.t("webhook_replay", "Send Replay") : "Send Replay"}</button>
+                </div>
+              </div>
+            </div>
+          `,
+          onOpen: (modalEl) => {
+            $("#modal-btn-copy-body", modalEl)?.addEventListener("click", () => {
+              const ta = $("#modal-webhook-body", modalEl);
+              navigator.clipboard.writeText(ta.value);
+              toast("ok", "Payload copied");
+            });
+
+            $("#modal-btn-curl", modalEl)?.addEventListener("click", async () => {
+              const res = await LD.call("webhooks_curl", { name: site.name, id: wh.id });
+              if (res.curl) {
+                navigator.clipboard.writeText(res.curl);
+                toast("ok", "cURL copied to clipboard");
+              }
+            });
+
+            $("#modal-btn-replay", modalEl)?.addEventListener("click", async () => {
+              const replayBtn = $("#modal-btn-replay", modalEl);
+              const customBody = $("#modal-webhook-body", modalEl).value;
+              const resultBox = $("#modal-replay-result", modalEl);
+              replayBtn.disabled = true;
+              resultBox.style.display = "block";
+              resultBox.className = "loading-pane sm";
+              resultBox.innerHTML = `${icon("pulse")} Sending replay...`;
+
+              try {
+                const rep = await LD.call("webhooks_replay", { name: site.name, id: wh.id, custom_body: customBody });
+                resultBox.className = rep.status >= 200 && rep.status < 400 ? "card ok-pane" : "card warn-pane";
+                resultBox.innerHTML = `
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                    <b>Result: HTTP ${rep.status} (${rep.duration_ms} ms)</b>
+                    ${rep.error ? `<span class="chip sm danger">${esc(rep.error)}</span>` : ""}
+                  </div>
+                  ${rep.body ? `<pre style="margin:0;font-size:11px;max-height:80px;overflow-y:auto;font-family:var(--mono)">${esc(rep.body)}</pre>` : ""}
+                `;
+              } catch (err) {
+                resultBox.className = "card error-pane";
+                resultBox.innerHTML = `Replay error: ${esc(err.message)}`;
+              } finally {
+                replayBtn.disabled = false;
+              }
+            });
+          }
+        });
+      } catch (err) {
+        toast("error", "Failed to inspect webhook", err.message);
       }
     }
 

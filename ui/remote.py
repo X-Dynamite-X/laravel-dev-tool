@@ -682,6 +682,9 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
     # ── long-running tasks (streamed through the TaskRunner) ─
     def build_task(self, action, p):
         """Returns (title, argv, env, stdin_data)."""
+        if action.startswith("forge-"):
+            import forge
+            return forge.build_forge_task(self, action, p)
         server = self.get(p.get("server", ""))
         label = server["name"]
         path = (p.get("path") or "").strip()

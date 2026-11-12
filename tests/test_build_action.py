@@ -1,0 +1,250 @@
+import unittest
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ui"))
+
+import sites
+
+
+class TestBuildAction(unittest.TestCase):
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_rejects_injection_in_site_name(self, mock_php):
+        bad_names = ["a;rm -rf ~", "../x", "a b", "$(id)", "project|ls", "foo`whoami`"]
+        for bad in bad_names:
+            with self.assertRaises(ValueError, msg=f"Should reject bad name: {bad}"):
+                sites.build_action("create", {"name": bad, "php": "8.3"})
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_rejects_unsupported_php_version(self, mock_php):
+        with self.assertRaises(ValueError):
+            sites.build_action("create", {"name": "valid-site", "php": "5.6"})
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_valid_create_action(self, mock_php):
+        task = sites.build_action("create", {
+            "name": "my-cool-site",
+            "php": "8.3",
+            "db": "sqlite",
+            "starter": "none",
+        })
+        self.assertIn("my-cool-site", task["title"])
+        self.assertEqual(task["site"], "my-cool-site")
+        self.assertTrue(len(task["steps"]) > 0)
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    @patch("sites.find_site")
+    def test_worker_action_validation(self, mock_find, mock_php):
+        mock_find.return_value = {"name": "test-site", "path": "/tmp/test-site"}
+        # Valid ops: start, stop, restart
+        task = sites.build_action("worker", {"name": "test-site", "op": "restart"})
+        self.assertIn("Restart", task["title"])
+
+        # Invalid op should be rejected
+        with self.assertRaises(ValueError):
+            sites.build_action("worker", {"name": "test-site", "op": "rm -rf /"})
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_php_install_validation(self, mock_php):
+        # Valid installable version
+        task = sites.build_action("php-install", {"version": "8.1"})
+        self.assertIn("Install PHP 8.1", task["title"])
+
+        # Invalid version
+        with self.assertRaises(ValueError):
+            sites.build_action("php-install", {"version": "9.9"})
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_isolate_validation(self, mock_php):
+        task = sites.build_action("isolate", {"name": "my-site", "version": "8.3"})
+        self.assertIn("Switch my-site to PHP 8.3", task["title"])
+
+        # Uninstalled version
+        with self.assertRaises(ValueError):
+            sites.build_action("isolate", {"name": "my-site", "version": "7.0"})
+
+    def test_shim_validation(self):
+        task = sites.build_action("shim", {"op": "enable"})
+        self.assertIn("Enable PHP CLI Shim", task["title"])
+
+        with self.assertRaises(ValueError):
+            sites.build_action("shim", {"op": "delete-all"})
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_create_with_postgresql_and_addons(self, mock_php):
+        task = sites.build_action("create", {
+            "name": "pgsql-app",
+            "php": "8.4",
+            "db": "pgsql",
+            "starter": "react",
+            "pest": True,
+            "addons": "filament,horizon",
+        })
+        self.assertEqual(task["site"], "pgsql-app")
+        # Check command args
+        cmd = task["steps"][0][1]
+        self.assertIn("pgsql", cmd)
+        self.assertIn("react", cmd)
+        self.assertIn("filament,horizon", cmd)
+
+    def test_service_install_postgresql(self):
+        task = sites.build_action("service-install", {"name": "postgresql"})
+        self.assertIn("Install postgresql", task["title"])
+        self.assertEqual(task["steps"][0][1][-1], "postgresql")
+
+    def test_service_control_actions(self):
+        # Test postgresql service start
+        task_pg = sites.build_action("service", {"unit": "postgresql", "op": "start"})
+        self.assertIn("Start postgresql", task_pg["title"])
+        self.assertEqual(task_pg["steps"][0][1][-2:], ["start", "postgresql"])
+
+        # Test postgres alias restart
+        task_pg_alias = sites.build_action("service", {"unit": "postgres", "op": "restart"})
+        self.assertIn("Restart postgres", task_pg_alias["title"])
+        self.assertEqual(task_pg_alias["steps"][0][1][-2:], ["restart", "postgres"])
+
+        # Test redis-server stop
+        task_redis = sites.build_action("service", {"unit": "redis-server", "op": "stop"})
+        self.assertIn("Stop redis-server", task_redis["title"])
+        self.assertEqual(task_redis["steps"][0][1][-2:], ["stop", "redis-server"])
+
+        # Test all services start and stop
+        task_all_start = sites.build_action("services", {"op": "start"})
+        self.assertIn("Start all services", task_all_start["title"])
+        self.assertEqual(task_all_start["steps"][0][1][-1], "start")
+
+        task_all_stop = sites.build_action("services", {"op": "stop"})
+        self.assertIn("Stop all services", task_all_stop["title"])
+        self.assertEqual(task_all_stop["steps"][0][1][-1], "stop")
+
+        # Test invalid service action
+        with self.assertRaises(ValueError):
+            sites.build_action("service", {"unit": "postgresql", "op": "destroy"})
+
+    def test_service_repair_action(self):
+        task_repair_pg = sites.build_action("service-repair", {"name": "postgresql"})
+        self.assertIn("Repair postgresql", task_repair_pg["title"])
+        self.assertEqual(task_repair_pg["steps"][0][1][-2:], ["service-repair", "postgresql"])
+
+        task_repair_all = sites.build_action("service-repair", {"name": "all"})
+        self.assertIn("Repair all", task_repair_all["title"])
+        self.assertEqual(task_repair_all["steps"][0][1][-2:], ["service-repair", "all"])
+
+    def test_dns_action_validation(self):
+        task = sites.build_action("dns", {"op": "enable"})
+        self.assertIn("Enable Wildcard DNS", task["title"])
+        self.assertIn("enable", task["steps"][0][1])
+
+        with self.assertRaises(ValueError):
+            sites.build_action("dns", {"op": "restart"})
+
+    def test_park_action_validation(self):
+        task = sites.build_action("park", {"op": "disable"})
+        self.assertIn("Disable Parked Directories", task["title"])
+        self.assertIn("disable", task["steps"][0][1])
+
+        with self.assertRaises(ValueError):
+            sites.build_action("park", {"op": "delete"})
+
+    def test_octane_action_validation(self):
+        # Enable frankenphp
+        task = sites.build_action("octane", {"name": "speed-app", "op": "enable", "server": "frankenphp", "workers": "4", "watch": True})
+        self.assertIn("Enable Octane (frankenphp)", task["title"])
+        self.assertEqual(task["site"], "speed-app")
+        cmd = task["steps"][0][1]
+        self.assertIn("enable", cmd)
+        self.assertIn("frankenphp", cmd)
+        self.assertIn("4", cmd)
+        self.assertIn("1", cmd)
+
+        # Reload
+        task = sites.build_action("octane", {"name": "speed-app", "op": "reload"})
+        self.assertIn("Reload Octane", task["title"])
+        self.assertIn("reload", task["steps"][0][1])
+
+        # Disable
+        task = sites.build_action("octane", {"name": "speed-app", "op": "disable"})
+        self.assertIn("Disable Octane", task["title"])
+        self.assertIn("disable", task["steps"][0][1])
+
+        # Invalid server
+        with self.assertRaises(ValueError):
+            sites.build_action("octane", {"name": "speed-app", "op": "enable", "server": "apache"})
+
+        # Invalid op
+        with self.assertRaises(ValueError):
+            sites.build_action("octane", {"name": "speed-app", "op": "destroy"})
+
+    def test_app_update_action(self):
+        task = sites.build_action("app-update", {
+            "download_url": "https://example.com/release.tar.gz",
+            "sha256_url": "https://example.com/release.tar.gz.sha256",
+            "latest_version": "3.5.0",
+        })
+        self.assertEqual(task["title"], "Update Laravel Dev Tool")
+        self.assertEqual(task["steps"][0][0], "py")
+
+    def test_service_instance_actions(self):
+        task = sites.build_action("service-instance-create", {
+            "type": "redis",
+            "instance_name": "cache-2",
+            "port": 6380,
+        })
+        self.assertIn("redis:cache-2", task["title"])
+        self.assertEqual(task["steps"][0][1], [str(sites.CLI), "instance", "create", "redis", "cache-2", "6380"])
+
+        task_del = sites.build_action("service-instance-delete", {
+            "type": "redis",
+            "instance_name": "cache-2",
+        })
+        self.assertIn("Delete Service Instance redis:cache-2", task_del["title"])
+        self.assertEqual(task_del["steps"][0][1], [str(sites.CLI), "instance", "delete", "redis", "cache-2"])
+
+        # Invalid type
+        with self.assertRaises(ValueError):
+            sites.build_action("service-instance-create", {"type": "couchdb", "instance_name": "db1", "port": 5984})
+
+        # Invalid name
+        with self.assertRaises(ValueError):
+            sites.build_action("service-instance-create", {"type": "redis", "instance_name": "bad;injection", "port": 6380})
+
+    def test_team_actions(self):
+        task = sites.build_action("team-apply", {"name": "my-cool-site"})
+        self.assertIn("Apply Team Config", task["title"])
+        self.assertEqual(task["site"], "my-cool-site")
+        self.assertEqual(task["steps"][0][1], [str(sites.CLI), "team", "apply", "my-cool-site"])
+
+        task_exp = sites.build_action("team-export", {"name": "my-cool-site", "filename": "herd.yml"})
+        self.assertIn("Export herd.yml", task_exp["title"])
+        self.assertEqual(task_exp["steps"][0][1], [str(sites.CLI), "team", "export", "my-cool-site", "herd.yml"])
+
+    def test_workspace_actions(self):
+        task = sites.build_action("workspace-create", {
+            "name": "my-cool-site",
+            "branch": "feature/payments",
+        })
+        self.assertIn("feature/payments", task["title"])
+        self.assertEqual(task["site"], "my-cool-site")
+        self.assertEqual(task["steps"][0][1], [str(sites.CLI), "workspace", "create", "my-cool-site", "feature/payments"])
+
+        task_del = sites.build_action("workspace-delete", {
+            "name": "my-cool-site",
+            "branch": "feature/payments",
+        })
+        self.assertIn("Delete Workspace (feature/payments)", task_del["title"])
+        self.assertEqual(task_del["steps"][0][1], [str(sites.CLI), "workspace", "delete", "my-cool-site", "feature/payments"])
+
+    @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
+    def test_php_jit_and_debug(self, mock_php):
+        task_jit = sites.build_action("php-jit", {"version": "8.4"})
+        self.assertIn("Xdebug JIT Trigger", task_jit["title"])
+        self.assertEqual(task_jit["steps"][0][1], [str(sites.CLI), "php-jit", "8.4"])
+
+        task_dbg = sites.build_action("debug-artisan", {"name": "my-cool-site", "args": "migrate"})
+        self.assertIn("Debug artisan migrate", task_dbg["title"])
+        self.assertEqual(task_dbg["steps"][0][1], [str(sites.CLI), "debug", "my-cool-site", "artisan", "migrate"])
+
+
+if __name__ == "__main__":
+    unittest.main()

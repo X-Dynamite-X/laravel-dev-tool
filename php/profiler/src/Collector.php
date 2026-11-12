@@ -12,6 +12,7 @@ class Collector
     protected static int $eventsCount = 0;
     protected static array $cache = ['hits' => 0, 'misses' => 0, 'writes' => 0];
     protected static array $jobs = [];
+    protected static array $dumps = [];
     protected static ?array $response = null;
     protected static bool $initialized = false;
 
@@ -30,6 +31,56 @@ class Collector
         self::$initialized = true;
         self::$appStartTime = microtime(true);
         self::$startTime = defined('LARAVEL_START') ? (float) LARAVEL_START : self::$appStartTime;
+    }
+
+    public static function getSummary(): array
+    {
+        return [
+            'queries' => self::$queries,
+            'http_calls' => self::$httpCalls,
+            'views' => self::$views,
+            'events_count' => self::$eventsCount,
+            'cache' => self::$cache,
+            'jobs' => self::$jobs,
+        ];
+    }
+
+    /** Records dump() output for the Studio Bar (text form, capped). */
+    public static function addDump($value, ?string $label = null): void
+    {
+        if (count(self::$dumps) >= 20 || !class_exists(\Symfony\Component\VarDumper\Cloner\VarCloner::class)) {
+            return;
+        }
+        try {
+            $cloner = new \Symfony\Component\VarDumper\Cloner\VarCloner();
+            $dumper = new \Symfony\Component\VarDumper\Dumper\CliDumper();
+            $dumper->setColors(false);
+            $output = (string) $dumper->dump($cloner->cloneVar($value), true);
+
+            $file = '';
+            $line = 0;
+            foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 12) as $frame) {
+                $f = $frame['file'] ?? '';
+                if ($f && !str_contains($f, DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR) && !str_contains($f, 'laravel-dev') && !str_ends_with($f, 'Collector.php') && !str_ends_with($f, 'ProfilerServiceProvider.php')) {
+                    $file = $f;
+                    $line = (int) ($frame['line'] ?? 0);
+                    break;
+                }
+            }
+
+            self::$dumps[] = [
+                'label' => $label,
+                'output' => strlen($output) > 8192 ? substr($output, 0, 8192) . "\n…" : rtrim($output),
+                'file' => $file,
+                'line' => $line,
+            ];
+        } catch (\Throwable $e) {
+        }
+    }
+
+    public static function getDumps(): array
+    {
+        return self::$dumps;
     }
 
     public static function addQuery(object $query): void
@@ -371,6 +422,106 @@ class Collector
                 @socket_sendto($sock, $data, strlen($data), 0, '127.0.0.1', 9913);
                 @socket_close($sock);
             }
+        }
+    }
+
+    public static function captureWebhook(object $request, ?object $response = null): void
+    {
+        try {
+            $uri = '/' . ltrim((string) (method_exists($request, 'path') ? $request->path() : ''), '/');
+            $cleanPath = ltrim($uri, '/');
+
+            $baseDir = function_exists('storage_path') ? storage_path('framework/cache') : sys_get_temp_dir();
+            $patternsFile = $baseDir . '/laravel-dev-webhooks.json';
+            $patterns = ['webhook*', '*/webhook*', 'stripe/*', 'api/payments/*/callback', 'api/webhooks/*'];
+
+            if (is_file($patternsFile)) {
+                $customPatterns = json_decode((string) @file_get_contents($patternsFile), true);
+                if (is_array($customPatterns) && $customPatterns) {
+                    $patterns = $customPatterns;
+                }
+            }
+
+            $matched = false;
+            foreach ($patterns as $pattern) {
+                if (fnmatch($pattern, $cleanPath) || fnmatch($pattern, $uri) || (class_exists(\Illuminate\Support\Str::class) && \Illuminate\Support\Str::is($pattern, $cleanPath))) {
+                    $matched = true;
+                    break;
+                }
+            }
+
+            if (!$matched) {
+                return;
+            }
+
+            $headers = [];
+            if (method_exists($request, 'headers') && isset($request->headers)) {
+                foreach ($request->headers->all() as $k => $v) {
+                    $headers[$k] = is_array($v) ? implode(', ', $v) : (string) $v;
+                }
+            } elseif (function_exists('getallheaders')) {
+                $headers = getallheaders() ?: [];
+            }
+
+            $rawBody = '';
+            if (method_exists($request, 'getContent')) {
+                $rawBody = (string) $request->getContent();
+            } else {
+                $rawBody = (string) @file_get_contents('php://input');
+            }
+
+            // Cap at 256KB
+            if (strlen($rawBody) > 262144) {
+                $rawBody = substr($rawBody, 0, 262144);
+            }
+
+            $statusCode = 200;
+            if ($response && method_exists($response, 'getStatusCode')) {
+                $statusCode = $response->getStatusCode();
+            }
+
+            $respContent = '';
+            if ($response && method_exists($response, 'getContent')) {
+                $respContent = substr((string) $response->getContent(), 0, 8192);
+            }
+
+            $webhookDir = $baseDir . '/laravel-dev-webhooks';
+            if (!is_dir($webhookDir)) {
+                @mkdir($webhookDir, 0777, true);
+            }
+
+            $now = microtime(true);
+            $durationMs = round((microtime(true) - self::$startTime) * 1000, 2);
+            $id = 'whk-' . round($now, 3) . '-' . bin2hex(random_bytes(4));
+
+            $data = [
+                'id' => $id,
+                'time' => $now,
+                'created_at' => date('Y-m-d H:i:s'),
+                'method' => method_exists($request, 'method') ? $request->method() : ($_SERVER['REQUEST_METHOD'] ?? 'POST'),
+                'uri' => $uri,
+                'url' => method_exists($request, 'fullUrl') ? $request->fullUrl() : $uri,
+                'headers' => $headers,
+                'body' => $rawBody,
+                'status' => $statusCode,
+                'duration_ms' => $durationMs,
+                'response_preview' => $respContent,
+            ];
+
+            $file = $webhookDir . '/' . round($now, 3) . '-' . $id . '.json';
+            @file_put_contents($file, json_encode($data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
+
+            // Prune to latest 200 webhooks
+            $existing = glob($webhookDir . '/*.json');
+            if ($existing && count($existing) > 200) {
+                sort($existing);
+                $toDelete = array_slice($existing, 0, count($existing) - 200);
+                foreach ($toDelete as $oldFile) {
+                    @unlink($oldFile);
+                }
+            }
+        } catch (\Throwable $e) {
+            // Webhook capture must never crash the host application
         }
     }
 }

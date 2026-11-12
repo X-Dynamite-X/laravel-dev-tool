@@ -113,6 +113,48 @@ get_project_field() {
   printf '%s' "$value"
 }
 
+get_project_path() {
+  local name="$1"
+  local p=""
+  p="$(get_project_field "$name" "PROJECT_PATH" 2>/dev/null || true)"
+  if [[ -z "$p" ]]; then
+    p="${LARAVEL_SITES_DIR:-${SITES_DIR:-$HOME/Sites}}/$name"
+  fi
+  printf '%s' "$p"
+}
+
+get_project_domain() {
+  local name="$1"
+  local d=""
+  d="$(get_project_field "$name" "DOMAIN" 2>/dev/null || true)"
+  printf '%s' "${d:-${name}.test}"
+}
+
+get_project_php_version() {
+  local name="$1"
+  local v=""
+  v="$(get_project_field "$name" "PHP_VERSION" 2>/dev/null || true)"
+  # While a site runs on Octane its vhost is a proxy with no PHP-FPM socket to detect the
+  # version from, so use the version saved when Octane was enabled.
+  if [[ -z "$v" ]]; then
+    v="$(get_project_field "$name" "OCTANE_PHP" 2>/dev/null || true)"
+  fi
+  if [[ -z "$v" ]]; then
+    local p
+    p="$(get_project_path "$name")"
+    if [[ -f "$p/.php-version" ]]; then
+      v="$(head -n1 "$p/.php-version" | tr -d '[:space:]')"
+    fi
+  fi
+  if [[ -z "$v" ]] && declare -F detect_project_php_version >/dev/null 2>&1; then
+    v="$(detect_project_php_version "$name" 2>/dev/null || true)"
+  fi
+  if [[ -z "$v" ]] && declare -F default_php_version >/dev/null 2>&1; then
+    v="$(default_php_version 2>/dev/null || true)"
+  fi
+  printf '%s' "${v:-8.3}"
+}
+
 list_registered_project_names() {
   local dir file
   dir="$(registry_dir)"

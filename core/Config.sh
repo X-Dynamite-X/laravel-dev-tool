@@ -31,3 +31,20 @@ load_config() {
   LARAVEL_SITES_DIR="${LARAVEL_SITES_DIR:-$SITES_DIR}"
   SITES_DIR="$LARAVEL_SITES_DIR"
 }
+
+detect_package_manager() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "pacman"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    echo "yum"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "zypper"
+  else
+    echo ""
+  fi
+}
+
