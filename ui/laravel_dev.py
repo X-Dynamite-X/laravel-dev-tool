@@ -548,9 +548,37 @@ def parse_laravel_logs(
 
     Does not send raw and entries together. Generates stable IDs based on inode and byte offset.
     """
+    all_files = list_log_files(site_path)
+
+    if file_name == "__all__":
+        all_entries = []
+        for fn in all_files:
+            if fn == "__all__":
+                continue
+            sub = parse_laravel_logs(site_path, file_name=fn, offset=0, inode=0, mode="structured", max_entries=max_entries)
+            all_entries.extend(sub.get("entries", []))
+        all_entries.sort(key=lambda x: x.get("date", ""), reverse=True)
+        stats = {
+            "total": len(all_entries),
+            "errors": sum(1 for e in all_entries if e["level"] in ("EMERGENCY", "ALERT", "CRITICAL", "ERROR")),
+            "warnings": sum(1 for e in all_entries if e["level"] == "WARNING"),
+            "info": sum(1 for e in all_entries if e["level"] in ("NOTICE", "INFO", "DEBUG")),
+        }
+        return {
+            "exists": bool(all_entries),
+            "reset": True,
+            "entries": all_entries[:max_entries],
+            "raw": "",
+            "stats": stats,
+            "offset": 0,
+            "inode": 0,
+            "file_size": 0,
+            "log_files": all_files,
+            "current_file": "__all__",
+        }
+
     clean_file = Path(file_name or "laravel.log").name
     log_file = Path(site_path) / "storage" / "logs" / clean_file
-    all_files = list_log_files(site_path)
 
     if not log_file.is_file():
         return {
@@ -650,6 +678,13 @@ def parse_laravel_logs(
             if current_entry is not None:
                 current_entry["trace"] = "\n".join(current_entry["trace_lines"]).strip()
                 del current_entry["trace_lines"]
+                full_text = current_entry["message"] + " " + current_entry["trace"]
+                for field in ("request_id", "trace_id", "job_id"):
+                    m_id = re.search(rf'"{field}"\s*:\s*"([^"]+)"', full_text, re.IGNORECASE)
+                    if not m_id:
+                        m_id = re.search(rf'\b{field}=([a-zA-Z0-9_\-\.]+)', full_text, re.IGNORECASE)
+                    if m_id:
+                        current_entry[field] = m_id.group(1)
                 entries.append(current_entry)
 
             lvl = m.group("level").upper()
@@ -668,6 +703,13 @@ def parse_laravel_logs(
     if current_entry is not None:
         current_entry["trace"] = "\n".join(current_entry["trace_lines"]).strip()
         del current_entry["trace_lines"]
+        full_text = current_entry["message"] + " " + current_entry["trace"]
+        for field in ("request_id", "trace_id", "job_id"):
+            m_id = re.search(rf'"{field}"\s*:\s*"([^"]+)"', full_text, re.IGNORECASE)
+            if not m_id:
+                m_id = re.search(rf'\b{field}=([a-zA-Z0-9_\-\.]+)', full_text, re.IGNORECASE)
+            if m_id:
+                current_entry[field] = m_id.group(1)
         entries.append(current_entry)
 
     stats = {

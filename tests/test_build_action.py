@@ -51,9 +51,14 @@ class TestBuildAction(unittest.TestCase):
         task = sites.build_action("php-install", {"version": "8.1"})
         self.assertIn("Install PHP 8.1", task["title"])
 
+        task_up = sites.build_action("php-update", {"version": "8.4"})
+        self.assertIn("Update PHP 8.4", task_up["title"])
+
         # Invalid version
         with self.assertRaises(ValueError):
             sites.build_action("php-install", {"version": "9.9"})
+        with self.assertRaises(ValueError):
+            sites.build_action("php-update", {"version": "9.9"})
 
     @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
     def test_isolate_validation(self, mock_php):
@@ -80,6 +85,9 @@ class TestBuildAction(unittest.TestCase):
             "starter": "react",
             "pest": True,
             "addons": "filament,horizon",
+            "git": True,
+            "boost": True,
+            "using": "laravel/breeze",
         })
         self.assertEqual(task["site"], "pgsql-app")
         # Check command args
@@ -87,6 +95,9 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("pgsql", cmd)
         self.assertIn("react", cmd)
         self.assertIn("filament,horizon", cmd)
+        self.assertIn("--git", cmd)
+        self.assertIn("--boost", cmd)
+        self.assertIn("--using=laravel/breeze", cmd)
 
     def test_service_install_postgresql(self):
         task = sites.build_action("service-install", {"name": "postgresql"})
@@ -144,8 +155,29 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("Disable Parked Directories", task["title"])
         self.assertIn("disable", task["steps"][0][1])
 
+        task_add = sites.build_action("park", {"op": "add", "path": "/home/user/Sites"})
+        self.assertIn("Add Parked Directory", task_add["title"])
+        self.assertIn("add", task_add["steps"][0][1])
+        self.assertIn("/home/user/Sites", task_add["steps"][0][1])
+
         with self.assertRaises(ValueError):
             sites.build_action("park", {"op": "delete"})
+
+    def test_proxy_and_directory_listing_action_validation(self):
+        task = sites.build_action("proxy", {"name": "my-api", "url": "http://127.0.0.1:8000"})
+        self.assertIn("Create Proxy", task["title"])
+        self.assertEqual(task["steps"][0][1][-2:], ["my-api", "http://127.0.0.1:8000"])
+
+        task_unproxy = sites.build_action("unproxy", {"name": "my-api"})
+        self.assertIn("Remove Proxy", task_unproxy["title"])
+        self.assertEqual(task_unproxy["steps"][0][1][-1], "my-api")
+
+        task_dl = sites.build_action("directory-listing", {"name": "my-site", "value": "on"})
+        self.assertIn("Directory Listing ON", task_dl["title"])
+        self.assertEqual(task_dl["steps"][0][1][-2:], ["my-site", "on"])
+
+        with self.assertRaises(ValueError):
+            sites.build_action("directory-listing", {"name": "my-site", "value": "invalid"})
 
     def test_octane_action_validation(self):
         # Enable frankenphp
@@ -201,6 +233,15 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("Delete Service Instance redis:cache-2", task_del["title"])
         self.assertEqual(task_del["steps"][0][1], [str(sites.CLI), "instance", "delete", "redis", "cache-2"])
 
+        task_clone = sites.build_action("service-instance-clone", {
+            "type": "redis",
+            "source_name": "cache-2",
+            "target_name": "cache-3",
+            "port": 6381,
+        })
+        self.assertIn("redis:cache-2 -> cache-3", task_clone["title"])
+        self.assertEqual(task_clone["steps"][0][1], [str(sites.CLI), "instance", "clone", "redis", "cache-2", "cache-3", "6381"])
+
         # Invalid type
         with self.assertRaises(ValueError):
             sites.build_action("service-instance-create", {"type": "couchdb", "instance_name": "db1", "port": 5984})
@@ -228,12 +269,30 @@ class TestBuildAction(unittest.TestCase):
         self.assertEqual(task["site"], "my-cool-site")
         self.assertEqual(task["steps"][0][1], [str(sites.CLI), "workspace", "create", "my-cool-site", "feature/payments"])
 
+        task_clone = sites.build_action("workspace-create", {
+            "name": "my-cool-site",
+            "branch": "feature/payments",
+            "database": "clone",
+            "no_migrate": True,
+        })
+        self.assertEqual(task_clone["steps"][0][1], [str(sites.CLI), "workspace", "create", "my-cool-site", "feature/payments", "--database=clone", "--no-migrate"])
+
         task_del = sites.build_action("workspace-delete", {
             "name": "my-cool-site",
             "branch": "feature/payments",
+            "keep_database": True,
         })
         self.assertIn("Delete Workspace (feature/payments)", task_del["title"])
-        self.assertEqual(task_del["steps"][0][1], [str(sites.CLI), "workspace", "delete", "my-cool-site", "feature/payments"])
+        self.assertEqual(task_del["steps"][0][1], [str(sites.CLI), "workspace", "delete", "my-cool-site", "feature/payments", "--keep-database"])
+
+        task_merge = sites.build_action("workspace-merge", {
+            "name": "my-cool-site",
+            "branch": "feature/payments",
+            "target_branch": "main",
+            "push": True,
+        })
+        self.assertIn("Merge Workspace (feature/payments)", task_merge["title"])
+        self.assertEqual(task_merge["steps"][0][1], [str(sites.CLI), "workspace", "merge", "my-cool-site", "feature/payments", "main", "--push"])
 
     @patch("sites.php_versions", return_value=["8.2", "8.3", "8.4"])
     def test_php_jit_and_debug(self, mock_php):
@@ -244,6 +303,14 @@ class TestBuildAction(unittest.TestCase):
         task_dbg = sites.build_action("debug-artisan", {"name": "my-cool-site", "args": "migrate"})
         self.assertIn("Debug artisan migrate", task_dbg["title"])
         self.assertEqual(task_dbg["steps"][0][1], [str(sites.CLI), "debug", "my-cool-site", "artisan", "migrate"])
+
+        task_pool = sites.build_action("php-debug-pool", {"version": "8.4", "op": "enable"})
+        self.assertIn("Enable PHP 8.4 Debug Pool", task_pool["title"])
+        self.assertEqual(task_pool["steps"][0][1], [str(sites.CLI), "php-debug-pool", "8.4", "enable"])
+
+        task_cov = sites.build_action("coverage", {"name": "my-cool-site", "args": "artisan test --filter=UserTest"})
+        self.assertIn("Test Coverage (Xdebug) · my-cool-site", task_cov["title"])
+        self.assertEqual(task_cov["steps"][0][1], [str(sites.CLI), "coverage", "my-cool-site", "artisan", "test", "--filter=UserTest"])
 
 
 if __name__ == "__main__":

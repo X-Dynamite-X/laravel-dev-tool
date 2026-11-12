@@ -9,3 +9,10 @@ Terminal=false
 Categories=Development;WebDevelopment;
 StartupNotify=true
 StartupWMClass=laravel-dev
+Actions=Mail;
+
+[Desktop Action Mail]
+Name=Open Mailbox (Mailpit)
+Name[ar]=فتح صندوق البريد (Mailpit)
+Exec=xdg-open http://127.0.0.1:8025
+Icon=mail-unread

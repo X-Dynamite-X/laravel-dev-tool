@@ -471,3 +471,63 @@ install_cloudflared() {
   echo "Failed to auto-install cloudflared. Please download it manually from https://github.com/cloudflare/cloudflared/releases"
   return 1
 }
+
+tunnel_oauth_info() {
+  local project="$1"
+  local fmt="${2:-text}"
+  local url
+  url="$(get_tunnel_url "$project" 2>/dev/null || echo "")"
+  local domain
+  domain="$(get_project_field "$project" "DOMAIN" 2>/dev/null || echo "${project}.test")"
+  local base_url="${url:-https://${domain}}"
+
+  python3 -c "
+import json, sys
+project = '$project'
+base = '$base_url'
+fmt = '$fmt'
+domain = '$domain'
+tunnel_url = '$url'
+
+data = {
+    'project': project,
+    'base_url': base,
+    'tunnel_active': bool(tunnel_url),
+    'tunnel_url': tunnel_url,
+    'local_url': f'https://{domain}',
+    'oauth_callbacks': {
+        'default': f'{base}/auth/callback',
+        'github': f'{base}/auth/github/callback',
+        'google': f'{base}/auth/google/callback',
+        'facebook': f'{base}/auth/facebook/callback'
+    },
+    'webhooks': {
+        'stripe': f'{base}/stripe/webhook',
+        'paddle': f'{base}/paddle/webhook',
+        'generic': f'{base}/webhook'
+    }
+}
+
+if fmt in ('--json', 'json'):
+    print(json.dumps(data, indent=2))
+    sys.exit(0)
+
+print('=' * 75)
+print(f'OAuth & Webhook Callback Helper · {project}')
+print('=' * 75)
+if tunnel_url:
+    print(f'Public Tunnel URL:  {tunnel_url}')
+else:
+    print(f'Local Test URL:     https://{domain} (Tunnel not running)')
+print(f'Live Helper Webpage: {base}/_laravel_dev/oauth')
+print('-' * 75)
+print('OAuth Callback URLs (copy into GitHub / Google Console / OAuth App):')
+for k, v in data['oauth_callbacks'].items():
+    print(f'  {k.capitalize():<12} -> {v}')
+print('-' * 75)
+print('Webhook Endpoint URLs (copy into Stripe / Webhook settings):')
+for k, v in data['webhooks'].items():
+    print(f'  {k.capitalize():<12} -> {v}')
+print('=' * 75)
+"
+}

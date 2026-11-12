@@ -112,6 +112,7 @@ node_use_project() {
 
   if [[ -d "$dir" ]]; then
     printf "%s\n" "$version" > "$dir/.node-version"
+    printf "%s\n" "$version" > "$dir/.nvmrc"
   fi
 
   update_project_record "$name" "NODE_VERSION" "$version"

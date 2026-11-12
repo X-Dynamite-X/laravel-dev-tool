@@ -119,6 +119,21 @@ get_php_socket() {
   echo "/run/php/php${version}-fpm.sock"
 }
 
+get_php_debug_socket() {
+  local version="$1"
+  local candidates=(
+    "/run/php/php${version}-fpm-debug.sock"
+    "/run/php-fpm/php${version}-fpm-debug.sock"
+  )
+  for s in "${candidates[@]}"; do
+    if [[ -S "$s" ]]; then
+      echo "$s"
+      return 0
+    fi
+  done
+  echo "/run/php/php${version}-fpm-debug.sock"
+}
+
 php_fpm_unit() {
   local version="$1"
   if command -v systemctl >/dev/null 2>&1; then
@@ -247,6 +262,130 @@ php_xdebug_configure_jit() {
   echo "Xdebug configured in JIT (Just-In-Time trigger) mode for PHP $version."
   echo "Debug a web request: add ?XDEBUG_TRIGGER=LARAVEL_DEV or set the XDEBUG_TRIGGER=LARAVEL_DEV cookie."
   echo "Debug artisan:       laravel-dev debug <project> artisan <command>"
+}
+
+php_fpm_manage_debug_pool() {
+  local version="$1"
+  local action="${2:-enable}" # enable | disable | status
+  local nodot="${version//./}"
+
+  local pool_dir=""
+  local candidates=(
+    "/etc/php/${version}/fpm/pool.d"
+    "/etc/php-fpm.d"
+    "/etc/php/php-fpm.d"
+    "/var/opt/remi/php${nodot}/etc/php-fpm.d"
+  )
+  for c in "${candidates[@]}"; do
+    if [[ -d "$c" ]]; then
+      pool_dir="$c"
+      break
+    fi
+  done
+
+  local conf_file="${pool_dir}/laravel-dev-debug.conf"
+  local sock="/run/php/php${version}-fpm-debug.sock"
+
+  if [[ "$action" == "status" ]]; then
+    if [[ -f "$conf_file" ]]; then
+      echo "Debug pool for PHP $version: enabled ($sock)"
+      return 0
+    else
+      echo "Debug pool for PHP $version: disabled"
+      return 1
+    fi
+  elif [[ "$action" == "disable" ]]; then
+    require_system_access
+    if [[ -f "$conf_file" ]]; then
+      sudo_cmd rm -f "$conf_file"
+      restart_php_fpm "$version"
+    fi
+    echo "Debug pool for PHP $version disabled."
+    return 0
+  fi
+
+  require_system_access
+  if [[ -z "$pool_dir" ]]; then
+    echo "Error: PHP-FPM pool directory not found for PHP $version." >&2
+    return 1
+  fi
+
+  local user="www-data" group="www-data"
+  id -u www-data >/dev/null 2>&1 || user="nginx"
+  id -g www-data >/dev/null 2>&1 || group="nginx"
+
+  cat <<EOF | sudo_cmd tee "$conf_file" >/dev/null
+[laravel-dev-debug-${version}]
+user = $user
+group = $group
+listen = $sock
+listen.owner = $user
+listen.group = $group
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 5
+pm.process_idle_timeout = 60s
+php_admin_value[xdebug.mode] = debug,develop
+php_admin_value[xdebug.start_with_request] = yes
+php_admin_value[xdebug.client_host] = 127.0.0.1
+php_admin_value[xdebug.client_port] = 9003
+EOF
+
+  restart_php_fpm "$version"
+  echo "PHP-FPM debug pool configured for PHP $version at $sock"
+}
+
+php_coverage_command() {
+  local project="$1"
+  shift || true
+
+  local project_path
+  project_path="$(get_project_path "$project" 2>/dev/null || echo "")"
+  if [[ -z "$project_path" || ! -d "$project_path" ]]; then
+    project_path="${SITES_DIR:-$HOME/Sites}/$project"
+  fi
+  if [[ ! -d "$project_path" ]]; then
+    echo "Error: Project directory '$project_path' not found." >&2
+    return 1
+  fi
+
+  local version
+  version="$(get_project_php_version "$project" 2>/dev/null || echo "8.3")"
+  local bin="php${version}"
+  command -v "$bin" >/dev/null 2>&1 || bin="php"
+
+  local cmd=()
+  if [[ $# -eq 0 ]]; then
+    if [[ -f "$project_path/artisan" ]]; then
+      cmd=("$bin" "artisan" "test" "--coverage")
+    elif [[ -x "$project_path/vendor/bin/pest" ]]; then
+      cmd=("$bin" "$project_path/vendor/bin/pest" "--coverage")
+    elif [[ -x "$project_path/vendor/bin/phpunit" ]]; then
+      cmd=("$bin" "$project_path/vendor/bin/phpunit" "--coverage")
+    else
+      cmd=("$bin" "artisan" "test" "--coverage")
+    fi
+  else
+    if [[ "$1" == "artisan" ]]; then
+      shift
+      cmd=("$bin" "artisan" "$@")
+    elif [[ "$1" == "pest" ]]; then
+      shift
+      cmd=("$bin" "$project_path/vendor/bin/pest" "$@")
+    elif [[ "$1" == "phpunit" ]]; then
+      shift
+      cmd=("$bin" "$project_path/vendor/bin/phpunit" "$@")
+    else
+      cmd=("$@")
+    fi
+  fi
+
+  echo "Running test coverage with Xdebug for '$project' (PHP $version)..."
+  (
+    cd "$project_path"
+    export XDEBUG_MODE=coverage
+    exec "${cmd[@]}"
+  )
 }
 
 php_debug_artisan() {
@@ -430,6 +569,39 @@ php_install_version() {
   esac
 
   echo "PHP $version installed successfully!"
+}
+
+php_update_version() {
+  local version="$1"
+  require_system_access
+
+  local pkg_manager
+  pkg_manager="$(detect_package_manager)"
+
+  echo "Checking updates for PHP $version..."
+  case "$pkg_manager" in
+    apt)
+      sudo_cmd apt-get update -qq
+      sudo_cmd apt-get install --only-upgrade -y "php${version}*" 2>/dev/null || sudo_cmd apt-get install --only-upgrade -y "php${version}"
+      ;;
+    dnf)
+      sudo_cmd dnf upgrade -y "php${version}*"
+      ;;
+    pacman)
+      sudo_cmd pacman -Sy --noconfirm "php${version}" 2>/dev/null || sudo_cmd pacman -Sy --noconfirm php
+      ;;
+    apk)
+      sudo_cmd apk upgrade "php${version}*" 2>/dev/null || sudo_cmd apk upgrade "php${version/./}"
+      ;;
+    *)
+      echo "Error: unsupported package manager"
+      return 1
+      ;;
+  esac
+
+  # Restart FPM service to pick up new patch release
+  php_fpm_service_action "restart" "$version" 2>/dev/null || true
+  echo "PHP $version updated to latest available release."
 }
 
 php_installable_versions() {

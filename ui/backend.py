@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -369,6 +370,21 @@ class Backend:
     def api_site(self, p):
         return sites.site_details(require(NAME_RE, p.get("name"), "site name"))
 
+    def api_site_services_get(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        import site_services
+        return {"ok": True, "services": site_services.get_site_services(site["path"])}
+
+    def api_site_services_set(self, p):
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        category = str(p.get("category") or "").strip()
+        option = str(p.get("option") or "").strip()
+        db_name = p.get("database_name")
+        import site_services
+        return site_services.set_site_service(site["path"], category, option, database_name=db_name)
+
     def api_services(self, _p):
         return sites.list_services()
 
@@ -475,6 +491,11 @@ class Backend:
             "clients": mcp_server.client_configs(),
         }
 
+    def api_agent_docs_write(self, p):
+        import agent_cli
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        return agent_cli.write_agent_instructions(site)
+
     def api_mcp_test(self, _p):
         import mcp_server
         return mcp_server.self_test(str(sites.CLI))
@@ -483,27 +504,37 @@ class Backend:
         return self.ai_settings.public()
 
     def api_ai_settings_save(self, p):
-        api_key = p.get("api_key")
-        if p.get("clear_key"):
-            api_key = ""
-        elif not api_key:
-            api_key = None  # keep the stored key
+        """Saves what the page sends; a missing field keeps its stored value."""
+        def opt(name):
+            return str(p[name]) if p.get(name) is not None else None
+        api_key = "" if p.get("clear_key") else (opt("api_key") or None)  # empty = keep the stored key
         try:
-            return self.ai_settings.save(
-                provider=str(p.get("provider") or "ollama"),
-                model=str(p.get("model") or ""),
-                ollama_url=str(p.get("ollama_url") or ""),
-                api_key=str(api_key) if api_key is not None else None,
-            )
+            return self.ai_settings.save(provider=opt("provider"), model=opt("model"), ollama_url=opt("ollama_url"),
+                                         api_key=api_key, custom_url=opt("custom_url"))
         except VaultError as exc:
             raise ValueError(str(exc)) from exc
 
-    def api_ai_test(self, _p):
-        cfg = self.ai_settings.call_config()
+    def api_ai_models(self, p):
+        """Models of a provider for the model picker (loaded with that provider's saved key)."""
+        provider = str(p.get("provider") or "") or None
+        try:
+            cfg = self.ai_settings.call_config(provider)
+        except ValueError as exc:  # vault locked
+            return {"models": [], "error": str(exc), "live": False}
+        return ai_assistant.list_models(cfg, refresh=bool(p.get("refresh")))
+
+    def api_ai_test(self, p):
+        try:
+            cfg = self.ai_settings.call_config(str(p.get("provider") or "") or None)
+        except ValueError as exc:
+            return {"ok": False, "provider": str(p.get("provider") or ""), "error": str(exc)}
+        label = ai_assistant.provider_label(cfg["provider"])
+        started = time.monotonic()
         reply, err = ai_assistant.ask_llm("Reply with the single word: pong", cfg)
         if err:
-            return {"ok": False, "provider": cfg["provider"], "error": err}
-        return {"ok": True, "provider": cfg["provider"], "reply": (reply or "").strip()[:200]}
+            return {"ok": False, "provider": label, "error": err}
+        return {"ok": True, "provider": label, "model": cfg.get("model") or ai_assistant.DEFAULT_MODELS.get(cfg["provider"], ""),
+                "reply": (reply or "").strip()[:200], "ms": int((time.monotonic() - started) * 1000)}
 
     def api_ai_propose_fix(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -1779,6 +1810,269 @@ cat "$KEY_FILE.pub"
             site_path = site["path"]
         import vite_watcher
         return vite_watcher.stop_vite(site_path)
+
+    def api_vite_ensure(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        wait = bool(p.get("wait", True))
+        timeout = float(p.get("timeout", 10.0))
+        import vite_watcher
+        return vite_watcher.ensure_vite_running(site_path, wait=wait, timeout=timeout)
+
+    def api_vite_touch(self, p):
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path:
+            site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+            site_path = site["path"]
+        import vite_watcher
+        vite_watcher.touch_vite_activity(site_path)
+        return {"ok": True}
+
+    # ── Laravel Cloud CLI Integration (Stage 12) ───────────────────────────
+    def api_cloud_status(self, p):
+        import laravel_cloud
+        cli_st = laravel_cloud.get_cloud_cli_status()
+        site_st = None
+        site_name = str(p.get("name") or "").strip()
+        site_path = str(p.get("site_path") or "").strip()
+        if not site_path and site_name:
+            try:
+                site = sites.find_site(site_name)
+                if site:
+                    site_path = site["path"]
+            except Exception:
+                pass
+        if site_path:
+            site_st = laravel_cloud.get_project_cloud_status(site_path)
+        return {"ok": True, "cli": cli_st, "project": site_st}
+
+    def api_cloud_link(self, p):
+        import laravel_cloud
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        app_name = str(p.get("app_name") or site["name"]).strip()
+        env = str(p.get("environment") or "production").strip()
+        return laravel_cloud.link_project_cloud(site["path"], app_name, environment=env)
+
+    def api_cloud_deploy(self, p):
+        import laravel_cloud
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        env = str(p.get("environment") or "production").strip()
+        branch = str(p.get("branch") or "").strip() or None
+        return laravel_cloud.deploy_project_cloud(site["path"], environment=env, branch=branch)
+
+    # ── In-Browser Studio & Studio Agent (Stage 13) ────────────────────────
+    def api_studio_agents_list(self, _p):
+        import studio_agent
+        agents = studio_agent.detect_installed_agents(self.ai_settings)
+        return {"ok": True, "agents": agents, "count": len(agents)}
+
+    def api_studio_agent_run(self, p):
+        """One turn of a saved Studio conversation (creates the conversation when none is given)."""
+        import studio_agent
+        import studio_history
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        prompt = str(p.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Prompt cannot be empty.")
+        agent_id = str(p.get("agent_id") or "auto").strip()
+        conv_id = str(p.get("conversation_id") or "").strip()
+        conv = studio_history.get(site_name, conv_id) if conv_id else studio_history.create(site_name, agent_id)
+        res = studio_agent.run_studio_agent_task(
+            site["path"], prompt, agent_id=agent_id, conversation=conv, ai_settings=self.ai_settings,
+            allow_edits=bool(p.get("allow_edits")), mcp_cli=str(sites.CLI) if sites.MANAGED else "",
+            model=str(p.get("model") or ""), effort=str(p.get("effort") or ""),
+        )
+        if "agent" not in res:  # the project directory is missing: nothing ran
+            raise ValueError(res.get("error") or "Agent could not run.")
+        conv = studio_history.append(site_name, conv["id"], [
+            {"role": "user", "text": prompt},
+            {"role": "agent", "text": res.get("reply") or "", "agent": res.get("agent"), "source": res.get("source"),
+             "model": res.get("model") or "", "effort": res.get("effort") or "", "files_changed": res.get("files_changed") or [],
+             "error": res.get("error") or "",
+             "activity": res.get("activity") or [], "duration": res.get("duration") or 0},
+        ], agent_id=res.get("agent_id"), agent=res.get("agent"), session_id=res.get("session_id") or "",
+                        model=res.get("model") or "")
+        res["conversation_id"] = conv["id"]
+        res["conversation_title"] = conv["title"]
+        return res
+
+    def api_studio_agent_models(self, p):
+        import studio_agent
+        agent_id = require(re.compile(r"^[a-z_]{1,32}$"), p.get("agent_id") or "", "agent id")
+        return studio_agent.list_agent_models(agent_id, self.ai_settings, refresh=bool(p.get("refresh")))
+
+    def api_studio_agent_start(self, p):
+        """Starts a Studio turn in the background and streams it to the page:
+        {"type": "studio", "run_id", "events": [{"delta": text} | {"activity": {...}}, …]} while the agent
+        works (the answer text and what it does on the way: thinking, tool calls — see
+        studio_agent._ActivityStream), then {"type": "studio", "run_id", "finished": true, "result": {...}}
+        (the same result as studio_agent_run). Stop it with studio_agent_cancel."""
+        import studio_agent
+        import studio_history
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        prompt = str(p.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Prompt cannot be empty.")
+        agent_id = str(p.get("agent_id") or "auto").strip()
+        conv_id = str(p.get("conversation_id") or "").strip()
+        conv = studio_history.get(site_name, conv_id) if conv_id else studio_history.create(site_name, agent_id)
+        run_id = uuid.uuid4().hex[:12]
+        cancel = threading.Event()
+        runs = self.__dict__.setdefault("_studio_runs", {})
+        runs[run_id] = cancel
+        post = lambda event: self.shell.post(self.emit, event)  # noqa: E731 — eval_js belongs on the main thread
+        queue, lock, last = [], threading.Lock(), [0.0]
+
+        def flush(force=False):
+            with lock:
+                if not queue or (not force and time.monotonic() - last[0] < 0.08):
+                    return
+                events = list(queue)
+                queue.clear()
+                last[0] = time.monotonic()
+            post({"type": "studio", "run_id": run_id, "events": events})
+
+        def push(item):
+            with lock:
+                prev = queue[-1] if queue else None
+                # Merge consecutive text pieces and thinking pieces: one event per ~80 ms, not per token.
+                if prev and "delta" in item and "delta" in prev:
+                    prev["delta"] += item["delta"]
+                elif (prev and item.get("activity", {}).get("kind") == "thinking"
+                      and prev.get("activity", {}).get("kind") == "thinking"):
+                    prev["activity"] = {**prev["activity"], "text": prev["activity"]["text"] + item["activity"]["text"]}
+                else:
+                    queue.append(item)
+            flush()
+
+        def on_delta(text):
+            push({"delta": text})
+
+        def on_activity(event):
+            push({"activity": dict(event)})
+
+        perms = self.__dict__.setdefault("_studio_perms", {})
+
+        def ask_permission(request):
+            """Shows the request in Studio and waits for studio_permission_reply (or Stop)."""
+            import studio_permissions
+            waiter = {"run_id": run_id, "event": threading.Event(), "answer": None}
+            perms[request["id"]] = waiter
+            push({"permission": request})
+            flush(force=True)
+            studio_agent.notify_agent_completion(site_name, f"{request['agent']} needs your approval: {request['title']}",
+                                                 "Studio: approval needed")
+            deadline = time.monotonic() + studio_permissions.ANSWER_TIMEOUT
+            try:
+                while not waiter["event"].wait(0.25):
+                    if cancel.is_set() or time.monotonic() > deadline:
+                        break
+            finally:
+                perms.pop(request["id"], None)
+            return waiter["answer"] or {"decision": "deny"}
+
+        # "Allow for this conversation" answers, kept while the app runs.
+        always = self.__dict__.setdefault("_studio_always", {}).setdefault(conv["id"], set())
+
+        def work():
+            try:
+                res = studio_agent.run_studio_agent_task(
+                    site["path"], prompt, agent_id=agent_id, conversation=conv, ai_settings=self.ai_settings,
+                    allow_edits=bool(p.get("allow_edits")), mcp_cli=str(sites.CLI) if sites.MANAGED else "",
+                    on_delta=on_delta, cancel=cancel, model=str(p.get("model") or ""),
+                    on_activity=on_activity, think=bool(p.get("think")), effort=str(p.get("effort") or ""),
+                    ask_permission=ask_permission, always_allowed=always)
+                flush(force=True)
+                if "agent" in res:
+                    saved = studio_history.append(site_name, conv["id"], [
+                        {"role": "user", "text": prompt},
+                        {"role": "agent", "text": res.get("reply") or "", "agent": res.get("agent"),
+                         "source": res.get("source"), "model": res.get("model") or "", "effort": res.get("effort") or "", "files_changed": res.get("files_changed") or [],
+                         "error": "" if res.get("cancelled") else (res.get("error") or ""),
+                         "activity": res.get("activity") or [], "duration": res.get("duration") or 0},
+                    ], agent_id=res.get("agent_id"), agent=res.get("agent"), session_id=res.get("session_id") or "",
+                        model=res.get("model") or "")
+                    res["conversation_title"] = saved["title"]
+                res["conversation_id"] = conv["id"]
+            except Exception as exc:  # noqa: BLE001 — shown in the chat
+                res = {"ok": False, "error": str(exc), "reply": str(exc), "conversation_id": conv["id"]}
+            finally:
+                runs.pop(run_id, None)
+            post({"type": "studio", "run_id": run_id, "finished": True, "result": res})
+
+        threading.Thread(target=work, daemon=True, name=f"studio-{run_id}").start()
+        return {"run_id": run_id, "conversation_id": conv["id"]}
+
+    def api_studio_permission_reply(self, p):
+        """The user's answer to a permission request of a running Studio agent:
+        {run_id, request_id, decision: allow | always | deny, input?: the edited command}."""
+        import studio_permissions
+        waiter = self.__dict__.get("_studio_perms", {}).get(str(p.get("request_id") or ""))
+        if waiter is None or waiter["run_id"] != str(p.get("run_id") or ""):
+            return {"ok": False, "error": "This request is no longer waiting for an answer."}
+        decision = str(p.get("decision") or "")
+        if decision not in studio_permissions.DECISIONS:
+            raise ValueError(f"Unknown decision: {decision}")
+        edited = p.get("input")
+        waiter["answer"] = {"decision": decision,
+                            "input": str(edited)[:20000] if isinstance(edited, str) and edited.strip() else None}
+        waiter["event"].set()
+        return {"ok": True}
+
+    def api_studio_agent_cancel(self, p):
+        cancel = self.__dict__.get("_studio_runs", {}).get(str(p.get("run_id") or ""))
+        if cancel is None:
+            return {"ok": False, "running": False}
+        cancel.set()
+        return {"ok": True}
+
+    def api_studio_conversations_list(self, p):
+        import studio_history
+        return {"conversations": studio_history.list_conversations(require(NAME_RE, p.get("name"), "site name"))}
+
+    def api_studio_conversation_get(self, p):
+        import studio_history
+        return studio_history.get(require(NAME_RE, p.get("name"), "site name"), str(p.get("id") or ""))
+
+    def api_studio_conversation_rename(self, p):
+        import studio_history
+        return studio_history.rename(require(NAME_RE, p.get("name"), "site name"), str(p.get("id") or ""), str(p.get("title") or ""))
+
+    def api_studio_conversation_delete(self, p):
+        import studio_history
+        return {"ok": studio_history.delete(require(NAME_RE, p.get("name"), "site name"), str(p.get("id") or ""))}
+
+    def api_studio_revert(self, p):
+        import studio_agent
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        status = p.get("file_status") or {}
+        if not isinstance(status, dict):
+            raise ValueError("file_status must be an object")
+        return studio_agent.revert_agent_changes(site["path"], {str(k): str(v) for k, v in status.items()})
+
+    def api_studio_voice_transcribe(self, p):
+        import studio_agent
+        audio_path = str(p.get("audio_path") or "").strip()
+        return studio_agent.transcribe_audio_whisper(audio_path)
+
+    def api_tinkerwell_open(self, p):
+        import urllib.parse
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        site = sites.find_site(site_name)
+        url = f"tinkerwell://?project={urllib.parse.quote(site['path'])}"
+        import subprocess, shutil
+        if shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", url])
+            except Exception:
+                pass
+        return {"ok": True, "url": url}
 
     # ── Notification & Email Studio (Feature 10) ───────────────────────────
     def api_notifications_list(self, p):

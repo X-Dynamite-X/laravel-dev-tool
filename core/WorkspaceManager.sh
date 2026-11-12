@@ -94,10 +94,44 @@ workspace_create() {
   local project="${1:-}"
   local branch="${2:-}"
   if [[ -z "$project" || -z "$branch" ]]; then
-    echo "Usage: laravel-dev workspace create <project> <branch> [source-branch]" >&2
+    echo "Usage: laravel-dev workspace create <project> <branch> [source-branch] [--database=shared|clone|empty] [--no-migrate]" >&2
     return 1
   fi
-  local source_branch="${3:-}"
+  shift 2 || true
+
+  local source_branch=""
+  local db_mode=""
+  local no_migrate=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --database=*)
+        db_mode="${1#*=}"
+        shift
+        ;;
+      --database)
+        db_mode="${2:-shared}"
+        shift 2 2>/dev/null || shift
+        ;;
+      --no-migrate)
+        no_migrate=1
+        shift
+        ;;
+      --source=*|--from=*)
+        source_branch="${1#*=}"
+        shift
+        ;;
+      -*)
+        shift
+        ;;
+      *)
+        if [[ -z "$source_branch" ]]; then
+          source_branch="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
 
   local project_path project_domain php_version php_socket
   project_path="$(get_project_path "$project" 2>/dev/null || echo "")"
@@ -163,10 +197,32 @@ workspace_create() {
     scheme="https"
   fi
 
-  # Copy .env if exists and update APP_URL
-  if [[ -f "$project_path/.env" && ! -f "$target_wt_path/.env" ]]; then
-    cp "$project_path/.env" "$target_wt_path/.env"
-    sed -i "s|^APP_URL=.*|APP_URL=${scheme}://$workspace_domain|" "$target_wt_path/.env"
+  # Advanced workspace environment, database, and hooks setup via Python
+  local base_dir="${BASE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  if [[ -f "$base_dir/ui/workspaces.py" ]] && command -v python3 >/dev/null 2>&1; then
+    local py_cmd=(
+      python3
+      "$base_dir/ui/workspaces.py"
+      post-create
+      "$project_path"
+      "$target_wt_path"
+      "$branch"
+      "$project_domain"
+      "$scheme"
+    )
+    if [[ -n "$db_mode" ]]; then
+      py_cmd+=( "--database=$db_mode" )
+    fi
+    if [[ "$no_migrate" -eq 1 ]]; then
+      py_cmd+=( "--no-migrate" )
+    fi
+    PYTHONPATH="$base_dir" "${py_cmd[@]}" || echo "Warning: workspace advanced setup had non-fatal warnings."
+  else
+    # Fallback env copy
+    if [[ -f "$project_path/.env" && ! -f "$target_wt_path/.env" ]]; then
+      cp "$project_path/.env" "$target_wt_path/.env"
+      sed -i "s|^APP_URL=.*|APP_URL=${scheme}://$workspace_domain|" "$target_wt_path/.env"
+    fi
   fi
 
   # vendor/ must be a real copy: PHP resolves symlinks in __DIR__, so a symlinked vendor/
@@ -256,9 +312,29 @@ workspace_delete() {
   local project="${1:-}"
   local branch="${2:-}"
   if [[ -z "$project" || -z "$branch" ]]; then
-    echo "Usage: laravel-dev workspace delete <project> <branch>" >&2
+    echo "Usage: laravel-dev workspace delete <project> <branch> [--keep-database] [--keep-files]" >&2
     return 1
   fi
+  shift 2 || true
+
+  local keep_db=0
+  local keep_files=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-database|--keep-db)
+        keep_db=1
+        shift
+        ;;
+      --keep-files)
+        keep_files=1
+        shift
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
 
   local project_path project_domain
   project_path="$(get_project_path "$project" 2>/dev/null || echo "")"
@@ -279,6 +355,22 @@ workspace_delete() {
 
   echo "Removing workspace for branch '$branch'..."
 
+  # Run pre-delete lifecycle hooks and optional database cleanup
+  local base_dir="${BASE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  if [[ -f "$base_dir/ui/workspaces.py" ]] && command -v python3 >/dev/null 2>&1; then
+    local py_del=(
+      python3
+      "$base_dir/ui/workspaces.py"
+      pre-delete
+      "$project_path"
+      "$target_wt_path"
+    )
+    if [[ "$keep_db" -eq 1 ]]; then
+      py_del+=( "--keep-database" )
+    fi
+    PYTHONPATH="$base_dir" "${py_del[@]}" 2>/dev/null || true
+  fi
+
   local vhost_name="laravel-dev-ws-${project}-${sanitized_branch}"
   if [[ -f "/etc/nginx/sites-available/$vhost_name" || -f "/etc/nginx/conf.d/${vhost_name}.conf" || -f "/etc/nginx/http.d/${vhost_name}.conf" ]] || grep -qE "[[:space:]]${workspace_domain}([[:space:]]|$)" /etc/hosts 2>/dev/null; then
     require_system_access
@@ -291,11 +383,85 @@ workspace_delete() {
     fi
   fi
 
-  if [[ -d "$project_path" ]]; then
-    git -C "$project_path" worktree remove "$target_wt_path" --force 2>/dev/null || true
-    git -C "$project_path" worktree prune 2>/dev/null || true
+  if [[ "$keep_files" -eq 0 ]]; then
+    if [[ -d "$project_path" ]]; then
+      git -C "$project_path" worktree remove "$target_wt_path" --force 2>/dev/null || true
+      git -C "$project_path" worktree prune 2>/dev/null || true
+    fi
+    rm -rf "$target_wt_path"
   fi
-  rm -rf "$target_wt_path"
 
   echo "Workspace '$branch' removed successfully."
+}
+
+workspace_merge() {
+  local project="${1:-}"
+  local branch="${2:-}"
+  if [[ -z "$project" || -z "$branch" ]]; then
+    echo "Usage: laravel-dev workspace merge <project> <branch> [target-branch] [--push] [--delete]" >&2
+    return 1
+  fi
+  shift 2 || true
+
+  local target_branch=""
+  local push_flag=""
+  local delete_after=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --push)
+        push_flag="--push"
+        shift
+        ;;
+      --delete)
+        delete_after=1
+        shift
+        ;;
+      --target=*|--into=*)
+        target_branch="${1#*=}"
+        shift
+        ;;
+      -*)
+        shift
+        ;;
+      *)
+        if [[ -z "$target_branch" ]]; then
+          target_branch="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  local project_path
+  project_path="$(get_project_path "$project" 2>/dev/null || echo "")"
+  if [[ -z "$project_path" || ! -d "$project_path" ]]; then
+    project_path="${SITES_DIR:-$HOME/Sites}/$project"
+  fi
+
+  local base_dir="${BASE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  if [[ ! -f "$base_dir/ui/workspaces.py" ]] || ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: Python runtime required for workspace merge." >&2
+    return 1
+  fi
+
+  local py_args=(
+    python3
+    "$base_dir/ui/workspaces.py"
+    merge
+    "$project_path"
+    "$branch"
+  )
+  if [[ -n "$target_branch" ]]; then
+    py_args+=( "--target=$target_branch" )
+  fi
+  if [[ -n "$push_flag" ]]; then
+    py_args+=( "$push_flag" )
+  fi
+
+  PYTHONPATH="$base_dir" "${py_args[@]}" || return 1
+
+  if [[ "$delete_after" -eq 1 ]]; then
+    workspace_delete "$project" "$branch"
+  fi
 }

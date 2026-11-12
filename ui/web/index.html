@@ -55,6 +55,15 @@
               <input id="site-search" type="search" placeholder="Search sites" data-i18n-placeholder="search_sites" autocomplete="off">
               <kbd>Ctrl F</kbd>
             </div>
+            <div class="view-toggles" style="display:inline-flex;gap:4px;align-items:center;">
+              <select id="site-sort" class="select sm" style="font-size:12px;padding:4px 6px;border-radius:6px;" title="Sort sites" aria-label="Sort sites">
+                <option value="name" data-i18n="sort_name">Sort: Name</option>
+                <option value="php" data-i18n="sort_php">Sort: PHP</option>
+                <option value="node" data-i18n="sort_node">Sort: Node</option>
+                <option value="path" data-i18n="sort_path">Sort: Path</option>
+              </select>
+              <button class="btn icon-btn sm" id="toggle-site-view" title="Toggle Grid / List View" aria-label="Toggle Grid / List View"><span data-icon="layout-grid"></span></button>
+            </div>
             <button class="btn icon-btn" id="refresh-sites" title="Refresh (Ctrl R)" aria-label="Refresh sites"><span data-icon="refresh"></span></button>
             <button class="btn primary" id="add-site"><span data-icon="plus"></span><span data-i18n="add_site">Add site</span></button>
           </div>

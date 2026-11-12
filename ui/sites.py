@@ -75,6 +75,11 @@ DEFAULT_PREFS = {
     "notify_log_errors": True,
     "notify_mail": True,
     "notify_task_fail": True,
+    "favorites": [],
+    "collapsed_groups": [],
+    "site_view": "list",
+    "site_sort": "name",
+    "quick_actions": ["browser", "editor", "folder", "terminal"],
 }
 
 PROCESSES = apps.AppProcesses(CONFIG_DIR / "runtime")
@@ -1392,7 +1397,14 @@ def build_action(action, p):
             domain_arg = custom_domain if custom_domain else ""
             addons = (p.get("addons") or "").strip()
             addons_arg = [addons] if addons else []
-            return task(label, [run_step([CLI, "create", name, php(), domain_arg, starter, db_choice, pest_flag] + addons_arg + worker_flag)], name)
+            extra_flags = []
+            if p.get("git"):
+                extra_flags.append("--git")
+            if p.get("boost"):
+                extra_flags.append("--boost")
+            if p.get("using"):
+                extra_flags.append(f"--using={str(p.get('using')).strip()}")
+            return task(label, [run_step([CLI, "create", name, php(), domain_arg, starter, db_choice, pest_flag] + addons_arg + worker_flag + extra_flags)], name)
         dest = root / name
         if dest.exists():
             raise ValueError(f"{dest} already exists")
@@ -1890,6 +1902,12 @@ def build_action(action, p):
             raise ValueError(f"Unsupported PHP version: {version}")
         return task(f"Install PHP {version}", [run_step([CLI, "php-install", version])])
 
+    if action == "php-update":
+        version = (p.get("version") or "").strip()
+        if version not in PHP_INSTALLABLE:
+            raise ValueError(f"Unsupported PHP version: {version}")
+        return task(f"Update PHP {version}", [run_step([CLI, "php", "update", version])])
+
     if action in ("isolate", "site-php"):
         name = require(NAME_RE, p.get("name"), "site name")
         version = (p.get("version") or "").strip()
@@ -1927,6 +1945,21 @@ def build_action(action, p):
             raise ValueError(f"Unknown PHP version: {version}")
         return task(f"Xdebug JIT Trigger · PHP {version}", [run_step([CLI, "php-jit", version])])
 
+    if action == "php-debug-pool":
+        version = (p.get("version") or "").strip()
+        if version not in versions:
+            raise ValueError(f"Unknown PHP version: {version}")
+        op = require(re.compile(r"^(enable|disable)$"), p.get("op") or "enable", "operation")
+        return task(f"{op.capitalize()} PHP {version} Debug Pool", [run_step([CLI, "php-debug-pool", version, op])])
+
+    if action == "coverage":
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        args_str = (p.get("args") or "").strip()
+        cmd = [CLI, "coverage", site_name]
+        if args_str:
+            cmd.extend(require(re.compile(r"^[A-Za-z0-9:._\-\s=/]+$"), args_str, "arguments").split())
+        return task(f"Test Coverage (Xdebug) · {site_name}", [run_step(cmd)], site_name)
+
     if action == "debug-session":
         site_name = require(NAME_RE, p.get("name"), "site name")
         op = require(re.compile(r"^(on|off)$"), p.get("op"), "operation")
@@ -1963,7 +1996,7 @@ def build_action(action, p):
         return task(f"Install PHP {version} {ext}", [run_step([CLI, "php-ext", version, "install", ext])])
 
     if action == "service-install":
-        name = require(re.compile(r"^(mailpit|redis|redis-server|meilisearch|minio|postgresql|postgres)$"), p.get("name"), "service name")
+        name = require(re.compile(r"^(mailpit|redis|redis-server|meilisearch|minio|postgresql|postgres|mongodb|mongod|rustfs|pgvector|postgis)$"), p.get("name"), "service name")
         return task(f"Install {name}", [run_step([CLI, "service-install", name])])
 
     if action == "service-repair":
@@ -2001,8 +2034,26 @@ def build_action(action, p):
         return task(f"{op.capitalize()} Wildcard DNS (*.test)", [run_step([CLI, "dns", op])])
 
     if action == "park":
-        op = require(re.compile(r"^(enable|disable)$"), p.get("op"), "operation")
+        op = require(re.compile(r"^(enable|disable|add|remove|paths)$"), p.get("op"), "operation")
+        path = str(p.get("path") or "").strip()
+        if op in ("add", "remove") and path:
+            return task(f"{op.capitalize()} Parked Directory · {path}", [run_step([CLI, "park", op, path])])
         return task(f"{op.capitalize()} Parked Directories", [run_step([CLI, "park", op])])
+
+    if action == "proxy":
+        name = require(NAME_RE, p.get("name"), "proxy name")
+        url = require(re.compile(r"^(\d{1,5}|[A-Za-z0-9.-]+:\d{1,5}|https?://[A-Za-z0-9.-]+:\d{1,5}/?)$"),
+                      str(p.get("url") or "").strip(), "proxy target (8080, host:8080 or http://host:8080)")
+        return task(f"Create Proxy · {name} -> {url}", [run_step([CLI, "proxy", name, url])], name)
+
+    if action == "unproxy":
+        name = require(NAME_RE, p.get("name"), "proxy name")
+        return task(f"Remove Proxy · {name}", [run_step([CLI, "unproxy", name])], name)
+
+    if action == "directory-listing":
+        name = require(NAME_RE, p.get("name"), "site name")
+        val = require(re.compile(r"^(on|off)$"), p.get("value"), "value")
+        return task(f"Directory Listing {val.upper()} · {name}", [run_step([CLI, "directory-listing", name, val])], name)
 
     if action == "octane":
         site_name = require(NAME_RE, p.get("name"), "site name")
@@ -2035,12 +2086,35 @@ def build_action(action, p):
         cmd = [CLI, "workspace", "create", site_name, branch]
         if source_branch:
             cmd.append(require(re.compile(r"^[A-Za-z0-9._\-/]+$"), source_branch, "source branch"))
+        db_mode = (p.get("database") or "").strip().lower()
+        if db_mode in ("shared", "clone", "empty"):
+            cmd.append(f"--database={db_mode}")
+        if p.get("no_migrate"):
+            cmd.append("--no-migrate")
         return task(f"Create Workspace ({branch}) · {site_name}", [run_step(cmd)], site_name)
 
     if action == "workspace-delete":
         site_name = require(NAME_RE, p.get("name"), "site name")
         branch = require(re.compile(r"^[A-Za-z0-9._\-/]+$"), p.get("branch"), "branch name")
-        return task(f"Delete Workspace ({branch}) · {site_name}", [run_step([CLI, "workspace", "delete", site_name, branch])], site_name)
+        cmd = [CLI, "workspace", "delete", site_name, branch]
+        if p.get("keep_database") or p.get("keep_db"):
+            cmd.append("--keep-database")
+        if p.get("keep_files"):
+            cmd.append("--keep-files")
+        return task(f"Delete Workspace ({branch}) · {site_name}", [run_step(cmd)], site_name)
+
+    if action == "workspace-merge":
+        site_name = require(NAME_RE, p.get("name"), "site name")
+        branch = require(re.compile(r"^[A-Za-z0-9._\-/]+$"), p.get("branch"), "branch name")
+        cmd = [CLI, "workspace", "merge", site_name, branch]
+        target_branch = (p.get("target_branch") or "").strip()
+        if target_branch:
+            cmd.append(require(re.compile(r"^[A-Za-z0-9._\-/]+$"), target_branch, "target branch"))
+        if p.get("push"):
+            cmd.append("--push")
+        if p.get("delete"):
+            cmd.append("--delete")
+        return task(f"Merge Workspace ({branch}) · {site_name}", [run_step(cmd)], site_name)
 
     if action in ("service-instance-create", "service-instance-start", "service-instance-stop", "service-instance-delete"):
         srv_type = require(re.compile(r"^(redis|mysql|postgresql)$"), p.get("type") or "redis", "service type")
@@ -2057,6 +2131,22 @@ def build_action(action, p):
                         [run_step([CLI, "instance", "create", srv_type, srv_name, str(srv_port)])])
         return task(f"{verb.capitalize()} Service Instance {srv_type}:{srv_name}",
                     [run_step([CLI, "instance", verb, srv_type, srv_name])])
+
+    if action == "service-instance-clone":
+        srv_type = require(re.compile(r"^(redis|mysql|postgresql)$"), p.get("type") or "redis", "service type")
+        source_name = require(INSTANCE_NAME_RE, p.get("source_name") or p.get("instance_name"), "source instance name")
+        target_name = require(INSTANCE_NAME_RE, p.get("target_name"), "target instance name")
+        cmd = [CLI, "instance", "clone", srv_type, source_name, target_name]
+        port = p.get("port")
+        if port:
+            try:
+                srv_port = int(port)
+                if not 1024 <= srv_port <= 65535:
+                    raise ValueError("Port must be between 1024 and 65535.")
+                cmd.append(str(srv_port))
+            except (TypeError, ValueError):
+                raise ValueError("Port must be a valid number between 1024 and 65535.")
+        return task(f"Clone Service Instance {srv_type}:{source_name} -> {target_name}", [run_step(cmd)])
 
     raise ValueError(f"Unknown action: {action}")
 
@@ -2101,6 +2191,20 @@ def apply_service_to_site(site_name: str, service: str):
             "DB_CONNECTION": "pgsql",
             "DB_HOST": "127.0.0.1",
             "DB_PORT": "5432",
+        },
+        "mongodb": {
+            "DB_CONNECTION": "mongodb",
+            "MONGODB_URI": "mongodb://127.0.0.1:27017",
+            "DB_DATABASE": site_name,
+        },
+        "rustfs": {
+            "FILESYSTEM_DISK": "s3",
+            "AWS_ACCESS_KEY_ID": "rustfsadmin",
+            "AWS_SECRET_ACCESS_KEY": "rustfsadmin",
+            "AWS_DEFAULT_REGION": "us-east-1",
+            "AWS_BUCKET": "local",
+            "AWS_ENDPOINT": "http://127.0.0.1:9878",
+            "AWS_USE_PATH_STYLE_ENDPOINT": "true",
         },
     }
     if service not in configs:

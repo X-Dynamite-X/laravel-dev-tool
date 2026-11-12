@@ -43,6 +43,20 @@ if [[ ! -d "$BASE_DIR" ]]; then
   exit 1
 fi
 
+# Agent-friendly commands (JSON output, site detected from the current directory) live in Python
+# because the data they read (sites, .env, databases, Mailpit, profiler) is handled there.
+# The distribution's python3 has the packages install.sh adds (PyMySQL, psycopg); a pyenv/conda
+# python3 earlier on PATH usually does not.
+LD_PYTHON="/usr/bin/python3"
+[[ -x "$LD_PYTHON" ]] || LD_PYTHON="python3"
+case "$COMMAND" in
+  status|site:*|db:*|mail:*|insights:*|which|agent-help|cloud|cloud:*)
+    export LARAVEL_DEV_BASE_DIR="$BASE_DIR"
+    [[ "$COMMAND" == "agent-help" ]] && set -- help
+    exec "$LD_PYTHON" "$BASE_DIR/ui/agent_cli.py" "$@"
+    ;;
+esac
+
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/Config.sh"
 # shellcheck source=/dev/null
@@ -93,6 +107,10 @@ source "$BASE_DIR/core/TeamManager.sh"
 source "$BASE_DIR/core/WorkspaceManager.sh"
 # shellcheck source=/dev/null
 source "$BASE_DIR/core/DebugSessionManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/ProxyManager.sh"
+# shellcheck source=/dev/null
+source "$BASE_DIR/core/CertManager.sh"
 
 load_config
 
@@ -129,17 +147,20 @@ Usage:
   laravel-dev cloudflare <status|accounts|switch|remove|auth|logout|zones|dns|purge|dev-mode|security|r2|tunnels> ...
   laravel-dev github <status|accounts|switch|remove|auth|logout|repos|repo|pr|issues|actions|publish|link> ...
   laravel-dev service <start|stop|restart> <unit>
-  laravel-dev service-install <mailpit|redis|meilisearch|minio|postgresql>
+  laravel-dev service-install <mailpit|redis|meilisearch|minio|postgresql|mongodb|rustfs|pgvector|postgis>
   laravel-dev service-repair <mailpit|meilisearch|minio|postgresql|all>
   laravel-dev dns <enable|disable|status>
   laravel-dev park <enable|disable|status>
   laravel-dev octane <enable|disable|reload|restart|logs|status> <project> [server] [workers] [--watch]
   laravel-dev team <inspect|apply|export> <project> [filename]
-  laravel-dev workspace <list|create|delete> <project> [branch] [source-branch]
-  laravel-dev instance <list|create|start|stop|delete> [redis|mysql|postgresql] [name] [port]
+  laravel-dev workspace <list|create|delete|merge> <project> [branch] [options...]
+  laravel-dev instance <list|create|start|stop|delete|clone> [redis|mysql|postgresql] [name] [port]
+  laravel-dev services <versions> [--json]
   laravel-dev debug <project> [artisan] <command...>
   laravel-dev debug-session <on|off|status> <project> [minutes]
   laravel-dev php-jit <version>
+  laravel-dev php-debug-pool <version> [enable|disable|status]
+  laravel-dev coverage <project> [command...]
   laravel-dev mcp
   laravel-dev list
   laravel-dev php-versions
@@ -147,6 +168,13 @@ Usage:
   laravel-dev start
   laravel-dev stop
   laravel-dev app
+
+Agent commands (accept --json and --site=NAME; site defaults to the current directory):
+  laravel-dev status | site:info | site:env <list|get|set|unset>
+  laravel-dev db:connection | db:list | db:create [name] | db:use <name> [--create] | db:drop <name> [--force]
+  laravel-dev mail:list | mail:latest | mail:show <id> | mail:wait | mail:links <id> | mail:config ...
+  laravel-dev insights:list [--type=query] | insights:analyze [--after=cursor] | insights:clear
+  laravel-dev agent-help        (all agent commands and options)
 USAGE
 }
 
@@ -191,6 +219,16 @@ case "$COMMAND" in
     DB_ENGINE="${6:-sqlite}"
     PEST_FLAG="${7:-0}"
     ADDONS="${8:-}"
+    USING_PKG=""
+    GIT_FLAG="0"
+    BOOST_FLAG="0"
+    for arg in "$@"; do
+      case "$arg" in
+        --using=*) USING_PKG="${arg#--using=}" ;;
+        --git) GIT_FLAG="1" ;;
+        --boost) BOOST_FLAG="1" ;;
+      esac
+    done
     if [[ -z "$PROJECT" || -z "$PHP_VERSION" ]]; then
       usage
       exit 1
@@ -200,7 +238,7 @@ case "$COMMAND" in
     validate_php_version "$PHP_VERSION"
     require_system_access
 
-    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN" "$STARTER" "$DB_ENGINE" "$PEST_FLAG" "$ADDONS"
+    create_project "$PROJECT" "$PHP_VERSION" "$CUSTOM_DOMAIN" "$STARTER" "$DB_ENGINE" "$PEST_FLAG" "$ADDONS" "$USING_PKG" "$GIT_FLAG" "$BOOST_FLAG"
     if [[ "$DB_ENGINE" == "pgsql" || "$DB_ENGINE" == "postgresql" ]]; then
       create_pgsql_database "$PROJECT" "$SITES_DIR/$PROJECT"
     elif [[ "$DB_ENGINE" != "sqlite" ]]; then
@@ -765,6 +803,13 @@ case "$COMMAND" in
     ;;
 
   php)
+    if [[ "${ARG1:-}" == "update" ]]; then
+      PHP_UP_VER="${ARG2:-}"
+      [[ -z "$PHP_UP_VER" ]] && { echo "Usage: laravel-dev php update <version>"; exit 1; }
+      validate_php_version "$PHP_UP_VER"
+      php_update_version "$PHP_UP_VER"
+      exit 0
+    fi
     TARGET_PHP="${ARG1:-}"
     SUBCMD="${ARG2:-}"
     STATE="${ARG3:-}"
@@ -873,14 +918,110 @@ case "$COMMAND" in
     esac
     ;;
 
+  init)
+    INIT_PROJECT="${ARG1:-}"
+    INIT_ARGS=()
+    if [[ "$INIT_PROJECT" == "--fresh" ]]; then
+      INIT_PROJECT=""
+      INIT_ARGS+=(--fresh)
+    fi
+    [[ "${ARG2:-}" == "--fresh" ]] && INIT_ARGS+=(--fresh)
+    [[ -n "$INIT_PROJECT" ]] && INIT_ARGS+=("--site=$INIT_PROJECT")
+    "$LD_PYTHON" "$BASE_DIR/ui/agent_cli.py" init "${INIT_ARGS[@]}"
+    ;;
+
   park)
-    PARK_OP="${ARG1:-status}"
+    PARK_OP="${ARG1:-}"
     case "$PARK_OP" in
       enable)  park_enable ;;
       disable) park_disable ;;
       status)  park_status ;;
-      *) echo "Usage: laravel-dev park <enable|disable|status>"; exit 1 ;;
+      add)     park_add "${ARG2:-$PWD}" ;;
+      remove|unpark) park_remove "${ARG2:-$PWD}" ;;
+      paths|list) park_paths "${ARG2:-}" ;;
+      "")      park_add "$PWD" ;;
+      *)
+        if [[ -d "$PARK_OP" ]]; then
+          park_add "$PARK_OP"
+        else
+          echo "Usage: laravel-dev park <add|remove|paths|list|enable|disable|status> [path]"; exit 1
+        fi
+        ;;
     esac
+    ;;
+
+  parked)
+    park_paths "${ARG1:-}"
+    ;;
+
+  unpark)
+    park_remove "${ARG1:-$PWD}"
+    ;;
+
+  proxy)
+    PROXY_NAME="${ARG1:-}"
+    PROXY_URL="${ARG2:-}"
+    if [[ -z "$PROXY_NAME" || -z "$PROXY_URL" ]]; then
+      echo "Usage: laravel-dev proxy <name> <url|port>"
+      exit 1
+    fi
+    validate_project_name "$PROXY_NAME"
+    proxy_add "$PROXY_NAME" "$PROXY_URL"
+    ;;
+
+  unproxy)
+    PROXY_NAME="${ARG1:-}"
+    if [[ -z "$PROXY_NAME" ]]; then
+      echo "Usage: laravel-dev unproxy <name>"
+      exit 1
+    fi
+    validate_project_name "$PROXY_NAME"
+    proxy_remove "$PROXY_NAME"
+    ;;
+
+  proxies)
+    proxy_list "${ARG1:-}"
+    ;;
+
+  secured)
+    ssl_secured_list "${ARG1:-}"
+    ;;
+
+  ca-renew)
+    ssl_ca_renew
+    ;;
+
+  directory-listing)
+    DL_SITE="${ARG1:-}"
+    DL_VAL="${ARG2:-}"
+    if [[ -z "$DL_SITE" || -z "$DL_VAL" ]]; then
+      echo "Usage: laravel-dev directory-listing <project> <on|off>"
+      exit 1
+    fi
+    validate_project_name "$DL_SITE"
+    site_directory_listing "$DL_SITE" "$DL_VAL"
+    ;;
+
+  share)
+    SHARE_PROJECT="${ARG1:-}"
+    if [[ -z "$SHARE_PROJECT" ]]; then
+      echo "Usage: laravel-dev share <project> [oauth]   (quick public tunnel; oauth prints callback URLs)"
+      exit 1
+    fi
+    if [[ "${ARG2:-}" == "oauth" || "${ARG3:-}" == "oauth" ]]; then
+      tunnel_oauth_info "$SHARE_PROJECT" "${ARG3:-text}"
+    else
+      start_tunnel "$SHARE_PROJECT" "quick" ""
+    fi
+    ;;
+
+  tunnel-oauth)
+    OAUTH_PROJECT="${ARG1:-}"
+    if [[ -z "$OAUTH_PROJECT" ]]; then
+      echo "Usage: laravel-dev tunnel-oauth <project> [--json]"
+      exit 1
+    fi
+    tunnel_oauth_info "$OAUTH_PROJECT" "${ARG2:-text}"
     ;;
 
   octane)
@@ -1199,25 +1340,29 @@ for s in site_list:
   workspace)
     ws_sub="${ARG1:-list}"
     ws_proj="${ARG2:-}"
+    shift 3 2>/dev/null || shift $# 2>/dev/null || true
     case "$ws_sub" in
       list)
         workspace_list "$ws_proj"
         ;;
       create)
-        workspace_create "$ws_proj" "${ARG3:-}" "${ARG4:-}"
+        workspace_create "$ws_proj" "$@"
         ;;
       delete)
-        workspace_delete "$ws_proj" "${ARG3:-}"
+        workspace_delete "$ws_proj" "$@"
+        ;;
+      merge)
+        workspace_merge "$ws_proj" "$@"
         ;;
       *)
-        echo "Usage: laravel-dev workspace <list|create|delete> <project> [branch]"
+        echo "Usage: laravel-dev workspace <list|create|delete|merge> <project> [options...]"
         exit 1
         ;;
     esac
     ;;
 
   mcp)
-    python3 "$BASE_DIR/ui/mcp_server.py"
+    exec "$LD_PYTHON" "$BASE_DIR/ui/mcp_server.py"
     ;;
 
   debug)
@@ -1259,6 +1404,27 @@ for s in site_list:
     php_xdebug_configure_jit "$ARG1"
     ;;
 
+  php-debug-pool)
+    php_ver="${ARG1:-}"
+    if [[ -z "$php_ver" ]]; then
+      echo "Usage: laravel-dev php-debug-pool <version> [enable|disable|status]"
+      exit 1
+    fi
+    php_fpm_manage_debug_pool "$php_ver" "${ARG2:-enable}"
+    ;;
+
+  coverage)
+    shift
+    cov_proj="${1:-}"
+    shift 2>/dev/null || true
+    if [[ -z "$cov_proj" ]]; then
+      echo "Usage: laravel-dev coverage <project> [command...]"
+      echo "Example: laravel-dev coverage blog artisan test --coverage"
+      exit 1
+    fi
+    php_coverage_command "$cov_proj" "$@"
+    ;;
+
   instance)
     inst_sub="${ARG1:-list}"
     case "$inst_sub" in
@@ -1274,11 +1440,33 @@ for s in site_list:
       delete)
         service_instance_delete "${ARG2:-}" "${ARG3:-}"
         ;;
+      clone)
+        service_instance_clone "${ARG2:-}" "${ARG3:-}" "${ARG4:-}" "${5:-}"
+        ;;
       *)
-        echo "Usage: laravel-dev instance <list|create|start|stop|delete> <redis|mysql|postgresql> [name] [port]"
+        echo "Usage: laravel-dev instance <list|create|start|stop|delete|clone> <redis|mysql|postgresql> [name] [port]"
         exit 1
         ;;
     esac
+    ;;
+
+  services)
+    srv_sub="${ARG1:-versions}"
+    case "$srv_sub" in
+      versions)
+        shift 2 2>/dev/null || shift $# 2>/dev/null || true
+        services_versions "$@"
+        ;;
+      *)
+        echo "Usage: laravel-dev services <versions> [--json]"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  tinkerwell)
+    shift
+    python3 -c "import sys, os, urllib.parse, subprocess; p = sys.argv[1] if len(sys.argv) > 1 else '.'; path = os.path.realpath(p); url = f'tinkerwell://?project={urllib.parse.quote(path)}'; print(f'Opening in Tinkerwell: {url}'); subprocess.run(['xdg-open', url])" "$@"
     ;;
 
   app|dashboard)

@@ -776,11 +776,11 @@ const Servers = (() => {
     let ghRepos = [];
     let cfZones = [];
     try {
-      const g = await LD.call("gh_list_repos", {});
+      const g = await LD.call("gh_repos", {});
       if (g && g.repos) ghRepos = g.repos;
     } catch {}
     try {
-      const c = await LD.call("cf_list_zones", {});
+      const c = await LD.call("cf_zones", {});
       if (c && c.zones) cfZones = c.zones;
     } catch {}
 

@@ -125,6 +125,70 @@ MCP_TOOLS = [
 ]
 
 
+_P = {"project": {"type": "string", "description": "The name of the project (see list_projects)"}}
+_MAIL_FILTERS = {
+    "to": {"type": "string", "description": "Part of a recipient address"},
+    "from": {"type": "string", "description": "Part of the sender"},
+    "subject": {"type": "string", "description": "Part of the subject"},
+}
+
+MCP_TOOLS += [
+    {"name": "get_status",
+     "description": "Health check of the local environment: nginx, PHP-FPM versions, databases, Redis, Mailpit, DNS for *.test.",
+     "inputSchema": {"type": "object", "properties": {}, "required": []}},
+    {"name": "site_info",
+     "description": "URL, path, PHP/Node versions, HTTPS, runtime (php-fpm/Octane) of a site, which services its .env points at "
+                    "(database, queue, cache, mail, broadcasting) and capabilities (composer run dev, Vite, Reverb, Horizon, Boost).",
+     "inputSchema": {"type": "object", "properties": dict(_P), "required": ["project"]}},
+    {"name": "list_php_versions",
+     "description": "Installed PHP versions and the PHP version each site uses.",
+     "inputSchema": {"type": "object", "properties": {}, "required": []}},
+    {"name": "site_env_get",
+     "description": "Read values from a site's .env file. Without keys, returns the variable names only (values may be secrets).",
+     "inputSchema": {"type": "object", "properties": {**_P, "keys": {"type": "array", "items": {"type": "string"},
+                     "description": "Variable names to read"}}, "required": ["project"]}},
+    {"name": "site_env_set",
+     "description": "Set or remove variables in a site's .env file, keeping comments and order. Use null to remove a key.",
+     "inputSchema": {"type": "object", "properties": {**_P, "values": {"type": "object",
+                     "description": "{KEY: \"value\" or null}"}}, "required": ["project", "values"]}},
+    {"name": "db_connection",
+     "description": "Database connection of a site from its .env: driver, host, port, database, user and a connection URL.",
+     "inputSchema": {"type": "object", "properties": dict(_P), "required": ["project"]}},
+    {"name": "list_mail",
+     "description": "Mails captured by the local Mailpit server, newest first. Use after the app sends a mail (sign-up, password reset).",
+     "inputSchema": {"type": "object", "properties": {**_MAIL_FILTERS, "limit": {"type": "integer", "default": 20}}, "required": []}},
+    {"name": "read_mail",
+     "description": "Full mail by ID: headers, text and HTML body, attachments and every link (e.g. the verification URL).",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "wait_for_mail",
+     "description": "Wait until a NEW mail matching the filters arrives (older mails never count) and return it with its links. "
+                    "Start it, then trigger the action that sends the mail.",
+     "inputSchema": {"type": "object", "properties": {**_MAIL_FILTERS, "timeout": {"type": "integer", "default": 30,
+                     "description": "Seconds, max 120"}}, "required": []}},
+    {"name": "insights_list",
+     "description": "Recent requests captured by the profiler for a site (route, status, duration, query count) or their SQL queries.",
+     "inputSchema": {"type": "object", "properties": {**_P, "type": {"type": "string", "enum": ["request", "query"], "default": "request"},
+                     "limit": {"type": "integer", "default": 20}}, "required": ["project"]}},
+    {"name": "insights_analyze",
+     "description": "Find N+1 queries, duplicate queries, slow queries (>=100 ms), HTTP 5xx errors and slow requests (>=1 s) with file and line. "
+                    "Returns a cursor: after fixing, reload the page and call again with after=cursor to check only new requests.",
+     "inputSchema": {"type": "object", "properties": {**_P, "after": {"type": "string", "description": "Cursor from a previous call"},
+                     "limit": {"type": "integer", "default": 50}}, "required": ["project"]}},
+    {"name": "site_services_get",
+     "description": "Get current configured service drivers for a site (database, queue, cache, broadcasting, mail) and supported options.",
+     "inputSchema": {"type": "object", "properties": dict(_P), "required": ["project"]}},
+    {"name": "site_services_set",
+     "description": "Switch a service category (database, queue, cache, broadcasting, mail) to an option (e.g. redis, sqlite, mysql, mailpit) or unmanaged.",
+     "inputSchema": {"type": "object", "properties": {**_P, "category": {"type": "string"}, "option": {"type": "string"}, "database_name": {"type": "string"}}, "required": ["project", "category", "option"]}},
+]
+
+MCP_PROMPTS = [
+    {"name": "debug_site",
+     "description": "Debug a site using its runtime context: recent requests and queries, problems found by the profiler, logs and mails.",
+     "arguments": [{"name": "project", "description": "The name of the project", "required": True},
+                   {"name": "problem", "description": "What is wrong (optional)", "required": False}]},
+]
+
 MAX_QUERY_ROWS = 200
 
 READONLY_SQL_RE = re.compile(r"^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|PRAGMA)\b", re.IGNORECASE)
@@ -375,7 +439,112 @@ def handle_tool_call(name: str, args: dict):
             "stderr": proc.stderr[-5000:],
         }
 
+    import agent_cli
+    if name == "get_status":
+        return agent_cli.status_data()
+    if name == "site_info":
+        return agent_cli.site_info(_find_project(args.get("project", "")))
+    if name == "list_php_versions":
+        from sites import php_versions
+        return {"installed": php_versions(),
+                "sites": [{"name": s.get("name"), "php": s.get("php")} for s in list_sites()]}
+    if name == "site_env_get":
+        site = _find_project(args.get("project", ""))
+        _, text = agent_cli.read_env(site)
+        values = agent_cli.envfile.to_dict(text)
+        keys = args.get("keys") or []
+        if not isinstance(keys, list):
+            raise ValueError("keys must be a list of variable names")
+        if not keys:
+            return {"keys": list(values)}
+        return {k: values.get(k) for k in keys}
+    if name == "site_env_set":
+        site = _find_project(args.get("project", ""))
+        changes = args.get("values")
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError("values must be an object like {\"APP_NAME\": \"Shop\"}")
+        path, _ = agent_cli.read_env(site)
+        agent_cli.write_env(path, changes)
+        return {"ok": True, "file": str(path), "changed": list(changes)}
+    if name == "db_connection":
+        spec = agent_cli.site_db_spec(_find_project(args.get("project", "")))
+        out = {k: spec.get(k, "") for k in ("driver", "host", "port", "database", "user", "file") if spec.get(k)}
+        out["url"] = agent_cli.connection_url(spec)
+        return out
+    if name in ("list_mail", "read_mail", "wait_for_mail"):
+        filters = {k: str(args[k]) for k in ("to", "from", "subject") if args.get(k)}
+        if name == "list_mail":
+            return agent_cli.fetch_mails(filters)[: max(1, min(int(args.get("limit") or 20), 200))]
+        if name == "read_mail":
+            return agent_cli.mail_detail(str(args.get("id") or ""))
+        timeout = max(1, min(int(args.get("timeout") or 30), 120))
+        mail = agent_cli.wait_for_mail(filters, timeout)
+        return mail if mail is not None else {"found": False, "message": f"No matching mail arrived within {timeout} seconds."}
+    if name == "insights_list":
+        site = _find_project(args.get("project", ""))
+        reqs = agent_cli._perf_rows(site, limit=max(1, min(int(args.get("limit") or 20), 200)))
+        if args.get("type") == "query":
+            return [{"request": r.get("id"), "uri": r.get("uri"), **{k: q.get(k) for k in ("time_ms", "sql", "bindings", "file", "line")}}
+                    for r in reqs for q in r.get("queries") or []]
+        return [agent_cli._request_summary(r) for r in reqs]
+    if name == "insights_analyze":
+        site = _find_project(args.get("project", ""))
+        after = float(args.get("after") or 0)
+        reqs = agent_cli._perf_rows(site, after=after, limit=max(1, min(int(args.get("limit") or 50), 200)))
+        cursor = max((r["_created_at"] for r in reqs), default=after) or time.time()
+        return {"requests_analyzed": len(reqs), "issues": agent_cli.analyze_requests(reqs), "cursor": f"{cursor:.6f}"}
+    if name == "site_services_get":
+        site = _find_project(args.get("project", ""))
+        import site_services
+        return site_services.get_site_services(site["path"])
+    if name == "site_services_set":
+        site = _find_project(args.get("project", ""))
+        import site_services
+        return site_services.set_site_service(
+            site["path"],
+            category=args.get("category", ""),
+            option=args.get("option", ""),
+            database_name=args.get("database_name"),
+        )
+
     raise ValueError(f"Unknown tool: {name}")
+
+
+def list_resources() -> list:
+    return [{"uri": f"laravel-dev://site/{s.get('name')}", "name": f"{s.get('name')} site information",
+             "description": f"URL, PHP/Node versions, services and capabilities of {s.get('domain')}",
+             "mimeType": "application/json"} for s in list_sites()]
+
+
+def read_resource(uri: str) -> dict:
+    prefix = "laravel-dev://site/"
+    if not uri.startswith(prefix):
+        raise ValueError(f"Unknown resource: {uri}")
+    import agent_cli
+    data = agent_cli.site_info(_find_project(uri[len(prefix):]))
+    return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2, ensure_ascii=False)}]}
+
+
+def get_prompt(name: str, args: dict) -> dict:
+    if name != "debug_site":
+        raise ValueError(f"Unknown prompt: {name}")
+    project = str(args.get("project") or "").strip()
+    _find_project(project)
+    problem = str(args.get("problem") or "").strip()
+    text = (
+        f"Debug the local site '{project}'." + (f" The problem: {problem}" if problem else "") + "\n\n"
+        "Use the laravel-dev tools instead of guessing:\n"
+        f"1. site_info(project='{project}') for the URL, PHP version and services.\n"
+        f"2. insights_analyze(project='{project}') for N+1/slow queries and 5xx errors with file and line; "
+        "insights_list for the latest requests and their queries.\n"
+        f"3. get_recent_logs(project='{project}') for exceptions and stack traces.\n"
+        "4. list_mail / wait_for_mail if the flow sends mail.\n"
+        f"5. query_database / run_artisan (read-only) to confirm data and configuration.\n"
+        "Find the root cause, fix it in the code, then call insights_analyze again with the returned cursor "
+        "after the page is reloaded to verify the fix."
+    )
+    return {"description": "Debug a site with its runtime context",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
 
 
 def process_message(req: dict):
@@ -396,11 +565,13 @@ def process_message(req: dict):
                 # are unchanged across these revisions), otherwise offer our latest.
                 "protocolVersion": requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[-1],
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
                 },
                 "serverInfo": {
                     "name": "laravel-dev-mcp",
-                    "version": "2.1.0"
+                    "version": "2.2.0"
                 }
             }
         }
@@ -446,6 +617,20 @@ def process_message(req: dict):
                     "isError": True
                 }
             }
+
+    elif method in ("resources/list", "resources/read", "prompts/list", "prompts/get"):
+        try:
+            if method == "resources/list":
+                result = {"resources": list_resources()}
+            elif method == "resources/read":
+                result = read_resource(str(params.get("uri") or ""))
+            elif method == "prompts/list":
+                result = {"prompts": MCP_PROMPTS}
+            else:
+                result = get_prompt(str(params.get("name") or ""), params.get("arguments") or {})
+            return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except Exception as e:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(e)}}
 
     elif method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}

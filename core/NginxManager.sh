@@ -338,7 +338,41 @@ create_nginx() {
 
   socket="$(get_php_socket "$php_version")"
   config="$(get_nginx_config_path "$name")"
-  project_root="$project_dir/public"
+
+  local driver_info=""
+  local project_index="index.php"
+  local project_driver="laravel"
+  local project_php="1"
+  if [[ -f "$BASE_DIR/ui/drivers.py" ]] && command -v python3 >/dev/null 2>&1; then
+    driver_info="$(python3 "$BASE_DIR/ui/drivers.py" "$project_dir" 2>/dev/null || true)"
+  fi
+
+  if [[ -n "$driver_info" ]]; then
+    project_root="$(echo "$driver_info" | cut -d'|' -f1)"
+    project_index="$(echo "$driver_info" | cut -d'|' -f2)"
+    project_driver="$(echo "$driver_info" | cut -d'|' -f3)"
+    project_php="$(echo "$driver_info" | cut -d'|' -f4)"
+    [[ -z "$project_root" ]] && project_root="$project_dir/public"
+    [[ -z "$project_index" ]] && project_index="index.php"
+  else
+    if [[ -d "$project_dir/public" ]]; then
+      project_root="$project_dir/public"
+    elif [[ -d "$project_dir/web" ]]; then
+      project_root="$project_dir/web"
+    elif [[ -d "$project_dir/pub" ]]; then
+      project_root="$project_dir/pub"
+    elif [[ -d "$project_dir/webroot" ]]; then
+      project_root="$project_dir/webroot"
+    else
+      project_root="$project_dir"
+    fi
+    if [[ -f "$project_root/index.html" && ! -f "$project_root/index.php" ]]; then
+      project_index="index.html"
+      project_php="0"
+    else
+      project_index="index.php"
+    fi
+  fi
 
   ensure_nginx_include_exists
   sudo_cmd mkdir -p "$(dirname "$config")"
@@ -388,13 +422,25 @@ create_nginx() {
   # Backward compatibility with old template placeholder.
   sudo_cmd sed -i "s#HOME_PATH#$HOME#g" "$config"
 
+  # Adjust index and try_files according to detected driver / front controller
+  if [[ "$project_index" != "index.php" ]]; then
+    sudo_cmd sed -i "s#index index.php;#index $project_index index.php;#g" "$config"
+    sudo_cmd sed -i "s#/index.php?#/$project_index?#g" "$config"
+  fi
+
+  # Framework specific rules
+  if [[ "$project_driver" == "wordpress" || "$project_driver" == "bedrock" ]]; then
+    # Deny direct execution of php files in uploads directory
+    sudo_cmd sed -i '/location ~ \\.php\$ {/i \    location ~* /(?:uploads|files)/.*\\.php$ { deny all; }' "$config"
+  fi
+
   if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT_DOMAIN|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
     echo "Error: unresolved placeholders detected in nginx config: $config"
     exit 1
   fi
 
-  if [[ ! -f "$project_root/index.php" ]]; then
-    echo "Error: project public index not found at $project_root/index.php"
+  if [[ ! -f "$project_root/$project_index" && ! -f "$project_root/index.php" && ! -f "$project_root/index.html" ]]; then
+    echo "Error: project public index not found at $project_root (expected $project_index)"
     exit 1
   fi
 
@@ -417,6 +463,9 @@ ensure_nginx_perf_logging() {
     echo 'log_format laravel_dev_json escape=json '\''{"t":"$time_iso8601","m":"$request_method","u":"$request_uri","h":"$host","s":$status,"b":$body_bytes_sent,"rt":$request_time,"ut":"$upstream_response_time","uht":"$upstream_header_time","uct":"$upstream_connect_time","us":"$upstream_status","uaddr":"$upstream_addr","ip":"$remote_addr","ref":"$http_referer","ua":"$http_user_agent"}'\'';' | sudo_cmd tee "$fmt_file" >/dev/null
     # The app's once-a-minute uptime ping would otherwise drown out real traffic.
     printf '%s\n' 'map $http_user_agent $laravel_dev_loggable {' '    ~LaravelDev-Uptime 0;' '    default 1;' '}' \
+      | sudo_cmd tee -a "$fmt_file" >/dev/null
+    # On-demand Xdebug mapping for browser extensions (XDEBUG_SESSION cookie or header)
+    printf '%s\n' 'map "$cookie_XDEBUG_SESSION$http_x_xdebug_session" $laravel_dev_xdebug {' '    default 0;' '    "~.+"   1;' '}' \
       | sudo_cmd tee -a "$fmt_file" >/dev/null
   fi
   sudo_cmd mkdir -p /var/log/nginx/laravel-dev

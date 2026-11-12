@@ -76,6 +76,16 @@ normalize_service_unit() {
         echo "$unit"
       fi
       ;;
+    mongodb|mongod)
+      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files mongod.service 2>/dev/null | grep -q "mongod\.service"; then
+        echo "mongod"
+      else
+        echo "mongodb"
+      fi
+      ;;
+    rustfs)
+      echo "rustfs"
+      ;;
     *)
       echo "$unit"
       ;;
@@ -851,6 +861,138 @@ service_repair() {
   esac
 }
 
+service_install_mongodb() {
+  require_system_access
+  local pkg_mgr
+  pkg_mgr="$(detect_package_manager)"
+  echo "Installing MongoDB..."
+  case "$pkg_mgr" in
+    apt)
+      sudo_cmd apt-get update -y
+      if ! sudo_cmd apt-get install -y mongodb-org 2>/dev/null; then
+        sudo_cmd apt-get install -y mongodb || true
+      fi
+      ;;
+    dnf|yum)
+      sudo_cmd "$pkg_mgr" install -y mongodb-org || sudo_cmd "$pkg_mgr" install -y mongodb || true
+      ;;
+    pacman)
+      sudo_cmd pacman -S --noconfirm mongodb-bin || sudo_cmd pacman -S --noconfirm mongodb || true
+      ;;
+    apk)
+      sudo_cmd apk add mongodb || true
+      ;;
+    zypper)
+      sudo_cmd zypper install -y mongodb || true
+      ;;
+    *)
+      echo "Error: unsupported package manager for MongoDB."
+      return 1
+      ;;
+  esac
+  if ! command -v mongod >/dev/null 2>&1; then
+    echo "Error: MongoDB could not be installed from the configured package sources." >&2
+    echo "MongoDB is not in the Debian/Ubuntu/Kali repositories: add MongoDB's repository first" >&2
+    echo "(https://www.mongodb.com/docs/manual/administration/install-on-linux/), then run this again." >&2
+    return 1
+  fi
+  local unit
+  unit="$(normalize_service_unit mongodb)"
+  sudo_cmd systemctl enable "$unit" 2>/dev/null || true
+  if ! sudo_cmd systemctl restart "$unit"; then
+    echo "Error: MongoDB is installed but the $unit service did not start (journalctl -u $unit)." >&2
+    return 1
+  fi
+  echo "MongoDB installed and running."
+}
+
+service_install_rustfs() {
+  require_system_access
+  echo "Setting up RustFS (high-performance object storage)..."
+  local bin_dest="/usr/local/bin/rustfs"
+  if [[ ! -x "$bin_dest" ]]; then
+    if command -v cargo >/dev/null 2>&1; then
+      cargo install rustfs --root /usr/local 2>/dev/null || true
+    fi
+  fi
+  local service_file="/etc/systemd/system/rustfs.service"
+  if [[ -x "$bin_dest" ]]; then
+    cat <<EOF | sudo_cmd tee "$service_file" >/dev/null
+[Unit]
+Description=RustFS High-Performance Object Storage
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$bin_dest --port 9878 --data-dir /var/lib/rustfs
+Restart=always
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo_cmd mkdir -p /var/lib/rustfs
+    sudo_cmd systemctl daemon-reload
+    sudo_cmd systemctl enable rustfs 2>/dev/null || true
+    sudo_cmd systemctl restart rustfs 2>/dev/null || true
+    if ! sudo_cmd systemctl is-active --quiet rustfs; then
+      echo "Error: the rustfs service did not start (journalctl -u rustfs)." >&2
+      return 1
+    fi
+    echo "RustFS service installed and listening on port 9878."
+  else
+    echo "Error: RustFS binary not found; download it from https://github.com/rustfs/rustfs/releases and place it at $bin_dest." >&2
+    return 1
+  fi
+}
+
+service_install_pg_extension() {
+  local ext="${1:-pgvector}"
+  require_system_access
+  local pkg_mgr
+  pkg_mgr="$(detect_package_manager)"
+  local pg_ver
+  pg_ver="$(psql --version 2>/dev/null | grep -oE '[0-9]+' | head -1 || echo "")"
+  [[ -n "$pg_ver" ]] || pg_ver="16"
+
+  echo "Installing PostgreSQL extension '$ext' for PostgreSQL $pg_ver..."
+  case "$pkg_mgr" in
+    apt)
+      sudo_cmd apt-get update -y
+      if [[ "$ext" == "pgvector" ]]; then
+        sudo_cmd apt-get install -y "postgresql-${pg_ver}-pgvector" || sudo_cmd apt-get install -y postgresql-pgvector || true
+      elif [[ "$ext" == "postgis" ]]; then
+        sudo_cmd apt-get install -y "postgresql-${pg_ver}-postgis-3" || sudo_cmd apt-get install -y postgis || true
+      fi
+      ;;
+    dnf|yum)
+      if [[ "$ext" == "pgvector" ]]; then
+        sudo_cmd "$pkg_mgr" install -y "pgvector_${pg_ver}" || sudo_cmd "$pkg_mgr" install -y pgvector || true
+      elif [[ "$ext" == "postgis" ]]; then
+        sudo_cmd "$pkg_mgr" install -y "postgis34_${pg_ver}" || sudo_cmd "$pkg_mgr" install -y postgis || true
+      fi
+      ;;
+    pacman)
+      if [[ "$ext" == "pgvector" ]]; then
+        sudo_cmd pacman -S --noconfirm pgvector || true
+      elif [[ "$ext" == "postgis" ]]; then
+        sudo_cmd pacman -S --noconfirm postgis || true
+      fi
+      ;;
+    *)
+      echo "Warning: package manager '$pkg_mgr' extension installation not automated."
+      ;;
+  esac
+  local control="vector"
+  [[ "$ext" == "postgis" ]] && control="postgis"
+  if ! compgen -G "/usr/share/postgresql/*/extension/${control}.control" >/dev/null \
+     && ! compgen -G "/usr/pgsql-*/share/extension/${control}.control" >/dev/null; then
+    echo "Error: the '$ext' extension files were not installed for PostgreSQL $pg_ver." >&2
+    return 1
+  fi
+  echo "PostgreSQL extension '$ext' installed. Enable it per database with: CREATE EXTENSION ${control};"
+}
+
 service_install() {
   local service_name="${1:-}"
   case "$service_name" in
@@ -869,8 +1011,20 @@ service_install() {
     postgresql|postgres|pgsql)
       service_install_postgresql
       ;;
+    mongodb|mongod)
+      service_install_mongodb
+      ;;
+    rustfs)
+      service_install_rustfs
+      ;;
+    pgvector)
+      service_install_pg_extension "pgvector"
+      ;;
+    postgis)
+      service_install_pg_extension "postgis"
+      ;;
     *)
-      echo "Error: unknown service '$service_name'. Supported: mailpit, redis, meilisearch, minio, postgresql"
+      echo "Error: unknown service '$service_name'. Supported: mailpit, redis, meilisearch, minio, postgresql, mongodb, rustfs, pgvector, postgis"
       return 1
       ;;
   esac
@@ -1157,5 +1311,190 @@ service_instance_delete() {
     rm -rf -- "${INSTANCE_DATA_ROOT:?}/${id:?}"
   fi
   echo "Instance '$id' deleted."
+}
+
+service_instance_clone() {
+  local type="${1:-}" source_name="${2:-}" target_name="${3:-}" port="${4:-}"
+  if [[ -z "$type" || -z "$source_name" || -z "$target_name" ]]; then
+    echo "Usage: laravel-dev instance clone <redis|mysql|postgresql> <source-name> <target-name> [port]" >&2
+    return 1
+  fi
+  _instance_validate "$type" "$source_name" || return 1
+  _instance_validate "$type" "$target_name" || return 1
+
+  local src_id="${type}-${source_name}"
+  local tgt_id="${type}-${target_name}"
+  local src_conf="$INSTANCE_CONF_DIR/${src_id}.json"
+  local tgt_conf="$INSTANCE_CONF_DIR/${tgt_id}.json"
+  local src_data="$INSTANCE_DATA_ROOT/${src_id}"
+  local tgt_data="$INSTANCE_DATA_ROOT/${tgt_id}"
+
+  [[ -f "$src_conf" ]] || { echo "Error: Source instance '$src_id' does not exist." >&2; return 1; }
+  [[ ! -f "$tgt_conf" ]] || { echo "Error: Target instance '$tgt_id' already exists." >&2; return 1; }
+
+  local src_port
+  src_port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$src_conf")"
+
+  if [[ -z "$port" ]]; then
+    port=$((src_port + 1))
+    while _instance_port_assigned "$port" || _instance_port_in_use "$port"; do
+      port=$((port + 1))
+    done
+  fi
+
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
+    echo "Error: port must be a number between 1024 and 65535." >&2
+    return 1
+  fi
+  if _instance_port_assigned "$port" || _instance_port_in_use "$port"; then
+    echo "Error: port $port is already in use or assigned." >&2
+    return 1
+  fi
+
+  echo "Cloning instance '$src_id' to '$tgt_id' on port $port..."
+
+  local was_running=0
+  if _instance_port_in_use "$src_port"; then
+    was_running=1
+    service_instance_control stop "$type" "$source_name" >/dev/null 2>&1 || true
+  fi
+
+  mkdir -p "$INSTANCE_DATA_ROOT"
+  cp -a "$src_data" "$tgt_data"
+  chmod 700 "$tgt_data"
+
+  if [[ "$was_running" -eq 1 ]]; then
+    service_instance_control start "$type" "$source_name" >/dev/null 2>&1 || true
+  fi
+
+  local sock_dir="${XDG_RUNTIME_DIR:-/tmp}/laravel-dev-instances"
+  local run_script="$tgt_data/run.sh"
+
+  case "$type" in
+    redis)
+      sed -i "s|^port .*|port $port|" "$tgt_data/redis.conf"
+      sed -i "s|^dir .*|dir $tgt_data|" "$tgt_data/redis.conf"
+      sed -i "s|^logfile .*|logfile $tgt_data/redis.log|" "$tgt_data/redis.conf"
+      ;;
+    mysql)
+      sed -i "s|--port=[0-9]*|--port=$port|g" "$run_script"
+      sed -i "s|--datadir=[^ ]*|--datadir=$tgt_data/data|g" "$run_script"
+      sed -i "s|--socket=[^ ]*|--socket=$sock_dir/${tgt_id}.sock|g" "$run_script"
+      sed -i "s|--pid-file=[^ ]*|--pid-file=$tgt_data/mysqld.pid|g" "$run_script"
+      sed -i "s|--log-error=[^ ]*|--log-error=$tgt_data/mysqld.log|g" "$run_script"
+      ;;
+    postgresql)
+      sed -i "s|-p [0-9]*|-p $port|g" "$run_script"
+      sed -i "s|-D [^ ]*|-D $tgt_data/data|g" "$run_script"
+      ;;
+  esac
+  chmod 700 "$run_script"
+
+  local manager="process" unit=""
+  if _instance_has_systemd_user; then
+    manager="systemd"
+    unit="$(_instance_unit "$type" "$target_name")"
+    mkdir -p "$INSTANCE_UNIT_DIR"
+    cat > "$INSTANCE_UNIT_DIR/$unit" <<EOF
+[Unit]
+Description=Laravel Dev ${type} instance '${target_name}' (port ${port})
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${run_script}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable "$unit" >/dev/null 2>&1 || true
+  fi
+
+  python3 - "$tgt_conf" "$target_name" "$type" "$port" "$tgt_data" "$manager" "$unit" <<'PY'
+import json, sys
+f, name, typ, port, data_dir, manager, unit = sys.argv[1:8]
+users = {"redis": "", "mysql": "root", "postgresql": "postgres"}
+with open(f, "w") as fp:
+    json.dump({"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
+               "username": users[typ], "password": "", "data_dir": data_dir,
+               "manager": manager, "unit": unit}, fp, indent=2)
+PY
+
+  service_instance_control start "$type" "$target_name" || return 1
+  echo "Cloned instance '$tgt_id' is running on 127.0.0.1:$port."
+}
+
+services_versions() {
+  local json_mode=0
+  for a in "$@"; do
+    [[ "$a" == "--json" ]] && json_mode=1
+  done
+
+  python3 - "$json_mode" <<'PY'
+import glob, json, os, subprocess, sys
+
+def get_output(cmd):
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return ""
+
+versions = {}
+
+# MySQL / MariaDB
+mysql_ver = get_output(["mysql", "--version"]) or get_output(["mariadb", "--version"])
+versions["mysql"] = {"installed": bool(mysql_ver), "version": mysql_ver.split("\n")[0] if mysql_ver else "Not installed"}
+
+# PostgreSQL
+pg_bins = glob.glob("/usr/lib/postgresql/*/bin/postgres") + glob.glob("/usr/pgsql-*/bin/postgres")
+pg_installed_versions = []
+for p in sorted(pg_bins):
+    v = get_output([p, "--version"])
+    if v:
+        pg_installed_versions.append(v.split("\n")[0])
+psql_ver = get_output(["psql", "--version"])
+versions["postgresql"] = {
+    "installed": bool(psql_ver or pg_installed_versions),
+    "default": psql_ver.split("\n")[0] if psql_ver else "Not installed",
+    "versions": pg_installed_versions or ([psql_ver] if psql_ver else []),
+}
+
+# Redis
+redis_ver = get_output(["redis-server", "--version"])
+versions["redis"] = {"installed": bool(redis_ver), "version": redis_ver.split("\n")[0] if redis_ver else "Not installed"}
+
+# Mailpit
+mailpit_ver = get_output(["mailpit", "version"])
+versions["mailpit"] = {"installed": bool(mailpit_ver), "version": mailpit_ver if mailpit_ver else "Not installed"}
+
+# Meilisearch
+meili_ver = get_output(["meilisearch", "--version"])
+versions["meilisearch"] = {"installed": bool(meili_ver), "version": meili_ver if meili_ver else "Not installed"}
+
+# MinIO
+minio_ver = get_output(["minio", "--version"])
+versions["minio"] = {"installed": bool(minio_ver), "version": minio_ver.split("\n")[0] if minio_ver else "Not installed"}
+
+# MongoDB
+mongo_ver = get_output(["mongod", "--version"]) or get_output(["mongosh", "--version"])
+versions["mongodb"] = {"installed": bool(mongo_ver), "version": mongo_ver.split("\n")[0] if mongo_ver else "Not installed"}
+
+# RustFS
+rustfs_ver = get_output(["rustfs", "--version"])
+versions["rustfs"] = {"installed": bool(rustfs_ver), "version": rustfs_ver if rustfs_ver else "Not installed"}
+
+if sys.argv[1] == "1":
+    print(json.dumps(versions, indent=2))
+else:
+    print(f"{'Service':<14} {'Status':<12} {'Version / Details'}")
+    print("-" * 65)
+    for k, v in sorted(versions.items()):
+        status = "Installed" if v["installed"] else "Available"
+        det = v.get("default") or v.get("version") or ""
+        print(f"{k:<14} {status:<12} {det}")
+PY
 }
 

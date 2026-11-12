@@ -153,6 +153,9 @@ const LaravelDev = (() => {
           <button class="btn ghost sm" id="tinker-clear-btn" title="Clear Editor">
             ${icon("trash")}Clear
           </button>
+          <a href="tinkerwell://?project=${encodeURIComponent(site.path)}" class="btn ghost sm" id="tinker-tinkerwell-btn" title="Open in Tinkerwell (Desktop App)" style="text-decoration:none">
+            ${icon("code")}Tinkerwell
+          </a>
           <span class="tinker-status" id="tinker-status" style="margin-left:auto">
             <span class="chip sm">Ready</span>
           </span>
@@ -328,6 +331,8 @@ const LaravelDev = (() => {
     selectedLogFile = "laravel.log";
     availableLogFiles = [];
     let aggFilter = "all";
+    const hiddenPatterns = new Set();
+    let activeCardIdx = -1;
 
     const isAppLog = logSource(site) === "app";
     if (isAppLog) {
@@ -576,10 +581,60 @@ const LaravelDev = (() => {
       });
     }
 
-    // Card interactions (toggle trace, copy)
+    // Card interactions (toggle trace, copy, hide similar, copy md)
     const cardsArea = $("#log-cards", container);
     if (cardsArea) {
       cardsArea.addEventListener("click", (e) => {
+        const unhideBtn = e.target.closest("[data-unhide]");
+        if (unhideBtn) {
+          hiddenPatterns.delete(unhideBtn.dataset.unhide);
+          renderCards();
+          return;
+        }
+
+        if (e.target.closest("#clear-all-hidden")) {
+          hiddenPatterns.clear();
+          renderCards();
+          return;
+        }
+
+        const hideBtn = e.target.closest("[data-hide-similar]");
+        if (hideBtn) {
+          const id = hideBtn.dataset.hideSimilar;
+          const entry = cachedLogEntries.find((item) => String(item.id) === String(id));
+          if (entry && entry.message) {
+            const pat = entry.message.slice(0, 45);
+            hiddenPatterns.add(pat);
+            toast("info", "Hidden similar entries", pat);
+            renderCards();
+          }
+          return;
+        }
+
+        const copyMdBtn = e.target.closest("[data-copy-md]");
+        if (copyMdBtn) {
+          const id = copyMdBtn.dataset.copyMd;
+          const entry = cachedLogEntries.find((item) => String(item.id) === String(id));
+          if (entry) {
+            const md = `### [${entry.level}] ${entry.date} (${entry.env})\n> ${entry.message}\n\n` +
+              (entry.trace ? `\`\`\`stacktrace\n${entry.trace}\n\`\`\`` : "");
+            navigator.clipboard?.writeText(md);
+            toast("success", "Copied log entry as Markdown");
+          }
+          return;
+        }
+
+        const traceFilterBtn = e.target.closest("[data-trace-filter]");
+        if (traceFilterBtn) {
+          const tid = traceFilterBtn.dataset.traceFilter;
+          const inp = $("#log-search-input", container);
+          if (inp) inp.value = tid;
+          logSearch = tid.toLowerCase().trim();
+          selectedLogFile = "__all__";
+          fetchAndRenderLogs(false, true);
+          return;
+        }
+
         const aiFixBtn = e.target.closest("[data-ai-fix-log]");
         if (aiFixBtn) {
           const id = aiFixBtn.dataset.aiFixLog;
@@ -621,6 +676,40 @@ const LaravelDev = (() => {
       });
     }
 
+    // Keyboard shortcuts (j/k/e and /)
+    const onLogKeyDown = (e) => {
+      if (state.drawer?.tab !== "logs") return;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+        if (e.key === "Escape") document.activeElement.blur();
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        const inp = $("#log-search-input", container);
+        if (inp) { inp.focus(); inp.select(); }
+        return;
+      }
+      const cards = $$(".log-card", $("#log-cards", container));
+      if (!cards.length) return;
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        activeCardIdx = Math.min(activeCardIdx + 1, cards.length - 1);
+        cards.forEach((c, idx) => c.style.outline = idx === activeCardIdx ? "2px solid var(--accent)" : "none");
+        cards[activeCardIdx]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        activeCardIdx = Math.max(activeCardIdx - 1, 0);
+        cards.forEach((c, idx) => c.style.outline = idx === activeCardIdx ? "2px solid var(--accent)" : "none");
+        cards[activeCardIdx]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } else if (e.key === "e") {
+        if (activeCardIdx >= 0 && cards[activeCardIdx]) {
+          const btn = cards[activeCardIdx].querySelector("[data-toggle-trace]");
+          if (btn) btn.click();
+        }
+      }
+    };
+    window.addEventListener("keydown", onLogKeyDown);
+
     fetchAndRenderLogs(false, true);
     poll(() => fetchAndRenderLogs(true), 3000);
   }
@@ -639,17 +728,38 @@ const LaravelDev = (() => {
       if (logFilter === "warnings" && e.level !== "WARNING") return false;
       if (logFilter === "info" && !["NOTICE", "INFO", "DEBUG"].includes(e.level)) return false;
 
+      if (hiddenPatterns.size > 0 && e.message) {
+        for (const pat of hiddenPatterns) {
+          if (e.message.includes(pat)) return false;
+        }
+      }
+
       if (logSearch) {
         const matchMsg = e.message && e.message.toLowerCase().includes(logSearch);
         const matchTrace = e.trace && e.trace.toLowerCase().includes(logSearch);
         const matchDate = e.date && e.date.toLowerCase().includes(logSearch);
-        if (!matchMsg && !matchTrace && !matchDate) return false;
+        const matchTraceId = (e.trace_id || e.request_id || e.job_id || "").toLowerCase().includes(logSearch);
+        if (!matchMsg && !matchTrace && !matchDate && !matchTraceId) return false;
       }
       return true;
     });
 
+    let chipsHtml = "";
+    if (hiddenPatterns.size > 0) {
+      chipsHtml = `
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding:6px 10px;background:var(--surface-2);border-radius:6px;font-size:12px">
+          <span class="muted">Hidden filters:</span>
+          ${Array.from(hiddenPatterns).map((pat) => `
+            <span class="chip sm" style="cursor:pointer;background:var(--surface-3);border:1px solid var(--border)" data-unhide="${esc(pat)}" title="Click to unhide">
+              ${esc(pat.slice(0, 32))}… ✕
+            </span>
+          `).join("")}
+          <button class="btn ghost xs" id="clear-all-hidden" style="margin-left:auto;font-size:11px">Unhide all</button>
+        </div>`;
+    }
+
     if (!filtered.length) {
-      cardsArea.innerHTML = `
+      cardsArea.innerHTML = chipsHtml + `
         <div style="padding:48px 20px;text-align:center;color:var(--muted)">
           <div style="width:44px;height:44px;border-radius:12px;background:var(--surface-2);display:grid;place-items:center;margin:0 auto 12px;opacity:.6">
             ${icon("file")}
@@ -665,13 +775,16 @@ const LaravelDev = (() => {
     }
 
     // Limit to 120 items rendered in DOM for performance
-    cardsArea.innerHTML = filtered.slice(0, 120).map((e) => {
+    cardsArea.innerHTML = chipsHtml + filtered.slice(0, 120).map((e) => {
       const isErr = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR"].includes(e.level);
       const isWarn = e.level === "WARNING";
       const levelCls = isErr ? "error" : isWarn ? "warning" : "info";
       const hasTrace = Boolean(e.trace && e.trace.trim());
       const traceLines = hasTrace ? e.trace.split("\n").length : 0;
       const isOpen = openTraces.has(e.id);
+      const traceBadge = (e.trace_id || e.request_id || e.job_id)
+        ? `<span class="chip sm" style="font-family:var(--mono);font-size:10px;cursor:pointer;background:var(--surface-2)" data-trace-filter="${esc(e.trace_id || e.request_id || e.job_id)}" title="Filter by Trace ID">${icon("tag")}${esc((e.trace_id || e.request_id || e.job_id).slice(0, 16))}</span>`
+        : "";
 
       return `
         <div class="log-card ${levelCls}">
@@ -679,8 +792,11 @@ const LaravelDev = (() => {
             <span class="log-badge ${levelCls}">${esc(e.level)}</span>
             <span class="log-date">${esc(e.date)}</span>
             <span class="chip sm" style="font-family:var(--mono);font-size:11px">${esc(e.env)}</span>
+            ${traceBadge}
             <div style="margin-left:auto;display:flex;gap:4px">
               ${isErr ? `<button class="btn ghost sm" data-ai-fix-log="${e.id}" title="Analyze and fix with AI">${icon("sparkles")} ${t("ai_fix", "AI Fix")}</button>` : ""}
+              <button class="btn ghost icon-btn sm" data-hide-similar="${e.id}" title="Hide similar entries">${icon("eye-off")}</button>
+              <button class="btn ghost sm" data-copy-md="${e.id}" title="Copy entry as Markdown">${icon("copy")}MD</button>
               ${hasTrace ? `<button class="btn ghost sm" data-toggle-trace="${e.id}">${icon("code")}${isOpen ? "Hide Trace" : `Trace (${traceLines})`}</button>` : ""}
               ${hasTrace ? `<button class="btn ghost icon-btn sm" data-copy-trace="${e.id}" title="Copy Trace">${icon("copy")}</button>` : ""}
             </div>
@@ -2232,6 +2348,7 @@ const LaravelDev = (() => {
         <div class="deploy-header-bar">
           <div class="seg" id="deploy-subtab-seg">
             <button class="${deploySubTab === "deploy" ? "active" : ""}" data-subtab="deploy">${icon("rocket")}Deploy & Health</button>
+            <button class="${deploySubTab === "cloud" ? "active" : ""}" data-subtab="cloud">${icon("cloud")}Laravel Cloud</button>
             <button class="${deploySubTab === "backups" ? "active" : ""}" data-subtab="backups">${icon("download")}Backups & Snapshots</button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
@@ -2263,8 +2380,167 @@ const LaravelDev = (() => {
 
     if (deploySubTab === "deploy") {
       await renderDeployTargetAndHealth(content);
+    } else if (deploySubTab === "cloud") {
+      await renderCloudDeploy(content);
     } else {
       await renderBackupsList(content);
+    }
+  }
+
+  async function renderCloudDeploy(content) {
+    content.innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted)">Checking Laravel Cloud status…</div>`;
+    try {
+      const res = await LD.call("cloud_status", { name: currentSite.name });
+      const cli = res?.cli || {};
+      const proj = res?.project || {};
+
+      const isCli = !!cli.installed;
+      const isAuth = !!cli.authenticated;
+      const appName = proj.app_name || currentSite.name;
+      const envName = proj.environment || "production";
+      const liveUrl = proj.url || `https://${appName}.laravel.cloud`;
+
+      content.innerHTML = `
+        <div class="card mb-md" style="border-left:4px solid var(--accent)">
+          <div class="flex-between mb-sm">
+            <h3 style="margin:0;display:flex;align-items:center;gap:8px;font-size:14px">
+              ${icon("cloud")} Laravel Cloud Integration
+            </h3>
+            <span class="chip sm ${isCli ? 'ok' : 'muted'}">${isCli ? 'CLI Ready' : 'CLI Not Installed'}</span>
+          </div>
+          <p class="muted sm" style="margin:0 0 12px">
+            Deploy your Laravel application directly to managed Laravel Cloud infrastructure with automatic Prepare, Build, and Release pipeline execution.
+          </p>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px;background:var(--bg);padding:10px 14px;border-radius:8px;border:1px solid var(--border)">
+            <div><b>CLI:</b> <code>${esc(cli.version || 'not found')}</code></div>
+            <div><b>Account:</b> <span class="chip sm ${isAuth ? 'ok' : 'muted'}">${esc(cli.user || (isAuth ? 'Authenticated' : 'Not signed in'))}</span></div>
+            <div><b>Project:</b> <b>${esc(appName)}</b></div>
+            <div><b>Target URL:</b> <a href="${esc(liveUrl)}" target="_blank" class="link">${esc(liveUrl)}</a></div>
+          </div>
+        </div>
+
+        <div class="card mb-md">
+          <div class="flex-between mb-sm">
+            <h3 style="margin:0;font-size:14px">${icon("rocket")} 3-Stage Deployment Pipeline</h3>
+            <div style="display:flex;gap:8px;align-items:center">
+              <select id="cloud-env-select" class="input sm" style="width:130px">
+                <option value="production" ${envName === 'production' ? 'selected' : ''}>Production</option>
+                <option value="staging" ${envName === 'staging' ? 'selected' : ''}>Staging</option>
+              </select>
+              <button class="btn primary sm" id="btn-cloud-deploy">${icon("rocket")} Deploy to Cloud</button>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(3, 1fr);gap:12px;margin:16px 0" id="cloud-pipeline-steps">
+            <div class="cloud-stage-box" id="stage-prepare" style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <span style="font-weight:600;font-size:13px">1. Prepare</span>
+                <span class="chip sm muted stage-badge">Ready</span>
+              </div>
+              <p class="muted xs" style="margin:0">Preflight checks, composer validate & Git status</p>
+            </div>
+            <div class="cloud-stage-box" id="stage-build" style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <span style="font-weight:600;font-size:13px">2. Build</span>
+                <span class="chip sm muted stage-badge">Pending</span>
+              </div>
+              <p class="muted xs" style="margin:0">Packaging, asset compilation & container build</p>
+            </div>
+            <div class="cloud-stage-box" id="stage-release" style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <span style="font-weight:600;font-size:13px">3. Release</span>
+                <span class="chip sm muted stage-badge">Pending</span>
+              </div>
+              <p class="muted xs" style="margin:0">Database migrations, cache warm-up & traffic swap</p>
+            </div>
+          </div>
+
+          <div id="cloud-result-banner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:8px;background:rgba(34,197,94,0.1);border:1px solid #22c55e">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div>
+                <b style="color:#22c55e;display:flex;align-items:center;gap:6px">${icon("check")} Successfully Deployed!</b>
+                <span class="sm">Your app is live at <a href="${esc(liveUrl)}" id="cloud-live-link" target="_blank" class="link" style="font-weight:600">${esc(liveUrl)}</a></span>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button class="btn sm" id="btn-copy-cloud-url">${icon("copy")} Copy URL</button>
+                <a href="${esc(liveUrl)}" target="_blank" class="btn primary sm">${icon("external-link")} Open Live</a>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:14px">
+            <span style="font-size:12px;font-weight:600;color:var(--muted)">Deployment Logs</span>
+            <pre id="cloud-deploy-log" style="background:#0f172a;color:#f8fafc;padding:12px;border-radius:8px;font-family:var(--mono);font-size:12px;max-height:220px;overflow-y:auto;margin-top:6px;line-height:1.5">// Ready to deploy. Click 'Deploy to Cloud' above.</pre>
+          </div>
+        </div>
+      `;
+
+      const deployBtn = $("#btn-cloud-deploy", content);
+      const logEl = $("#cloud-deploy-log", content);
+      const resBanner = $("#cloud-result-banner", content);
+      const liveLink = $("#cloud-live-link", content);
+      const copyUrlBtn = $("#btn-copy-cloud-url", content);
+
+      deployBtn?.addEventListener("click", async () => {
+        deployBtn.disabled = true;
+        deployBtn.innerHTML = `${icon("loader")} Deploying…`;
+        resBanner.style.display = "none";
+        logEl.textContent = `[${new Date().toLocaleTimeString()}] Starting Laravel Cloud deployment pipeline...\n`;
+
+        const updateStage = (stageName, status, duration = null) => {
+          const box = $(`#stage-${stageName}`, content);
+          if (!box) return;
+          const badge = $(".stage-badge", box);
+          if (badge) {
+            badge.className = `chip sm stage-badge ${status === 'completed' ? 'ok' : status === 'running' ? 'warn' : status === 'failed' ? 'danger' : 'muted'}`;
+            badge.textContent = status === 'completed' ? (duration ? `Done (${duration}ms)` : 'Done') : status;
+          }
+        };
+
+        updateStage("prepare", "running");
+
+        try {
+          const env = $("#cloud-env-select", content)?.value || "production";
+          const dres = await LD.call("cloud_deploy", { name: currentSite.name, environment: env });
+
+          if (dres?.stages) {
+            for (const st of dres.stages) {
+              updateStage(st.name, st.status, st.duration_ms);
+            }
+          }
+
+          if (dres?.logs) {
+            logEl.textContent = dres.logs.join("\n");
+          }
+
+          if (dres?.ok) {
+            updateStage("release", "completed");
+            resBanner.style.display = "block";
+            const u = dres.url || liveUrl;
+            if (liveLink) {
+              liveLink.href = u;
+              liveLink.textContent = u;
+            }
+            if (copyUrlBtn) {
+              copyUrlBtn.onclick = () => {
+                navigator.clipboard.writeText(u);
+                toast("success", "URL Copied", u);
+              };
+            }
+            toast("success", "Deployment Complete", `Deployed ${currentSite.name} to Laravel Cloud`);
+          } else {
+            toast("error", "Deployment Failed", dres?.error || "Check deploy logs");
+          }
+        } catch (err) {
+          logEl.textContent += `\nError: ${err.message}`;
+          toast("error", "Deploy Error", err.message);
+        } finally {
+          deployBtn.disabled = false;
+          deployBtn.innerHTML = `${icon("rocket")} Deploy to Cloud`;
+        }
+      });
+    } catch (err) {
+      content.innerHTML = `<div class="card danger">Error loading Laravel Cloud status: ${esc(err.message)}</div>`;
     }
   }
 
@@ -2275,7 +2551,7 @@ const LaravelDev = (() => {
       const [target, serversRes, siteDetails] = await Promise.all([
         LD.call("deploy_target_get", { name: currentSite.name }),
         LD.call("servers"),
-        LD.call("site_details", { name: currentSite.name }).catch(() => null),
+        LD.call("site", { name: currentSite.name }).catch(() => null),
       ]);
 
       const serversList = serversRes.servers || [];
@@ -3199,7 +3475,7 @@ const LaravelDev = (() => {
       $$("[data-open-route-url]", contentEl).forEach((a) => {
         a.addEventListener("click", (e) => {
           e.preventDefault();
-          LD.call("open_url", { url: a.dataset.openRouteUrl });
+          LD.call("open", { target: "url", url: a.dataset.openRouteUrl });
         });
       });
 
@@ -3388,7 +3664,7 @@ ${d.html || esc(d.raw || '')}
             warningEl.hidden = false;
             $("#btn-clear-dump-config-cache", warningEl)?.addEventListener("click", async () => {
               try {
-                await LD.call("artisan", { name: site.name, command: "config:clear" });
+                await LD.call("run", { action: "artisan", params: { name: site.name, args: "config:clear" } });
                 toast("success", "Configuration cache cleared");
                 refreshStatus();
               } catch (e) {
@@ -6629,8 +6905,653 @@ ${d.html || esc(d.raw || '')}
     await loadPackages();
   }
 
+  /* ── Studio Agent Tab (Stage 13) ────────────────────────────────────────── */
+  let studioHandler = null;          // set by the mounted Studio tab
+  const studioEarly = new Map();     // run_id -> events that arrived before studio_agent_start returned
+  function onStudioEvent(event) {
+    if (studioHandler && studioHandler(event)) return;
+    if (!event.run_id) return;
+    const list = studioEarly.get(event.run_id) || [];
+    list.push(event);
+    studioEarly.set(event.run_id, list.slice(-500));
+    if (studioEarly.size > 20) studioEarly.delete(studioEarly.keys().next().value);
+  }
+  async function mountStudio(container, site) {
+    destroy();
+    currentSite = site;
+    const T = (k, f) => (window.t ? window.t(k, f) : f);
+    const SOURCE_LABEL = {
+      cli: T("studio_src_cli", "local CLI agent"),
+      settings: T("studio_src_settings", "AI from Settings → AI"),
+      ollama: T("studio_src_ollama", "local Ollama"),
+      none: T("studio_src_none", "no AI available"),
+    };
+
+    container.innerHTML = `
+      <div class="studio-container" style="display:flex;flex-direction:column;height:100%;gap:12px;padding:4px 0">
+        <div class="card" style="padding:10px 14px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <span style="font-weight:600;display:flex;align-items:center;gap:6px;font-size:14px">${icon("sparkles")} ${T("studio_title", "Studio Coding Agent")}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <label class="muted xs" for="studio-conv-select" style="font-weight:500">${T("studio_conversation", "Conversation")}:</label>
+              <select id="studio-conv-select" class="input sm" style="max-width:230px;font-size:12px"></select>
+              <button class="btn ghost icon-btn sm" id="studio-new-chat" title="${esc(T("studio_new_chat", "New conversation"))}">${icon("plus")}</button>
+              <button class="btn ghost icon-btn sm" id="studio-rename-chat" title="${esc(T("studio_rename_chat", "Rename conversation"))}">${icon("edit")}</button>
+              <button class="btn ghost icon-btn sm" id="studio-delete-chat" title="${esc(T("studio_delete_chat", "Delete conversation"))}">${icon("trash")}</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <label class="muted xs" for="studio-agent-select" style="font-weight:500">${T("studio_agent_label", "Agent")}:</label>
+              <select id="studio-agent-select" class="input sm" style="max-width:240px;font-size:12px">
+                <option value="auto">${T("studio_auto", "Auto (Settings AI first)")}</option>
+              </select>
+              <span id="studio-model-wrap" style="display:none;align-items:center;gap:6px">
+                <label class="muted xs" for="studio-model-select" style="font-weight:500">${T("studio_model", "Model")}:</label>
+                <select id="studio-model-select" class="input sm" style="max-width:230px;font-size:12px"></select>
+              </span>
+              <span id="studio-effort-wrap" style="display:none;align-items:center;gap:6px" title="${esc(T("studio_effort_hint", "How long the model may think before it answers. Higher is smarter but slower and uses more of your limit."))}">
+                <label class="muted xs" for="studio-effort-select" style="font-weight:500">${T("studio_effort", "Effort")}:</label>
+                <select id="studio-effort-select" class="input sm" style="font-size:12px">
+                  <option value="">${T("studio_effort_default", "Default")}</option>
+                  <option value="low">${T("studio_effort_low", "Low")}</option>
+                  <option value="medium">${T("studio_effort_medium", "Medium")}</option>
+                  <option value="high">${T("studio_effort_high", "High")}</option>
+                  <option value="xhigh">${T("studio_effort_xhigh", "Extra high")}</option>
+                  <option value="max">${T("studio_effort_max", "Max")}</option>
+                </select>
+              </span>
+              <label class="xs" style="display:flex;align-items:center;gap:4px" title="${esc(T("studio_allow_edits_hint", "Approve file edits without asking. Without it, the agent asks you before each edit. Commands are always asked about, except read-only ones like ls or git status. File changes can be reverted below."))}">
+                <input type="checkbox" id="studio-allow-edits"> ${T("studio_allow_edits", "Allow file edits")}
+              </label>
+              <label class="xs" id="studio-think-wrap" style="display:none;align-items:center;gap:4px" title="${esc(T("studio_think_hint", "Let a thinking model (qwen3, deepseek-r1…) reason before answering and show that reasoning. Slower."))}">
+                <input type="checkbox" id="studio-think"> ${T("studio_think", "Show thinking")}
+              </label>
+            </div>
+            <span class="muted xs" id="studio-who"></span>
+          </div>
+        </div>
+
+        <div class="studio-chips" style="display:flex;gap:6px;flex-wrap:wrap;padding:0 2px">
+          <button class="chip sm ghost studio-chip" data-prompt="Explain the architecture, models, and routing of this Laravel project.">✨ Architecture</button>
+          <button class="chip sm ghost studio-chip" data-prompt="Analyze recent error logs and propose fixes for any detected exceptions.">🐞 Fix Errors</button>
+          <button class="chip sm ghost studio-chip" data-prompt="Generate Pest / PHPUnit tests for the primary models and routes.">🧪 Generate Tests</button>
+          <button class="chip sm ghost studio-chip" data-prompt="Review database queries and suggest indexes or eager loading to avoid N+1 issues.">⚡ Optimize Queries</button>
+        </div>
+
+        <div id="studio-chat-stream" style="flex:1;min-height:220px;max-height:420px;overflow-y:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:14px;display:flex;flex-direction:column;gap:12px"></div>
+
+        <div id="studio-diff-container" style="display:none;background:var(--surface);border:1px solid var(--accent);border-radius:8px;padding:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+            <span style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px">
+              ${icon("code")} ${T("studio_changes_made", "Changes made by the agent")}
+              <span id="studio-diff-file-tag" class="chip sm"></span>
+            </span>
+            <div style="display:flex;gap:6px">
+              <button class="btn primary sm" id="studio-diff-keep-btn">${icon("check")} ${T("studio_keep", "Keep")}</button>
+              <button class="btn ghost sm" id="studio-diff-revert-btn">${icon("x")} ${T("studio_revert", "Revert")}</button>
+            </div>
+          </div>
+          <div id="studio-diff-body" style="max-height:260px;overflow-y:auto"></div>
+        </div>
+
+        <div class="studio-input-box" style="position:relative;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px">
+          <textarea id="studio-prompt-input" class="input" style="width:100%;height:68px;resize:none;border:none;background:transparent;outline:none;font-size:13px;padding:4px" placeholder="${esc(T("studio_placeholder", "Ask the agent about this project (Ctrl+Enter to send)…"))}"></textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;padding-top:4px;border-top:1px solid var(--border)">
+            <div style="display:flex;align-items:center;gap:8px">
+              <button class="btn ghost sm icon-btn" id="studio-voice-btn" title="Voice Dictation (Click to speak)">${icon("mic")}</button>
+              <span id="studio-voice-status" class="muted xs" style="display:none">Listening…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="muted xs">Ctrl+Enter</span>
+              <button class="btn primary sm" id="studio-send-btn">${icon("play")} ${T("studio_send", "Send")}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const chatStream = $("#studio-chat-stream", container);
+    const promptInput = $("#studio-prompt-input", container);
+    const sendBtn = $("#studio-send-btn", container);
+    const agentSelect = $("#studio-agent-select", container);
+    const convSelect = $("#studio-conv-select", container);
+    const whoEl = $("#studio-who", container);
+    const allowEdits = $("#studio-allow-edits", container);
+    const thinkWrap = $("#studio-think-wrap", container);
+    const thinkBox = $("#studio-think", container);
+    try { thinkBox.checked = localStorage.getItem("ld.studio.think") === "1"; } catch {}
+    thinkBox.addEventListener("change", () => { try { localStorage.setItem("ld.studio.think", thinkBox.checked ? "1" : "0"); } catch {} });
+    const modelWrap = $("#studio-model-wrap", container);
+    const modelSelect = $("#studio-model-select", container);
+    const MODEL_AGENTS = ["antigravity", "claude", "opencode", "ollama", "cloud_llm"];
+    const effortWrap = $("#studio-effort-wrap", container);
+    const effortSelect = $("#studio-effort-select", container);
+    const effortKey = (agentId) => `ld.studio.effort.${agentId}`;
+    effortSelect.addEventListener("change", () => { try { localStorage.setItem(effortKey(agentSelect.value), effortSelect.value); } catch {} });
+    const showEffort = (agentId, levels) => {
+      const on = (levels || []).length > 0;
+      effortWrap.style.display = on ? "flex" : "none";
+      if (!on) { effortSelect.value = ""; return; }
+      let saved = "";
+      try { saved = localStorage.getItem(effortKey(agentId)) || ""; } catch {}
+      effortSelect.value = levels.includes(saved) ? saved : "";
+    };
+    const modelKey = (agentId) => `ld.studio.model.${agentId}`;
+    const savedModel = (agentId) => { try { return localStorage.getItem(modelKey(agentId)) || ""; } catch { return ""; } };
+    let modelLoadSeq = 0;
+    const loadModels = async (agentId, preferred) => {
+      const seq = ++modelLoadSeq;
+      if (!MODEL_AGENTS.includes(agentId)) { modelWrap.style.display = "none"; modelSelect.innerHTML = ""; showEffort(agentId, []); return; }
+      modelWrap.style.display = "flex";
+      modelSelect.innerHTML = `<option value="">${esc(T("studio_model_loading", "Loading models…"))}</option>`;
+      modelSelect.disabled = true;
+      let info = { models: [], selectable: false };
+      try { info = await LD.call("studio_agent_models", { agent_id: agentId }); } catch (err) { info.error = err.message; }
+      if (seq !== modelLoadSeq) return;  // the agent changed meanwhile
+      showEffort(agentId, info.efforts);
+      if (!info.selectable) {
+        if (agentId === "cloud_llm" && !info.error) { modelWrap.style.display = "none"; return; }  // cloud: model from Settings
+        modelSelect.innerHTML = `<option value="">${esc(info.error || T("studio_model_default", "Default model"))}</option>`;
+        modelSelect.title = info.error || "";
+        return;
+      }
+      const want = preferred ?? savedModel(agentId);
+      // Grouped by provider (OpenCode) or Latest / Versions (Claude Code) when the agent reports groups.
+      const groups = [];
+      info.models.forEach((m) => {
+        const g = m.group || "";
+        let entry = groups.find((x) => x.name === g);
+        if (!entry) groups.push(entry = { name: g, models: [] });
+        entry.models.push(m);
+      });
+      const opt = (m) => `<option value="${esc(m.id)}" title="${esc(m.id)}">${esc(m.label)}</option>`;
+      modelSelect.innerHTML = `<option value="">${esc(T("studio_model_default", "Default model"))}${info.default ? ` (${esc(info.default)})` : ""}</option>` +
+        groups.map((g) => g.name ? `<optgroup label="${esc(g.name)}">${g.models.map(opt).join("")}</optgroup>` : g.models.map(opt).join("")).join("");
+      modelSelect.value = info.models.some((m) => m.id === want) ? want : "";
+      modelSelect.disabled = false;
+      modelSelect.title = "";
+    };
+    modelSelect.addEventListener("change", () => {
+      try { localStorage.setItem(modelKey(agentSelect.value), modelSelect.value); } catch {}
+    });
+    const voiceBtn = $("#studio-voice-btn", container);
+    const voiceStatus = $("#studio-voice-status", container);
+    const diffContainer = $("#studio-diff-container", container);
+    const diffBody = $("#studio-diff-body", container);
+    const diffFileTag = $("#studio-diff-file-tag", container);
+
+    let agents = [];
+    let convId = "";
+    let lastResult = null;
+
+    const whoText = (agentName, source, viaMcp) =>
+      `${T("studio_answered_by", "Answered by")}: <b>${esc(agentName)}</b> · ${esc(SOURCE_LABEL[source] || source || "")}` +
+      (viaMcp ? ` · ${T("studio_with_mcp", "with laravel-dev MCP tools")}` : "");
+
+    const describeSelection = () => {
+      const id = agentSelect.value;
+      let a = agents.find((x) => x.id === id);
+      if (id === "auto") a = ["cloud_llm", "claude", "antigravity", "opencode", "ollama"].map((x) => agents.find((y) => y.id === x && y.installed)).find(Boolean);
+      whoEl.innerHTML = a ? `${T("studio_will_answer", "Will answer")}: <b>${esc(a.name)}</b> · ${esc(SOURCE_LABEL[a.source] || "")}${a.mcp ? ` · ${T("studio_with_mcp", "with laravel-dev MCP tools")}` : ""}` : esc(SOURCE_LABEL.none);
+      allowEdits.disabled = !(a && a.kind === "cli");
+      thinkWrap.style.display = a && a.id === "ollama" ? "flex" : "none";
+    };
+
+    /* What the agent does on the way: thinking, tool calls, remarks between them. */
+    const fmtDur = (sec) => {
+      sec = Math.max(0, Math.round(sec || 0));
+      const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), x = String(sec % 60).padStart(2, "0");
+      return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`;
+    };
+    const stepsLabel = (n) => `${n} ${n === 1 ? T("studio_step", "step") : T("studio_steps", "steps")}`;
+    const activityPanel = (items, { live = false, duration = 0 } = {}) => {
+      const el = document.createElement("details");
+      el.className = "studio-activity";
+      el.open = live;
+      el.innerHTML = `<summary></summary><div class="studio-activity-list"></div>`;
+      const list = $(".studio-activity-list", el);
+      const summaryEl = $("summary", el);
+      const tools = new Map();
+      let thinkText = null;
+      const api = { el, count: 0 };
+      const row = (cls, ico, html) => {
+        const r = document.createElement("div");
+        r.className = `act-row ${cls}`;
+        r.innerHTML = `<span class="act-ico">${ico}</span><div class="act-body">${html}</div>`;
+        const stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+        list.appendChild(r);
+        if (stick) list.scrollTop = list.scrollHeight;
+        api.count++;
+        return r;
+      };
+      const paintTool = (r, t) => {
+        r.className = `act-row ${t.state === "running" ? "running" : t.state}`;
+        $(".act-ico", r).innerHTML = t.state === "running" ? `<span class="spin-dot"></span>` : icon(t.state === "error" ? "x" : "check");
+        $(".act-body", r).innerHTML = `<span class="act-name">${esc(t.name || "tool")}</span>${t.detail ? ` <span class="act-detail">${esc(t.detail)}</span>` : ""}` +
+          (t.summary ? `<span class="act-summary">${esc(t.summary)}</span>` : "");
+      };
+      api.summary = (dur) => {
+        summaryEl.textContent = live && dur === undefined
+          ? `${T("studio_activity", "Activity")} · ${stepsLabel(api.count)}`
+          : `${T("studio_worked_for", "Worked for")} ${fmtDur(dur ?? duration)} · ${stepsLabel(api.count)}`;
+      };
+      api.add = (ev) => {
+        if (!ev || ev.kind === "status") return;
+        if (ev.kind === "thinking") {
+          if (!thinkText) {
+            const r = row("act-thinking", icon("sparkles"), `<span class="act-name">${esc(T("studio_thinking_label", "Thinking"))}</span><div class="act-think-text"></div>`);
+            thinkText = $(".act-think-text", r);
+          }
+          const stick = thinkText.scrollHeight - thinkText.scrollTop - thinkText.clientHeight < 30;
+          thinkText.append(ev.text || "");
+          if (stick) thinkText.scrollTop = thinkText.scrollHeight;
+          if (live) list.scrollTop = list.scrollHeight;
+        } else {
+          thinkText = null;
+          if (ev.kind === "thought") {
+            row("act-thought", icon("clock"), `<span class="muted">${esc(T("studio_thought_for", "Thought for"))} ${esc(String(ev.seconds ?? ""))}s</span>`);
+          } else if (ev.kind === "note") {
+            row("act-note", "•", esc(ev.text || ""));
+          } else if (ev.kind === "permission") {
+            const ok = ev.decision === "allow" || ev.decision === "always";
+            const label = ev.decision === "always" ? T("studio_perm_allowed_always", "Allowed for this conversation")
+              : ok ? T("studio_perm_allowed", "Allowed") : ev.decision === "cancel" ? T("studio_perm_cancelled", "Stopped") : T("studio_perm_denied", "Denied");
+            row(`act-perm ${ok ? "done" : "error"}`, icon("lock"),
+              `<span class="act-name">${esc(label)}</span> <span class="muted">${esc(ev.title || "")}</span>` +
+              (ev.detail ? ` <span class="act-detail">${esc(ev.detail)}</span>` : ""));
+          } else if (ev.kind === "tool") {
+            const prev = tools.get(ev.id);
+            const t = { ...(prev?.t || {}), ...Object.fromEntries(Object.entries(ev).filter(([, v]) => v !== "" && v != null)) };
+            const r = prev?.r || row("", "", "");
+            tools.set(ev.id, { r, t });
+            paintTool(r, t);
+          }
+        }
+        api.summary();
+      };
+      (items || []).forEach(api.add);
+      api.summary(live ? undefined : duration);
+      return api;
+    };
+
+    const bubble = (m) => {
+      const el = document.createElement("div");
+      if (m.role === "user") {
+        el.className = "studio-msg-user";
+        el.style.cssText = "align-self:flex-end;background:var(--accent);color:#fff;border-radius:8px;padding:8px 12px;font-size:13px;max-width:80%;line-height:1.4;white-space:pre-wrap";
+        el.textContent = m.text;
+      } else {
+        el.className = "studio-msg-agent";
+        el.style.cssText = "background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.5";
+        const files = (m.files_changed || []).length ? `<div class="muted xs" style="margin-top:6px">${icon("file")} ${esc(m.files_changed.join(", "))}</div>` : "";
+        el.innerHTML = `
+          <div style="font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:6px;color:${m.error ? "var(--red,#ef4444)" : "var(--accent)"}">
+            ${icon(m.error ? "alert" : "sparkles")} ${esc(m.agent || "Agent")}
+            ${m.source ? `<span class="chip sm muted" style="font-weight:400">${esc(SOURCE_LABEL[m.source] || m.source)}</span>` : ""}
+            ${m.model ? `<span class="chip sm muted" style="font-weight:400;font-family:var(--mono)">${esc(m.model)}${m.effort ? ` · ${esc(m.effort)}` : ""}</span>` : ""}
+          </div>
+          <div style="white-space:pre-wrap">${esc(m.text || "")}</div>${files}`;
+        if ((m.activity || []).length) {
+          el.children[0].after(activityPanel(m.activity, { duration: m.duration }).el);
+        } else if (m.duration) {
+          el.children[0].insertAdjacentHTML("afterend", `<div class="muted xs" style="margin-bottom:4px">${icon("clock")} ${esc(T("studio_worked_for", "Worked for"))} ${fmtDur(m.duration)}</div>`);
+        }
+      }
+      return el;
+    };
+
+    const renderMessages = (messages) => {
+      chatStream.innerHTML = "";
+      if (!messages.length) {
+        chatStream.innerHTML = `<div class="studio-empty muted sm" style="text-align:center;padding:30px 10px">${esc(T("studio_empty", "Ask anything about this project. Conversations are saved and can be continued later."))}</div>`;
+        return;
+      }
+      messages.forEach((m) => chatStream.appendChild(bubble(m)));
+      chatStream.scrollTop = chatStream.scrollHeight;
+    };
+
+    const loadConversations = async (selectId) => {
+      let list = [];
+      try { list = (await LD.call("studio_conversations_list", { name: site.name })).conversations || []; } catch {}
+      convSelect.innerHTML = `<option value="">${esc(T("studio_new_chat", "New conversation"))}</option>` +
+        list.map((c) => `<option value="${esc(c.id)}">${esc(c.title)} (${c.messages})</option>`).join("");
+      convSelect.value = selectId ?? (list[0]?.id || "");
+      return list;
+    };
+
+    const openConversation = async (id) => {
+      convId = id || "";
+      diffContainer.style.display = "none";
+      lastResult = null;
+      if (!convId) return renderMessages([]);
+      try {
+        const conv = await LD.call("studio_conversation_get", { name: site.name, id: convId });
+        if (conv.agent_id && [...agentSelect.options].some((o) => o.value === conv.agent_id && !o.disabled)) {
+          agentSelect.value = conv.agent_id;  // continue with the agent that holds the session
+          describeSelection();
+          loadModels(conv.agent_id, conv.model || undefined);
+        }
+        renderMessages(conv.messages || []);
+      } catch (err) {
+        toast("error", T("studio_load_failed", "Could not open the conversation"), err.message);
+        renderMessages([]);
+      }
+    };
+
+    try {
+      const ares = await LD.call("studio_agents_list");
+      agents = ares?.agents || [];
+      agentSelect.innerHTML = `<option value="auto">${T("studio_auto", "Auto (Settings AI first)")}</option>` +
+        agents.map((a) => `<option value="${esc(a.id)}" ${a.installed ? "" : "disabled"} title="${esc(a.description || "")}">${esc(a.name)} ${a.installed ? "✔" : `(${T("studio_unavailable", "not available")})`}</option>`).join("");
+    } catch {}
+    describeSelection();
+    loadModels(agentSelect.value);
+    agentSelect.addEventListener("change", () => { describeSelection(); loadModels(agentSelect.value); });
+
+    await loadConversations();
+    await openConversation(convSelect.value);
+    convSelect.addEventListener("change", () => openConversation(convSelect.value));
+
+    $("#studio-new-chat", container)?.addEventListener("click", () => { convSelect.value = ""; openConversation(""); promptInput.focus(); });
+    $("#studio-rename-chat", container)?.addEventListener("click", async () => {
+      if (!convId) return;
+      const current = convSelect.selectedOptions[0]?.textContent.replace(/\s\(\d+\)$/, "") || "";
+      const title = window.prompt(T("studio_rename_chat", "Rename conversation"), current);
+      if (!title) return;
+      try {
+        await LD.call("studio_conversation_rename", { name: site.name, id: convId, title });
+        await loadConversations(convId);
+      } catch (err) { toast("error", T("studio_rename_failed", "Rename failed"), err.message); }
+    });
+    $("#studio-delete-chat", container)?.addEventListener("click", async () => {
+      if (!convId) return;
+      if (!(await confirmModal({ title: T("studio_delete_chat", "Delete conversation"), message: T("studio_delete_confirm", "This conversation will be deleted permanently."), confirm: T("delete", "Delete"), danger: true }))) return;
+      try {
+        await LD.call("studio_conversation_delete", { name: site.name, id: convId });
+        await openConversation((await loadConversations())[0]?.id || "");
+      } catch (err) { toast("error", T("studio_delete_failed", "Delete failed"), err.message); }
+    });
+
+    container.querySelectorAll(".studio-chip").forEach((btn) => {
+      btn.addEventListener("click", () => { promptInput.value = btn.dataset.prompt; promptInput.focus(); });
+    });
+
+    $("#studio-diff-keep-btn", container)?.addEventListener("click", () => { diffContainer.style.display = "none"; });
+    $("#studio-diff-revert-btn", container)?.addEventListener("click", async (e) => {
+      if (!lastResult?.file_status || !Object.keys(lastResult.file_status).length) return;
+      e.currentTarget.disabled = true;
+      try {
+        const r = await LD.call("studio_revert", { name: site.name, file_status: lastResult.file_status });
+        if (r.ok) toast("success", T("studio_reverted", "Changes reverted"), r.reverted.join(", "));
+        else toast("error", T("studio_revert_partial", "Some files could not be reverted"), r.errors.join("\n"));
+        diffContainer.style.display = "none";
+      } catch (err) {
+        toast("error", T("studio_revert_failed", "Revert failed"), err.message);
+      } finally { e.currentTarget.disabled = false; }
+    });
+
+    let activeRun = null;  // { id, el, textEl } while an answer is streaming
+    const setSendMode = (running) => {
+      sendBtn.classList.toggle("danger", running);
+      sendBtn.classList.toggle("primary", !running);
+      sendBtn.innerHTML = running ? `${icon("x")} ${T("studio_stop", "Stop")}` : `${icon("play")} ${T("studio_send", "Send")}`;
+      sendBtn.title = running ? T("studio_stop_hint", "Stop the request (the partial answer is kept)") : "";
+    };
+
+    const finishRun = async (res) => {
+      const run = activeRun;
+      activeRun = null;
+      if (run) { clearInterval(run.timer); Object.values(run.permCards || {}).forEach((c) => c.remove()); }
+      setSendMode(false);
+      sendBtn.disabled = false;
+      lastResult = res;
+      const finalBubble = bubble({ role: "agent", text: res.reply || (res.cancelled ? "" : res.error || ""), agent: res.agent || "Agent",
+        source: res.source, model: res.model, effort: res.effort, files_changed: res.files_changed, error: res.error && !res.cancelled,
+        activity: res.activity, duration: res.duration ?? (run ? (Date.now() - run.startedAt) / 1000 : 0) });
+      if (res.cancelled) {
+        finalBubble.insertAdjacentHTML("beforeend", `<div class="muted xs" style="margin-top:6px">${icon("x")} ${esc(T("studio_stopped", "Stopped — partial answer"))}</div>`);
+      }
+      run?.el.replaceWith(finalBubble);
+      if ((res.denied || []).length && !res.error) {
+        finalBubble.insertAdjacentHTML("beforeend", `<div class="muted xs" style="margin-top:6px">${icon("lock")} ${esc(T("studio_perm_stopped", "A permission was denied — send a new message to continue."))}</div>`);
+      }
+      if (res.agent) whoEl.innerHTML = whoText(res.agent, res.source, res.via_mcp);
+      if (res.conversation_id) convId = res.conversation_id;
+      await loadConversations(convId);
+      if (res.diff && res.diff.trim()) {
+        diffContainer.style.display = "block";
+        diffFileTag.textContent = (res.files_changed || []).join(", ");
+        diffBody.innerHTML = window.DiffViewer?.renderDiff
+          ? window.DiffViewer.renderDiff(res.diff)
+          : `<pre style="font-family:var(--mono);font-size:12px">${esc(res.diff)}</pre>`;
+      }
+      if (res.error && !res.cancelled) toast("error", T("studio_failed", "Agent task failed"), res.error);
+      chatStream.scrollTop = chatStream.scrollHeight;
+    };
+
+    const liveStatus = (run, text) => { run.statusEl.textContent = text; };
+    const PERM_KIND = {
+      execute: T("studio_perm_execute", "run a command"), edit: T("studio_perm_edit", "edit a file"),
+      delete: T("studio_perm_delete", "delete a file"), move: T("studio_perm_move", "move a file"),
+      read: T("studio_perm_read", "read a file"), search: T("studio_perm_search", "search files"),
+      fetch: T("studio_perm_fetch", "use the internet"), mcp: T("studio_perm_mcp", "use a tool"), other: T("studio_perm_other", "use a tool"),
+    };
+    /* The agent waits until the user answers this card. */
+    const permissionCard = (run, req) => {
+      const card = document.createElement("div");
+      card.className = "studio-perm-card";
+      const editable = !!req.editable;
+      const always = ["edit", "delete", "move"].includes(req.kind)
+        ? T("studio_perm_always_edits", "Allow all edits in this conversation")
+        : T("studio_perm_always", "Always allow this in this conversation");
+      card.innerHTML = `
+        <div class="perm-head">${icon("lock")} <b>${esc(req.agent || "Agent")}</b> ${esc(T("studio_perm_wants", "wants to"))} ${esc(PERM_KIND[req.kind] || PERM_KIND.other)}</div>
+        ${req.title && req.title !== req.detail ? `<div class="perm-title">${esc(req.title)}</div>` : ""}
+        ${req.detail || editable ? (editable
+          ? `<textarea class="perm-detail input" rows="${Math.min(6, (req.detail || "").split("\n").length + 1)}" spellcheck="false">${esc(req.detail || "")}</textarea>
+             <div class="muted xs">${esc(T("studio_perm_edit_hint", "You can change the command before allowing it."))}</div>`
+          : `<pre class="perm-detail">${esc(req.detail)}</pre>`) : ""}
+        <div class="perm-actions">
+          <button class="btn primary sm" data-d="allow">${icon("check")} ${esc(T("studio_perm_allow", "Allow"))}</button>
+          <button class="btn ghost sm" data-d="always">${esc(always)}</button>
+          <button class="btn ghost sm perm-deny" data-d="deny">${icon("x")} ${esc(T("studio_perm_deny", "Deny"))}</button>
+        </div>
+        <div class="muted xs">${esc(T("studio_perm_paused", "The agent is paused until you answer. If you deny and it cannot do the task without this, it stops and waits for your next message."))}</div>`;
+      card.querySelectorAll("[data-d]").forEach((btn) => btn.addEventListener("click", async () => {
+        card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+        const edited = editable ? $(".perm-detail", card).value : undefined;
+        try {
+          const r = await LD.call("studio_permission_reply", { run_id: run.id, request_id: req.id, decision: btn.dataset.d,
+            input: editable && edited !== req.detail ? edited : undefined });
+          if (!r.ok) { toast("error", T("studio_perm_expired", "That request is no longer waiting"), r.error || ""); card.remove(); }
+          else card.classList.add("answered");
+        } catch (err) {
+          toast("error", T("studio_perm_failed", "Could not send the answer"), err.message);
+          card.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+        }
+      }));
+      return card;
+    };
+
+    const applyItem = (run, item) => {
+      run.lastEventAt = Date.now();
+      if (item.permission) {
+        const req = item.permission;
+        const card = permissionCard(run, req);
+        run.permCards[req.id] = card;
+        run.waitingPerm = true;
+        run.textEl.before(card);
+        liveStatus(run, T("studio_perm_waiting", "Waiting for your approval…"));
+        card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        $("button[data-d=allow]", card)?.focus({ preventScroll: true });
+        if (document.hidden) toast("info", T("studio_perm_needed", "The agent needs your approval"), req.title || req.detail || "");
+        return;
+      }
+      if (item.delta) {
+        const nearBottom = chatStream.scrollHeight - chatStream.scrollTop - chatStream.clientHeight < 60;
+        run.textEl.append(item.delta);
+        liveStatus(run, T("studio_writing", "Writing the answer…"));
+        if (nearBottom) chatStream.scrollTop = chatStream.scrollHeight;
+        return;
+      }
+      const a = item.activity;
+      if (!a) return;
+      if (a.kind === "status") {
+        liveStatus(run, a.code === "starting" ? `${T("studio_starting", "Starting")} ${a.agent || ""}…`
+          : a.code === "waiting" ? T("studio_waiting", "Waiting for the model…") : T("studio_thinking_now", "Thinking…"));
+        return;
+      }
+      if (a.kind === "thinking" || a.kind === "thought") liveStatus(run, T("studio_thinking_now", "Thinking…"));
+      if (a.kind === "tool") {
+        const t = { ...(run.tools[a.id] || {}), ...Object.fromEntries(Object.entries(a).filter(([, v]) => v !== "" && v != null)) };
+        run.tools[a.id] = t;
+        liveStatus(run, t.state === "running"
+          ? `${T("studio_running_tool", "Running")} ${t.name || ""}${t.detail ? ` · ${t.detail}` : ""}…`
+          : T("studio_working", "Working…"));
+      }
+      if (a.kind === "note" && a.moved) run.textEl.textContent = "";  // that text was a remark before a tool call: it is in the activity now
+      if (a.kind === "permission") {
+        run.permCards[a.id]?.remove();  // answered (here, or it timed out / was stopped)
+        delete run.permCards[a.id];
+        run.waitingPerm = Object.keys(run.permCards).length > 0;
+      }
+      const nearBottom = chatStream.scrollHeight - chatStream.scrollTop - chatStream.clientHeight < 60;
+      run.activity.add(a);
+      run.activity.el.style.display = run.activity.count ? "" : "none";
+      if (nearBottom) chatStream.scrollTop = chatStream.scrollHeight;
+    };
+    const onStudioEvent = (ev) => {
+      if (!activeRun || ev.run_id !== activeRun.id) return false;
+      const run = activeRun;
+      if (ev.delta) applyItem(run, { delta: ev.delta });
+      (ev.events || []).forEach((item) => applyItem(run, item));
+      if (ev.finished) finishRun(ev.result || {});
+      return true;
+    };
+    studioHandler = onStudioEvent;
+
+    const runAgent = async () => {
+      if (activeRun) {  // the button is "Stop" while streaming
+        sendBtn.disabled = true;
+        try { await LD.call("studio_agent_cancel", { run_id: activeRun.id }); } catch {}
+        return;
+      }
+      const text = promptInput.value.trim();
+      if (!text || sendBtn.disabled) return;
+      promptInput.value = "";
+      sendBtn.disabled = true;
+      diffContainer.style.display = "none";
+      chatStream.querySelector(".studio-empty")?.remove();
+      chatStream.appendChild(bubble({ role: "user", text }));
+      const pending = document.createElement("div");
+      pending.className = "studio-msg-agent";
+      pending.style.cssText = "background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.5";
+      pending.innerHTML = `
+        <div class="studio-live-head"><span class="spin-dot"></span><span class="studio-live-status shimmer">${esc(T("studio_thinking", "The agent is working…"))}</span><span class="studio-live-timer">0:00</span></div>
+        <div class="studio-live-quiet" hidden></div>
+        <div class="studio-stream-text" style="white-space:pre-wrap;margin-top:4px"></div>`;
+      const live = activityPanel([], { live: true });
+      live.el.style.display = "none";
+      $(".studio-live-quiet", pending).after(live.el);
+      chatStream.appendChild(pending);
+      chatStream.scrollTop = chatStream.scrollHeight;
+
+      const startedAt = Date.now();
+      try {
+        const start = await LD.call("studio_agent_start", {
+          name: site.name, prompt: text, agent_id: agentSelect.value,
+          conversation_id: convId, allow_edits: allowEdits.checked && !allowEdits.disabled,
+          model: modelWrap.style.display !== "none" && !modelSelect.disabled ? modelSelect.value : "",
+          think: thinkWrap.style.display !== "none" && thinkBox.checked,
+          effort: effortWrap.style.display !== "none" ? effortSelect.value : "",
+        });
+        convId = start.conversation_id || convId;
+        const run = activeRun = { id: start.run_id, el: pending, textEl: $(".studio-stream-text", pending),
+          statusEl: $(".studio-live-status", pending), activity: live, tools: {}, permCards: {}, waitingPerm: false,
+          startedAt, lastEventAt: Date.now() };
+        const timerEl = $(".studio-live-timer", pending), quietEl = $(".studio-live-quiet", pending);
+        run.timer = setInterval(() => {
+          // A ticking clock and "no output for…" so a long task never looks frozen.
+          timerEl.textContent = fmtDur((Date.now() - run.startedAt) / 1000);
+          const quiet = Math.round((Date.now() - run.lastEventAt) / 1000);
+          quietEl.hidden = quiet < 15 || run.waitingPerm;
+          if (quiet >= 15) quietEl.textContent = T("studio_quiet", "No new output for {n}s — the agent is still running. Use Stop to cancel.").replace("{n}", quiet);
+        }, 1000);
+        setSendMode(true);
+        sendBtn.disabled = false;
+        // Events that arrived before this call returned.
+        (studioEarly.get(start.run_id) || []).forEach(onStudioEvent);
+        studioEarly.delete(start.run_id);
+      } catch (err) {
+        pending.replaceWith(bubble({ role: "agent", text: err.message, agent: "Error", error: true }));
+        toast("error", T("studio_failed", "Agent task failed"), err.message);
+        sendBtn.disabled = false;
+      }
+    };
+
+    sendBtn?.addEventListener("click", runAgent);
+    promptInput.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runAgent(); }
+    });
+
+    // Voice Dictation (Web Speech API)
+    let recognition = null;
+    let isListening = false;
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (SpeechRec) {
+      recognition = new SpeechRec();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = (window.i18nLanguage === "ar") ? "ar-SA" : "en-US";
+
+      recognition.onstart = () => {
+        isListening = true;
+        if (voiceStatus) voiceStatus.style.display = "inline";
+        if (voiceBtn) voiceBtn.classList.add("danger");
+      };
+
+      recognition.onresult = (event) => {
+        let transcript = "";
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          transcript += event.results[i][0].transcript;
+        }
+        if (transcript) {
+          promptInput.value = (promptInput.value ? promptInput.value + " " : "") + transcript;
+        }
+      };
+
+      recognition.onerror = () => {
+        isListening = false;
+        if (voiceStatus) voiceStatus.style.display = "none";
+        if (voiceBtn) voiceBtn.classList.remove("danger");
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+        if (voiceStatus) voiceStatus.style.display = "none";
+        if (voiceBtn) voiceBtn.classList.remove("danger");
+      };
+
+      voiceBtn?.addEventListener("click", () => {
+        if (!isListening) {
+          try { recognition.start(); } catch {}
+        } else {
+          try { recognition.stop(); } catch {}
+        }
+      });
+    } else {
+      voiceBtn?.addEventListener("click", () => {
+        toast("info", "Voice Dictation", "Browser Speech API not supported in current environment; use prompt textarea.");
+      });
+    }
+  }
+
   return {
+    onStudioEvent,
     mountTinker,
+    mountStudio,
     mountLogs,
     mountMail,
     mountQueue,
@@ -6653,3 +7574,7 @@ ${d.html || esc(d.raw || '')}
   };
 })();
 
+
+// Top-level `const` is not a window property: app.js reaches the module through window
+// (live dumps, Performance requests and Studio streaming events).
+window.LaravelDev = LaravelDev;

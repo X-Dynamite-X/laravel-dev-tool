@@ -4,6 +4,7 @@ PATH is restricted to a handful of tools (no nginx, no sudo), so only the git / 
 handling runs - nothing touches /etc.
 """
 import os
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -34,7 +35,8 @@ class TestWorkspaceManager(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         for tool in TOOLS:
-            found = shutil.which(tool)
+            # A pyenv shim can't resolve a version once HOME points at the temp dir: link the real interpreter.
+            found = sys.executable if tool == "python3" else shutil.which(tool)
             if found:
                 (self.bin / tool).symlink_to(found)
 

@@ -36,6 +36,8 @@ const ICONS = {
   bug: '<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/>',
   activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   sparkles: '<path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>',
+  loader: '<path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
   cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 1 1 0 9z"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
@@ -115,6 +117,7 @@ const LD = {
     if (event.type === "output") onTaskOutput(event.id, event.text);
     if (event.type === "dump") window.LaravelDev?.onDumpEvent(event.dump);
     if (event.type === "perf_request") window.LaravelDev?.onPerfEvent(event);
+    if (event.type === "studio") window.LaravelDev?.onStudioEvent(event);
     window.Servers?.onEvent(event);
     window.Database?.onEvent(event);
   },
@@ -223,6 +226,50 @@ function setView(view) {
 }
 
 /* ── sites ──────────────────────────────────────────────────────────────── */
+function sortSitesList(list) {
+  const sort = state.prefs?.site_sort || "name";
+  return [...list].sort((a, b) => {
+    if (sort === "php") return (a.php || "").localeCompare(b.php || "");
+    if (sort === "node") return (a.node_version || "").localeCompare(b.node_version || "");
+    if (sort === "path") return (a.path || "").localeCompare(b.path || "");
+    return (a.name || "").localeCompare(b.name || "");
+  });
+}
+
+function isFavorite(name) {
+  return Array.isArray(state.prefs?.favorites) && state.prefs.favorites.includes(name);
+}
+
+function toggleFavorite(name) {
+  if (!state.prefs) state.prefs = {};
+  if (!Array.isArray(state.prefs.favorites)) state.prefs.favorites = [];
+  const idx = state.prefs.favorites.indexOf(name);
+  if (idx >= 0) {
+    state.prefs.favorites.splice(idx, 1);
+  } else {
+    state.prefs.favorites.push(name);
+  }
+  savePrefs();
+  renderSites();
+}
+
+function isGroupCollapsed(key) {
+  return Array.isArray(state.prefs?.collapsed_groups) && state.prefs.collapsed_groups.includes(key);
+}
+
+function toggleGroupCollapse(key) {
+  if (!state.prefs) state.prefs = {};
+  if (!Array.isArray(state.prefs.collapsed_groups)) state.prefs.collapsed_groups = [];
+  const idx = state.prefs.collapsed_groups.indexOf(key);
+  if (idx >= 0) {
+    state.prefs.collapsed_groups.splice(idx, 1);
+  } else {
+    state.prefs.collapsed_groups.push(key);
+  }
+  savePrefs();
+  renderSites();
+}
+
 function renderSites() {
   const body = $("#sites-body");
   const linked = state.sites.filter((s) => s.linked);
@@ -232,6 +279,11 @@ function renderSites() {
   const countLabel = t(linked.length === 1 ? "site_single" : "site_plural", linked.length === 1 ? "site" : "sites");
   const folderLabel = t("www_folder", "www folder");
   $("#sites-subtitle").innerHTML = `${linked.length} ${countLabel} · ${folderLabel} <bdi>${esc(dir)}</bdi>`;
+
+  const sortSelect = $("#site-sort");
+  if (sortSelect && state.prefs?.site_sort) {
+    sortSelect.value = state.prefs.site_sort;
+  }
 
   if (!state.loaded) {
     body.innerHTML = `<div class="site-list">${'<div class="skeleton"></div>'.repeat(4)}</div>`;
@@ -255,17 +307,102 @@ function renderSites() {
 
   const q = state.filter.trim().toLowerCase();
   const match = (s) => !q || [s.name, s.domain, s.path].some((v) => v.toLowerCase().includes(q));
-  const shownLinked = linked.filter(match);
-  const shownUnlinked = unlinked.filter(match);
+  const shownLinked = sortSitesList(linked.filter(match));
+  const shownUnlinked = sortSitesList(unlinked.filter(match));
+
+  const favorites = shownLinked.filter((s) => isFavorite(s.name));
+  const nonFavorites = shownLinked.filter((s) => !isFavorite(s.name));
+  const isGrid = state.prefs?.site_view === "grid";
+  const containerClass = isGrid ? "site-grid" : "site-list";
+  const renderItem = isGrid ? siteCard : siteRow;
 
   let html = "";
-  if (shownLinked.length) html += `<div class="site-list">${shownLinked.map(siteRow).join("")}</div>`;
-  if (shownUnlinked.length) {
-    html += `<div class="group-label" style="margin-top:${shownLinked.length ? 24 : 0}px">${icon("folder")}${t("found_in_not_linked", "Found in")} <bdi>${esc(dir)}</bdi> ${t("not_linked_suffix", "but not linked")}</div>
-             <div class="site-list">${shownUnlinked.map(siteRow).join("")}</div>`;
+
+  if (favorites.length) {
+    const collapsed = isGroupCollapsed("favorites");
+    html += `
+      <div class="group-header-collapsible" data-toggle-group="favorites">
+        ${icon("star")} <span style="flex:1;">${t("favorites", "Favorites")} (${favorites.length})</span>
+        <span style="font-size:11px;opacity:0.7;">${collapsed ? "▶" : "▼"}</span>
+      </div>`;
+    if (!collapsed) {
+      html += `<div class="${containerClass}" style="margin-bottom:18px">${favorites.map(renderItem).join("")}</div>`;
+    }
   }
+
+  if (nonFavorites.length) {
+    if (favorites.length) {
+      const collapsed = isGroupCollapsed("linked");
+      html += `
+        <div class="group-header-collapsible" data-toggle-group="linked">
+          ${icon("globe")} <span style="flex:1;">${t("sites", "Sites")} (${nonFavorites.length})</span>
+          <span style="font-size:11px;opacity:0.7;">${collapsed ? "▶" : "▼"}</span>
+        </div>`;
+      if (!collapsed) {
+        html += `<div class="${containerClass}">${nonFavorites.map(renderItem).join("")}</div>`;
+      }
+    } else {
+      html += `<div class="${containerClass}">${nonFavorites.map(renderItem).join("")}</div>`;
+    }
+  }
+
+  if (shownUnlinked.length) {
+    const collapsed = isGroupCollapsed("unlinked");
+    html += `<div class="group-header-collapsible" data-toggle-group="unlinked" style="margin-top:${shownLinked.length ? 24 : 0}px">
+               ${icon("folder")} <span style="flex:1;">${t("found_in_not_linked", "Found in")} <bdi>${esc(dir)}</bdi> ${t("not_linked_suffix", "but not linked")} (${shownUnlinked.length})</span>
+               <span style="font-size:11px;opacity:0.7;">${collapsed ? "▶" : "▼"}</span>
+             </div>`;
+    if (!collapsed) {
+      html += `<div class="${containerClass}">${shownUnlinked.map(renderItem).join("")}</div>`;
+    }
+  }
+
   if (!html) html = `<div class="empty"><h2>${t("no_matches", "No matches")}</h2><p>${t("nothing_matches", "Nothing matches")} “${esc(state.filter)}”.</p></div>`;
   body.innerHTML = html;
+}
+
+function siteCard(site) {
+  const selected = state.drawer.name === site.name ? "selected" : "";
+  const chips = [];
+  if (!site.exists) chips.push(`<span class="chip warn">${icon("alert")}Missing</span>`);
+  if (site.type !== "laravel") chips.push(typeChip(site));
+  if (site.linked && site.php) chips.push(`<span class="chip php">PHP ${esc(site.php)}</span>`);
+  if (site.branch) chips.push(`<span class="chip branch">${icon("branch")}${esc(site.branch)}</span>`);
+  if (site.ssl) chips.push(`<span class="chip ok">${icon("lock")}HTTPS</span>`);
+  if (site.tunnel?.active) chips.push(`<span class="chip ok">${icon("cloud")}Tunnel</span>`);
+
+  const favActive = isFavorite(site.name);
+  const favBtn = `<button class="btn ghost icon-btn sm fav-btn" data-fav="${esc(site.name)}" title="${favActive ? t('favorite_remove') : t('favorite_add')}" style="${favActive ? 'color:#eab308;' : 'opacity:0.4;'}">${icon("star")}</button>`;
+
+  const power = runsServer(site) && site.linked && site.exists
+    ? `<button class="btn ghost icon-btn sm ${site.running ? "" : "accent"}" data-app="${site.running ? "stop" : "start"}" title="${site.running ? "Stop" : "Start"}" aria-label="${site.running ? "Stop" : "Start"}">${icon(site.running ? "stop" : "play")}</button>`
+    : "";
+
+  const actions = site.linked
+    ? `${power}<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser">${icon("browser")}</button>
+       <button class="btn ghost icon-btn sm" data-open="editor" title="Open in editor">${icon("code")}</button>
+       <button class="btn ghost icon-btn sm" data-open="folder" title="Open folder">${icon("folder")}</button>
+       <button class="btn ghost icon-btn sm" data-open="terminal" title="Open terminal">${icon("terminal")}</button>`
+    : site.parked
+      ? `<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser">${icon("browser")}</button>
+         <button class="btn sm" data-link-site>${icon("link")}${t("link", "Link")}</button>`
+      : `<button class="btn sm" data-link-site>${icon("link")}${t("link", "Link")}</button>`;
+
+  return `
+    <div class="site-card ${selected} ${site.exists ? "" : "missing"}" data-site="${esc(site.name)}">
+      <div class="site-card-header">
+        ${avatar(site.name)}
+        <div class="site-card-title">
+          <div class="site-name">${esc(site.name)}</div>
+          <div class="site-meta">
+            ${site.linked || site.parked ? `<a class="link" data-open="browser">${esc(site.domain)}</a>` : `<span class="path">${esc(site.display_path)}</span>`}
+          </div>
+        </div>
+        ${favBtn}
+      </div>
+      <div class="site-chips" style="margin:10px 0 6px">${chips.join("")}</div>
+      <div class="site-card-actions">${actions}</div>
+    </div>`;
 }
 
 function siteRow(site) {
@@ -315,11 +452,14 @@ function siteRow(site) {
     }
   }
 
+  const favActive = isFavorite(site.name);
+  const favBtn = `<button class="btn ghost icon-btn sm fav-btn" data-fav="${esc(site.name)}" title="${favActive ? t('favorite_remove') : t('favorite_add')}" style="${favActive ? 'color:#eab308;' : 'opacity:0.4;'}">${icon("star")}</button>`;
+
   const power = runsServer(site) && site.linked && site.exists
     ? `<button class="btn ghost icon-btn sm ${site.running ? "" : "accent"}" data-app="${site.running ? "stop" : "start"}" title="${site.running ? "Stop" : "Start"}" aria-label="${site.running ? "Stop" : "Start"}">${icon(site.running ? "stop" : "play")}</button>`
     : "";
   const actions = site.linked
-    ? `${power}<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser" aria-label="Open in browser">${icon("browser")}</button>
+    ? `${favBtn}${power}<button class="btn ghost icon-btn sm" data-open="browser" title="Open in browser" aria-label="Open in browser">${icon("browser")}</button>
        <button class="btn ghost icon-btn sm" data-open="editor" title="Open in editor" aria-label="Open in editor">${icon("code")}</button>
        <button class="btn ghost icon-btn sm" data-open="folder" title="Open folder" aria-label="Open folder">${icon("folder")}</button>
        <button class="btn ghost icon-btn sm" data-open="terminal" title="Open terminal" aria-label="Open terminal">${icon("terminal")}</button>`
@@ -509,6 +649,7 @@ function hydrateOverview(site) {
   loadPackageAudit(site.name);
   loadFrameworkDiagnostics(site.name);
   loadTeamConfig(site.name);
+  loadSiteServices(site.name);
   loadOctaneCard(site);
 }
 
@@ -886,6 +1027,76 @@ async function loadTeamConfig(siteName) {
   }
 }
 
+async function loadSiteServices(siteName) {
+  const card = document.getElementById(`site-services-card-${siteName}`);
+  const body = document.getElementById(`site-services-body-${siteName}`);
+  if (!card || !body) return;
+
+  try {
+    const res = await LD.call("site_services_get", { name: siteName });
+    if (!res || !res.services) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "block";
+    const s = res.services;
+    const cats = [
+      { id: "database", label: t("category_database", "Database"), iconName: "database" },
+      { id: "queue", label: t("category_queue", "Queue"), iconName: "layers" },
+      { id: "cache", label: t("category_cache", "Cache"), iconName: "zap" },
+      { id: "broadcasting", label: t("category_broadcasting", "Broadcasting"), iconName: "pulse" },
+      { id: "mail", label: t("category_mail", "Mail"), iconName: "mail" },
+    ];
+
+    body.innerHTML = `
+      <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(210px, 1fr));gap:12px">
+        ${cats.map(cat => {
+          const cdata = s[cat.id] || { current: "unmanaged", options: [] };
+          return `
+            <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <span style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px">
+                  ${icon(cat.iconName)} ${esc(cat.label)}
+                </span>
+                <span class="chip sm ${cdata.is_managed ? 'ok' : 'muted'}" style="margin:0;font-size:10px">
+                  ${cdata.is_managed ? 'managed' : 'custom'}
+                </span>
+              </div>
+              <select class="input sm" data-service-category="${esc(cat.id)}" style="width:100%;font-size:12px">
+                ${(cdata.options || []).map(opt => `
+                  <option value="${esc(opt.id)}" ${opt.id === cdata.current ? 'selected' : ''}>
+                    ${esc(opt.label)}
+                  </option>
+                `).join('')}
+              </select>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    body.querySelectorAll("[data-service-category]").forEach(sel => {
+      sel.addEventListener("change", async (e) => {
+        const cat = sel.dataset.serviceCategory;
+        const opt = sel.value;
+        sel.disabled = true;
+        try {
+          const setRes = await LD.call("site_services_set", { name: siteName, category: cat, option: opt });
+          if (setRes && setRes.ok) {
+            toast("success", `Updated ${cat}`, `Set to ${opt}`);
+          }
+          await loadSiteServices(siteName);
+        } catch (err) {
+          toast("error", `Failed to set ${cat}`, err.message);
+          sel.disabled = false;
+        }
+      });
+    });
+  } catch (err) {
+    body.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
+  }
+}
+
 function renderDrawer(force = false) {
   const name = state.drawer.name;
   const site = state.drawer.details || siteByName(name);
@@ -967,8 +1178,8 @@ function renderDrawer(force = false) {
   // Site details are now a full workspace page. Keep requests & queries (perf)
   // prominent right after overview for live debugging.
   const primaryTabs = ["overview", "perf", "models", "routes", "logs", "env"];
-  if (site.type === "laravel") primaryTabs.push("packages", "tinker", "queue", "cache", "vite", "media", "mail", "dumps", "trans", "tests", "checkpoints", "deploy");
-  else primaryTabs.push("packages", "vite", "media");
+  if (site.type === "laravel") primaryTabs.push("packages", "tinker", "studio", "queue", "cache", "vite", "media", "mail", "dumps", "trans", "tests", "checkpoints", "deploy");
+  else primaryTabs.push("packages", "studio", "vite", "media");
   if (site.git) primaryTabs.push("git");
   const allTabs = primaryTabs;
 
@@ -982,6 +1193,7 @@ function renderDrawer(force = false) {
     logs: window.t ? window.t("logs", "Logs") : "Logs",
     packages: window.t ? window.t("packages", "Packages") : "Packages",
     tinker: window.t ? window.t("tinker", "Tinker") : "Tinker",
+    studio: window.t ? window.t("studio_agent", "Studio Agent") : "Studio Agent",
     queue: window.t ? window.t("queue", "Queues & Cron") : "Queues & Cron",
     cache: window.t ? window.t("cache", "Cache & Redis") : "Cache & Redis",
     vite: window.t ? window.t("vite", "Vite & Assets") : "Vite & Assets",
@@ -999,7 +1211,7 @@ function renderDrawer(force = false) {
   const groups = [
     { id: "overview", label: "Overview", icon: "home", tabs: ["overview"] },
     { id: "debug", label: "Debug", icon: "pulse", tabs: ["perf", "logs", "dumps", "mail", "tests"] },
-    { id: "code", label: "Code", icon: "code", tabs: ["models", "routes", "tinker", "trans", "packages"] },
+    { id: "code", label: "Code", icon: "code", tabs: ["studio", "models", "routes", "tinker", "trans", "packages"] },
     { id: "runtime", label: "Runtime", icon: "layers", tabs: ["env", "queue", "cache", "vite", "media"] },
     { id: "ship", label: "Ship", icon: "rocket", tabs: ["git", "checkpoints", "deploy"] },
   ].map((g) => ({ ...g, tabs: g.tabs.filter((t) => allTabs.includes(t)) })).filter((g) => g.tabs.length);
@@ -1015,6 +1227,7 @@ function renderDrawer(force = false) {
         <button class="quick-action" data-open="folder">${icon("folder")}Folder</button>
         <button class="quick-action" data-open="terminal">${icon("terminal")}Terminal</button>
         <button class="quick-action" data-open-db="${esc(site.name)}">${icon("database")}Database</button>
+        <button class="quick-action" data-agent-docs="${esc(site.name)}" title="${esc(t("agent_docs_hint", "Tell coding agents (Claude Code, Codex, Cursor...) how to use Laravel Dev in this project: adds a section to AGENTS.md and imports it from CLAUDE.md"))}">${icon("sparkles")}<span>${t("agent_docs", "AI agents")}</span></button>
         ${!["django", "nuxt", "next", "node", "vite"].includes(site.type) ? `<button class="quick-action" data-debug-session="${esc(site.name)}" id="qa-debug-${esc(site.name)}" title="${esc(t("debug_session_hint", "Step-debug every request to this site with Xdebug — including API calls from your frontend"))}">${icon("bug")}<span>${t("debug_session", "Debug")}</span></button>` : ""}
       </div>
       <div class="tab-groups" role="tablist" aria-label="Site sections">
@@ -1055,6 +1268,9 @@ function renderDrawer(force = false) {
   }
   if (state.drawer.tab === "tinker") {
     LaravelDev.mountTinker(pane, site);
+  }
+  if (state.drawer.tab === "studio") {
+    LaravelDev.mountStudio(pane, site);
   }
   if (state.drawer.tab === "logs") {
     LaravelDev.mountLogs(pane, site);
@@ -1691,6 +1907,19 @@ function overviewTab(site) {
       <div id="team-config-content-${esc(site.name)}"></div>
     </div>` : ""}
 
+    ${site.type === "laravel" ? `
+    <div class="card site-services-card" id="site-services-card-${esc(site.name)}" style="display:none">
+      <div class="card-head" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div>
+          <h3 style="margin:0;display:flex;align-items:center;gap:8px">${icon("database")}${t("site_services_title", "Site Services")}</h3>
+          <div class="muted sm" style="margin-top:2px">${t("site_services_desc", "Configure services for this project (Database, Queue, Cache, Broadcasting, Mail)")}</div>
+        </div>
+      </div>
+      <div id="site-services-body-${esc(site.name)}" style="min-height:80px">
+        <p class="muted sm" style="margin:0"><span class="dot on"></span> Loading services…</p>
+      </div>
+    </div>` : ""}
+
     ${site.type === "laravel" && managed() ? `
     <div class="card octane-card" id="octane-card-${esc(site.name)}">
       <div class="card-head">
@@ -1887,6 +2116,19 @@ function appOverviewTab(site) {
     ${site.type === "laravel" ? `
     <div class="card" id="team-config-card-${esc(site.name)}" style="display:none">
       <div id="team-config-content-${esc(site.name)}"></div>
+    </div>` : ""}
+
+    ${site.type === "laravel" ? `
+    <div class="card site-services-card" id="site-services-card-${esc(site.name)}" style="display:none">
+      <div class="card-head" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div>
+          <h3 style="margin:0;display:flex;align-items:center;gap:8px">${icon("database")}${t("site_services_title", "Site Services")}</h3>
+          <div class="muted sm" style="margin-top:2px">${t("site_services_desc", "Configure services for this project (Database, Queue, Cache, Broadcasting, Mail)")}</div>
+        </div>
+      </div>
+      <div id="site-services-body-${esc(site.name)}" style="min-height:80px">
+        <p class="muted sm" style="margin:0"><span class="dot on"></span> Loading services…</p>
+      </div>
     </div>` : ""}
 
     <div class="card">
@@ -2164,6 +2406,7 @@ async function loadGitTabDetails(siteName) {
             </div>
             <div style="display:flex;gap:6px">
               <button class="btn sm ghost" data-open-workspace-url="${esc(ws.url)}">${icon("browser")}Open</button>
+              <button class="btn sm ghost" data-workspace-merge="${esc(ws.branch)}">${icon("git-merge", "git")}${t("workspace_merge", "Merge")}</button>
               <button class="btn sm danger ghost" data-workspace-delete="${esc(ws.branch)}">${icon("trash")}${t("workspace_delete", "Delete")}</button>
             </div>
           </div>
@@ -2171,6 +2414,17 @@ async function loadGitTabDetails(siteName) {
 
         wsListEl.querySelectorAll("[data-open-workspace-url]").forEach((b) => {
           b.onclick = () => window.open(b.dataset.openWorkspaceUrl, "_blank");
+        });
+        wsListEl.querySelectorAll("[data-workspace-merge]").forEach((b) => {
+          b.onclick = async () => {
+            const br = b.dataset.workspaceMerge;
+            if (!(await confirmModal({
+              title: `${t("workspace_merge", "Merge Workspace")} (${br})`,
+              message: `${t("workspace_merge_confirm", "Merge this branch into the primary branch?")}`,
+              confirm: t("workspace_merge", "Merge"),
+            }))) return;
+            runAction("workspace-merge", { name: siteName, branch: br }).then(() => loadGitTabDetails(siteName));
+          };
         });
         wsListEl.querySelectorAll("[data-workspace-delete]").forEach((b) => {
           b.onclick = async () => {
@@ -2187,9 +2441,14 @@ async function loadGitTabDetails(siteName) {
     const newWsBtn = document.getElementById(`git-workspace-new-${siteName}`);
     if (newWsBtn) {
       newWsBtn.onclick = async () => {
-        const branchName = await promptModal("New Branch Workspace", "Branch name (e.g. feature/checkout):", "");
-        if (branchName) {
-          runAction("workspace-create", { name: siteName, branch: branchName }).then(() => loadGitTabDetails(siteName));
+        const opts = await workspaceCreateModal({ siteName });
+        if (opts && opts.branch) {
+          runAction("workspace-create", {
+            name: siteName,
+            branch: opts.branch,
+            database: opts.database,
+            no_migrate: opts.no_migrate,
+          }).then(() => loadGitTabDetails(siteName));
         }
       };
     }
@@ -2493,6 +2752,7 @@ function renderServices() {
             <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
               ${xdebugBtn}
               <button class="btn sm ghost" data-php-jit="${esc(v)}" title="${esc(t("xdebug_jit_hint", "Configure Xdebug to start only on the XDEBUG_TRIGGER=LARAVEL_DEV trigger, so PHP runs at full speed otherwise"))}">${icon("zap")}${t("xdebug_jit", "JIT mode")}</button>
+              <button class="btn sm ghost" data-php-debug-pool="${esc(v)}" title="${esc(t("xdebug_pool_hint", "Dedicated PHP-FPM debug pool for on-demand browser extension debugging"))}">${icon("activity")}${t("debug_pool", "Debug Pool")}</button>
             </div>
           </div>
 
@@ -2633,6 +2893,76 @@ async function loadParkStatus() {
   }
 }
 
+/* Demo data of the AI settings card (browser preview without the app). */
+const demoAi = {
+  state: { provider: "ollama", keys: { anthropic: "…7f3a" }, models: {}, ollama_url: "http://127.0.0.1:11434", custom_url: "" },
+  meta: {
+    ollama: ["Ollama", "llama3", "", "https://ollama.com/download", false], anthropic: ["Anthropic Claude", "claude-sonnet-5-5", "sk-ant-", "https://console.anthropic.com/settings/keys", true],
+    openai: ["OpenAI", "gpt-4o-mini", "sk-", "https://platform.openai.com/api-keys", true], gemini: ["Google Gemini", "gemini-2.5-flash", "AIza", "https://aistudio.google.com/app/apikey", true],
+    openrouter: ["OpenRouter", "openrouter/auto", "sk-or-", "https://openrouter.ai/keys", true], groq: ["Groq", "llama-3.3-70b-versatile", "gsk_", "https://console.groq.com/keys", true],
+    deepseek: ["DeepSeek", "deepseek-chat", "", "https://platform.deepseek.com/api_keys", true], mistral: ["Mistral", "mistral-small-latest", "", "https://console.mistral.ai/api-keys", true],
+    custom: ["OpenAI-compatible", "", "", "", "optional"],
+  },
+  pub() {
+    const st = this.state, info = {};
+    Object.entries(this.meta).forEach(([id, [label, def, prefix, url, key]]) => {
+      info[id] = { id, label, local: id === "ollama", needs_key: key === true, key_optional: key === "optional", key_url: url, key_prefix: prefix,
+        default_model: def, model: st.models[id] || "", has_key: !!st.keys[id], key_encrypted: false, key_hint: st.keys[id] || "" };
+    });
+    const pv = st.provider;
+    return { provider: pv, model: st.models[pv] || "", default_model: this.meta[pv][1], ollama_url: st.ollama_url, custom_url: st.custom_url,
+      has_key: !!st.keys[pv], key_encrypted: false, providers: Object.keys(this.meta), provider_info: info,
+      default_models: Object.fromEntries(Object.entries(this.meta).map(([k, v]) => [k, v[1]])) };
+  },
+  save(p) {
+    const st = this.state;
+    if (p.provider) st.provider = p.provider;
+    if (p.model !== undefined) st.models[st.provider] = p.model;
+    if (p.ollama_url !== undefined) st.ollama_url = p.ollama_url;
+    if (p.custom_url !== undefined) st.custom_url = p.custom_url;
+    if (p.clear_key) delete st.keys[st.provider];
+    else if (p.api_key) st.keys[st.provider] = "…" + p.api_key.slice(-4);
+    return this.pub();
+  },
+  models(pv) {
+    const st = this.state;
+    const lists = {
+      ollama: [{ id: "llama3:latest", label: "llama3:latest · 8.0B", group: "Installed" }, { id: "qwen3:8b", label: "qwen3:8b · 8.2B", group: "Installed" }],
+      anthropic: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" }, { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" }],
+      openai: [{ id: "gpt-5", label: "gpt-5" }, { id: "gpt-4o-mini", label: "gpt-4o-mini" }, { id: "o4-mini", label: "o4-mini" }],
+      gemini: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }, { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" }],
+      openrouter: [{ id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", group: "anthropic" }, { id: "meta-llama/llama-3.3-70b-instruct:free", label: "Llama 3.3 70B · free", group: "meta-llama" }],
+    };
+    if (pv !== "ollama" && pv !== "custom" && !st.keys[pv]) return { models: [{ id: this.meta[pv][1], label: this.meta[pv][1] }], error: "", live: false };
+    if (pv === "custom" && !st.custom_url) return { models: [], error: "", live: false };
+    return { models: lists[pv] || [{ id: this.meta[pv][1] || "local-model", label: this.meta[pv][1] || "local-model" }], error: "", live: true };
+  },
+};
+
+/* Settings → AI Assistant. Pick a provider tile, paste its key (checked right away by loading the
+   models it can use), pick a model from the list. Each provider keeps its own key and model, and
+   every change is saved at once — there is no separate Save step. */
+const AI_KEY_PATTERNS = [["sk-ant-", "anthropic"], ["sk-or-", "openrouter"], ["gsk_", "groq"], ["AIza", "gemini"], ["sk-", "openai"]];
+const aiKeyProvider = (key) => (AI_KEY_PATTERNS.find(([prefix]) => key.startsWith(prefix)) || [])[1] || "";
+/* A pasted key that is clearly another provider's (an Anthropic key on the OpenAI tile, …). */
+const aiKeyBelongsElsewhere = (provider, key) => {
+  const owner = aiKeyProvider(key);
+  if (!owner || owner === provider) return "";
+  if (["deepseek", "mistral", "custom"].includes(provider) && owner === "openai") return "";  // their keys look alike
+  return owner;
+};
+const AI_BLURB = {
+  ollama: ["ai_blurb_ollama", "Local · free · private"],
+  anthropic: ["ai_blurb_anthropic", "Claude models"],
+  openai: ["ai_blurb_openai", "GPT and o-series"],
+  gemini: ["ai_blurb_gemini", "Free tier available"],
+  openrouter: ["ai_blurb_openrouter", "Hundreds of models, one key"],
+  groq: ["ai_blurb_groq", "Very fast open models"],
+  deepseek: ["ai_blurb_deepseek", "Strong and low cost"],
+  mistral: ["ai_blurb_mistral", "Mistral and Codestral"],
+  custom: ["ai_blurb_custom", "LM Studio, vLLM, LiteLLM…"],
+};
+
 async function loadAiSettings() {
   const card = document.getElementById("ai-settings-card");
   if (!card) return;
@@ -2643,102 +2973,288 @@ async function loadAiSettings() {
     card.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
     return;
   }
-  const labels = { ollama: "Ollama (local, free)", gemini: "Google Gemini", openai: "OpenAI", anthropic: "Anthropic Claude" };
-  const defaults = cfg.default_models || {};
-  card.innerHTML = `
-    <div id="ai-settings-form" style="display:flex;flex-direction:column;gap:10px">
-      <div>
-        <div style="display:flex;align-items:center;gap:8px">
+  const modelsCache = {};  // provider -> list result
+  let models = { models: [], error: "", live: false, loading: true };
+
+  const info = (pv) => (cfg.provider_info || {})[pv] || { id: pv, label: pv, needs_key: pv !== "ollama", default_model: (cfg.default_models || {})[pv] || "" };
+  const isReady = (pv) => {
+    const i = info(pv);
+    if (pv === "ollama") return true;
+    if (pv === "custom") return !!cfg.custom_url && !!i.model;
+    return i.has_key;
+  };
+  const tileBadge = (pv) => {
+    const i = info(pv);
+    if (pv === "ollama") return `<span class="ai-tile-badge">${esc(t("ai_badge_local", "Local"))}</span>`;
+    if (isReady(pv)) return `<span class="ai-tile-badge ok">${icon("check")}${esc(i.key_hint || t("ai_badge_ready", "Ready"))}</span>`;
+    return `<span class="ai-tile-badge muted">${esc(pv === "custom" ? t("ai_badge_setup", "Set up") : t("ai_badge_no_key", "No key"))}</span>`;
+  };
+
+  const save = async (fields) => {
+    cfg = await LD.call("ai_settings_save", { provider: cfg.provider, ...fields });
+    return cfg;
+  };
+
+  const header = () => {
+    const pv = cfg.provider, i = info(pv);
+    const model = i.model || i.default_model;
+    const ok = isReady(pv);
+    return `
+      <div class="ai-head">
+        <div>
           <b style="font-size:14px">${icon("sparkles")} ${t("ai_assistant", "AI Assistant")}</b>
-          ${cfg.has_key ? `<span class="chip ok sm" style="margin:0">${cfg.key_encrypted ? t("ai_key_vault", "Key in Vault") : t("ai_key_saved", "Key saved")}</span>` : ""}
+          <div class="muted sm" style="margin-top:2px">${t("ai_settings_desc2", "Used by \"AI Fix\" in Logs and Doctor and by Studio. Every provider keeps its own key; keys are encrypted when the Vault is enabled.")}</div>
         </div>
-        <div class="muted sm" style="margin-top:2px">${t("ai_settings_desc", "Provider used by \"AI Fix\" in Logs and Doctor. API keys are encrypted when the Vault is enabled.")}</div>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
+        <span class="chip ${ok ? "ok" : "warn"}" style="margin:0" title="${esc(model)}">
+          ${ok ? icon("check") : icon("alert")}${esc(i.label)}${model ? ` · ${esc(model)}` : ""}${ok ? "" : ` — ${esc(pv === "custom" ? t("ai_needs_setup", "needs setup") : t("ai_needs_key", "needs a key"))}`}
+        </span>
+      </div>`;
+  };
+
+  const tiles = () => `
+    <div class="ai-tiles" role="radiogroup" aria-label="${esc(t("ai_provider", "Provider"))}">
+      ${(cfg.providers || []).map((pv) => `
+        <button type="button" class="ai-tile ${pv === cfg.provider ? "active" : ""}" data-ai-provider="${esc(pv)}" role="radio" aria-checked="${pv === cfg.provider}">
+          <span class="ai-tile-name">${esc(info(pv).label)}</span>
+          <span class="ai-tile-blurb">${esc(t(...AI_BLURB[pv] || ["", ""]))}</span>
+          ${tileBadge(pv)}
+        </button>`).join("")}
+    </div>`;
+
+  const keyBlock = () => {
+    const pv = cfg.provider, i = info(pv);
+    if (pv === "ollama") return "";
+    const prefix = i.key_prefix ? ` (${i.key_prefix}…)` : "";
+    const placeholder = i.has_key
+      ? t("ai_key_replace", "Paste a new key to replace the saved one")
+      : t("ai_key_paste", "Paste your {p} API key").replace("{p}", i.label) + prefix;
+    return `
+      <label class="field">
+        <span>${t("ai_api_key", "API key")}${i.key_optional ? ` <span class="muted">(${esc(t("ai_optional", "optional"))})</span>` : ""}</span>
+        <div class="ai-key-row">
+          <input name="api_key" dir="ltr" type="password" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn sm ghost icon-only" id="btn-ai-eye" title="${esc(t("ai_show_key", "Show / hide"))}">${icon("eye")}</button>
+          ${i.key_url ? `<button type="button" class="btn sm ghost" data-open-url="${esc(i.key_url)}">${icon("key")}${esc(t("ai_get_key", "Get a key"))}</button>` : ""}
+        </div>
+        ${i.has_key ? `<small>${icon("lock")} ${esc(i.key_encrypted ? t("ai_key_vault", "Key in Vault") : t("ai_key_saved", "Key saved"))} ${esc(i.key_hint || "")}
+          · <a href="#" id="btn-ai-clear-key">${esc(t("ai_clear_key", "Remove key"))}</a></small>`
+          : `<small>${esc(t("ai_key_auto", "The key is saved and checked as soon as you paste it."))}</small>`}
+      </label>`;
+  };
+
+  const urlBlock = () => {
+    if (cfg.provider === "ollama") {
+      return `
         <label class="field">
-          <span>${t("ai_provider", "Provider")}</span>
-          <select name="provider">
-            ${(cfg.providers || Object.keys(labels)).map((pv) => `<option value="${esc(pv)}" ${pv === cfg.provider ? "selected" : ""}>${esc(labels[pv] || pv)}</option>`).join("")}
-          </select>
-        </label>
-        <label class="field">
-          <span>${t("ai_model", "Model")}</span>
-          <input name="model" value="${esc(cfg.model || "")}" placeholder="${esc(defaults[cfg.provider] || "")}" autocomplete="off">
-        </label>
-        <label class="field" data-ai-only="ollama">
           <span>${t("ai_ollama_url", "Ollama URL")}</span>
-          <input name="ollama_url" value="${esc(cfg.ollama_url || "")}" autocomplete="off">
-        </label>
-        <label class="field" data-ai-only="cloud">
-          <span>${t("ai_api_key", "API key")}</span>
-          <input name="api_key" type="password" placeholder="${esc(cfg.has_key ? t("ai_key_keep", "•••••• (leave empty to keep)") : "")}" autocomplete="off">
-        </label>
-      </div>
-      <div class="btn-row" style="gap:8px;align-items:center">
-        <button type="button" class="btn sm primary" id="btn-ai-save">${icon("check")}${t("save", "Save")}</button>
-        <button type="button" class="btn sm" id="btn-ai-test">${icon("pulse")}${t("ai_test", "Test connection")}</button>
-        ${cfg.has_key ? `<button type="button" class="btn sm ghost danger" id="btn-ai-clear-key">${icon("trash")}${t("ai_clear_key", "Remove key")}</button>` : ""}
-        <span class="muted sm" id="ai-settings-status"></span>
-      </div>
-    </div>
-  `;
-  const form = $("#ai-settings-form", card);
-  const status = $("#ai-settings-status", card);
-  const field = (name) => form.querySelector(`[name="${name}"]`);
-  const syncFields = () => {
-    const pv = field("provider").value;
-    $$("[data-ai-only]", form).forEach((el) => {
-      el.style.display = (el.dataset.aiOnly === "ollama") === (pv === "ollama") ? "" : "none";
-    });
-    field("model").placeholder = defaults[pv] || "";
+          <div class="ai-key-row">
+            <input name="ollama_url" dir="ltr" value="${esc(cfg.ollama_url || "")}" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn sm ghost" data-open-url="https://ollama.com/download">${icon("download")}${esc(t("ai_get_ollama", "Get Ollama"))}</button>
+          </div>
+        </label>`;
+    }
+    if (cfg.provider === "custom") {
+      return `
+        <label class="field">
+          <span>${t("ai_custom_url", "Server URL")}</span>
+          <input name="custom_url" dir="ltr" value="${esc(cfg.custom_url || "")}" placeholder="http://127.0.0.1:1234/v1" autocomplete="off" spellcheck="false">
+          <small>${esc(t("ai_custom_hint", "Any server with the OpenAI chat API: LM Studio (…:1234/v1), vLLM, LiteLLM, llama.cpp…"))}</small>
+        </label>`;
+    }
+    return "";
   };
-  field("provider").addEventListener("change", syncFields);
-  syncFields();
-  const save = async (extra = {}) => {
-    await LD.call("ai_settings_save", {
-      provider: field("provider").value,
-      model: field("model").value.trim(),
-      ollama_url: field("ollama_url").value.trim(),
-      api_key: field("api_key").value.trim(),
-      ...extra,
-    });
+
+  const modelBlock = () => {
+    const pv = cfg.provider, i = info(pv);
+    const current = i.model || "";
+    const list = models.models || [];
+    const known = !current || list.some((m) => m.id === current) || current === i.default_model;
+    const groups = {};
+    list.forEach((m) => { (groups[m.group || ""] ||= []).push(m); });
+    const opt = (m) => `<option value="${esc(m.id)}" ${m.id === current ? "selected" : ""}>${esc(m.label && m.label !== m.id ? `${m.label} — ${m.id}` : m.id)}</option>`;
+    const options = Object.entries(groups).map(([g, ms]) => g ? `<optgroup label="${esc(g)}">${ms.map(opt).join("")}</optgroup>` : ms.map(opt).join("")).join("");
+    let note;
+    if (models.loading) note = `<span class="spinner-xs"></span> ${esc(t("ai_models_loading", "Loading models…"))}`;
+    else if (models.error) note = `<span style="color:var(--red)">✗ ${esc(models.error)}</span>`;
+    else if (models.live) note = `<span style="color:var(--green)">✓</span> ${esc(t("ai_models_count", "{n} models available").replace("{n}", list.length))}`;
+    else if (pv === "ollama") note = esc(t("ai_models_none_ollama", "No models found — run: ollama pull llama3"));
+    else if (pv === "custom") note = esc(t("ai_models_custom", "Enter the server URL to load its models, or type a model name."));
+    else note = esc(t("ai_models_need_key", "Add the key to load every model your account can use."));
+    const hasDefault = !!i.default_model;
+    return `
+      <label class="field">
+        <span>${t("ai_model", "Model")}</span>
+        <div class="ai-key-row">
+          <select name="model_pick">
+            ${hasDefault ? `<option value="" ${!current ? "selected" : ""}>${esc(t("ai_model_default", "Recommended"))} — ${esc(i.default_model)}</option>` : (!current ? `<option value="" selected disabled>${esc(t("ai_model_choose", "Choose a model"))}</option>` : "")}
+            ${options}
+            ${!known ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : ""}
+            <option value="__other">${esc(t("ai_model_other", "Other model (type its name)…"))}</option>
+          </select>
+          <button type="button" class="btn sm ghost icon-only" id="btn-ai-models-refresh" title="${esc(t("ai_models_refresh", "Reload the model list"))}">${icon("refresh")}</button>
+        </div>
+        <input name="model_other" placeholder="${esc(t("ai_model_other_ph", "Model name, then Enter"))}" autocomplete="off" spellcheck="false" hidden>
+        <small id="ai-models-note">${note}</small>
+      </label>`;
   };
-  // Enter in these inputs must not submit the surrounding settings form.
-  form.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+
+  const render = () => {
+    card.innerHTML = `
+      <div id="ai-settings-form" class="ai-settings">
+        ${header()}
+        ${tiles()}
+        <div class="ai-panel">
+          ${urlBlock()}
+          ${keyBlock()}
+          ${modelBlock()}
+          <div class="btn-row" style="gap:8px;align-items:center">
+            <button type="button" class="btn sm primary" id="btn-ai-test">${icon("pulse")}${t("ai_test", "Test connection")}</button>
+            <span class="muted sm" id="ai-settings-status"></span>
+          </div>
+        </div>
+      </div>`;
+    bind();
+  };
+
+  const loadModels = async (refresh = false) => {
+    const pv = cfg.provider;
+    if (!refresh && modelsCache[pv]) {
+      models = modelsCache[pv];
+      return;
+    }
+    models = { models: [], error: "", live: false, loading: true };
+    render();
+    let res;
+    try {
+      res = await LD.call("ai_models", { provider: pv, refresh });
+    } catch (err) {
+      res = { models: [], error: err.message, live: false };
+    }
+    if (cfg.provider !== pv) return;  // switched meanwhile
+    models = { ...res, loading: false };
+    if (res.live) modelsCache[pv] = models;
+    render();
+  };
+
+  const fail = (err) => {
+    const status = $("#ai-settings-status", card);
+    if (status) status.innerHTML = `<span style="color:var(--red)">✗ ${esc(err.message || err)}</span>`;
+  };
+
+  const saveKey = async (key) => {
+    key = key.trim();
+    if (!key) return;
+    const owner = aiKeyBelongsElsewhere(cfg.provider, key);
+    try {
+      if (owner) {
+        await save({ provider: owner, api_key: key });
+        toast("info", t("ai_key_switched", "This is a {p} key — switched to {p}").replaceAll("{p}", info(owner).label));
+      } else {
+        await save({ api_key: key });
+      }
+      delete modelsCache[cfg.provider];
+      await loadModels(true);
+      if (models.live) toast("success", t("ai_key_ok", "Key works — {p} is connected").replace("{p}", info(cfg.provider).label));
+    } catch (err) {
+      render();
+      fail(err);
+    }
+  };
+
+  function bind() {
+    const form = $("#ai-settings-form", card);
+    const field = (name) => form.querySelector(`[name="${name}"]`);
+    // Enter in these inputs must not submit the surrounding settings form.
+    form.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
       e.preventDefault();
-      $("#btn-ai-save", card).click();
+      e.target.dispatchEvent(new Event("change"));
+    });
+    $$("[data-ai-provider]", form).forEach((tile) => tile.addEventListener("click", async () => {
+      const pv = tile.dataset.aiProvider;
+      if (pv === cfg.provider) return;
+      try {
+        await save({ provider: pv });
+        models = modelsCache[pv] || { models: [], error: "", live: false, loading: true };
+        render();
+        await loadModels();
+        render();
+        (field("api_key") && !info(pv).has_key && pv !== "custom" ? field("api_key") : null)?.focus();
+      } catch (err) { fail(err); }
+    }));
+    const keyInput = field("api_key");
+    if (keyInput) {
+      keyInput.addEventListener("paste", () => setTimeout(() => saveKey(keyInput.value), 0));
+      keyInput.addEventListener("change", () => saveKey(keyInput.value));
+      $("#btn-ai-eye", form)?.addEventListener("click", () => {
+        keyInput.type = keyInput.type === "password" ? "text" : "password";
+        keyInput.focus();
+      });
     }
-  });
-  $("#btn-ai-save", card).addEventListener("click", async () => {
-    try {
-      await save();
-      toast("success", t("ai_saved", "AI settings saved"));
-      loadAiSettings();
-    } catch (err) {
-      status.textContent = err.message;
-    }
-  });
-  $("#btn-ai-clear-key", card)?.addEventListener("click", async () => {
-    try {
-      await save({ clear_key: true, api_key: "" });
-      loadAiSettings();
-    } catch (err) {
-      status.textContent = err.message;
-    }
-  });
-  $("#btn-ai-test", card).addEventListener("click", async () => {
-    status.textContent = t("ai_testing", "Testing…");
-    try {
-      await save();
-      const res = await LD.call("ai_test");
-      status.innerHTML = res.ok
-        ? `<span style="color:var(--green)">✓ ${esc(res.provider)}: ${esc(res.reply || "ok")}</span>`
-        : `<span style="color:var(--red)">✗ ${esc(res.error || "failed")}</span>`;
-    } catch (err) {
-      status.innerHTML = `<span style="color:var(--red)">✗ ${esc(err.message)}</span>`;
-    }
-  });
+    $("#btn-ai-clear-key", form)?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      try {
+        await save({ clear_key: true });
+        delete modelsCache[cfg.provider];
+        await loadModels(true);
+      } catch (err) { fail(err); }
+    });
+    field("ollama_url")?.addEventListener("change", async (e) => {
+      try {
+        await save({ ollama_url: e.target.value.trim() });
+        delete modelsCache.ollama;
+        await loadModels(true);
+      } catch (err) { fail(err); }
+    });
+    field("custom_url")?.addEventListener("change", async (e) => {
+      try {
+        await save({ custom_url: e.target.value.trim() });
+        delete modelsCache.custom;
+        await loadModels(true);
+      } catch (err) { fail(err); }
+    });
+    const pick = field("model_pick"), other = field("model_other");
+    pick.addEventListener("change", async () => {
+      if (pick.value === "__other") {
+        other.hidden = false;
+        other.value = info(cfg.provider).model || "";
+        other.focus();
+        return;
+      }
+      try {
+        await save({ model: pick.value });
+        render();
+        $("#ai-settings-status", card).innerHTML = `<span style="color:var(--green)">✓ ${esc(t("ai_saved", "AI settings saved"))}</span>`;
+      } catch (err) { fail(err); }
+    });
+    other.addEventListener("change", async () => {
+      const name = other.value.trim();
+      if (!name) return;
+      try {
+        await save({ model: name });
+        render();
+      } catch (err) { fail(err); }
+    });
+    $("#btn-ai-models-refresh", form).addEventListener("click", () => loadModels(true));
+    $("#btn-ai-test", form).addEventListener("click", async () => {
+      const status = $("#ai-settings-status", card);
+      const pending = keyInput?.value.trim();
+      if (pending) await saveKey(pending);
+      const st = $("#ai-settings-status", card) || status;
+      st.innerHTML = `<span class="spinner-xs"></span> ${esc(t("ai_testing", "Testing…"))}`;
+      try {
+        const res = await LD.call("ai_test", { provider: cfg.provider });
+        st.innerHTML = res.ok
+          ? `<span style="color:var(--green)">✓ ${esc(res.provider)}${res.model ? ` · ${esc(res.model)}` : ""} ${esc(t("ai_test_ok", "answered"))} “${esc(res.reply || "ok")}”${res.ms ? ` (${(res.ms / 1000).toFixed(1)}s)` : ""}</span>`
+          : `<span style="color:var(--red)">✗ ${esc(res.error || "failed")}</span>`;
+      } catch (err) {
+        st.innerHTML = `<span style="color:var(--red)">✗ ${esc(err.message)}</span>`;
+      }
+    });
+  }
+
+  render();
+  loadModels();
 }
 
 async function loadMcpStatus() {
@@ -2883,6 +3399,7 @@ async function loadCustomInstances() {
                 </div>
                 <div class="btn-row" style="gap:4px;flex-shrink:0">
                   <button type="button" class="btn xs ghost" data-copy="${esc(instanceConnString(inst))}" title="${esc(t("copy_connection", "Copy connection string"))}">${icon("copy")}</button>
+                  <button type="button" class="btn xs ghost" data-clone-instance-type="${esc(inst.type)}" data-clone-instance-name="${esc(inst.name)}" title="${esc(t("clone_instance", "Clone Instance"))}">${icon("layers")}</button>
                   <button type="button" class="btn xs ghost" data-instance-toggle="${inst.active ? "stop" : "start"}" data-instance-type="${esc(inst.type)}" data-instance-name="${esc(inst.name)}" title="${esc(inst.active ? t("stop", "Stop") : t("start", "Start"))}">${icon(inst.active ? "stop" : "play")}</button>
                   <button type="button" class="btn xs ghost danger" data-delete-instance-type="${esc(inst.type)}" data-delete-instance-name="${esc(inst.name)}" title="Delete Instance">
                     ${icon("trash")}
@@ -2906,6 +3423,18 @@ async function loadCustomInstances() {
         const act = btn.dataset.instanceToggle;
         await runAction(`service-instance-${act}`, { type: btn.dataset.instanceType, instance_name: btn.dataset.instanceName });
         setTimeout(() => loadCustomInstances(), 1200);
+      });
+    });
+
+    $$("[data-clone-instance-type]", container).forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const type = btn.dataset.cloneInstanceType;
+        const srcName = btn.dataset.cloneInstanceName;
+        const tgtName = await promptModal(`Clone ${type}:${srcName}`, "New instance name:", `${srcName}-copy`);
+        if (tgtName && tgtName !== srcName) {
+          await runAction("service-instance-clone", { type, source_name: srcName, target_name: tgtName });
+          setTimeout(() => loadCustomInstances(), 1500);
+        }
       });
     });
 
@@ -3183,6 +3712,66 @@ function promptModal(title, label, value) {
         resolved = true;
         observer.disconnect();
         resolve("");
+      }
+    });
+    observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
+  });
+}
+
+function workspaceCreateModal({ siteName }) {
+  return new Promise((resolve) => {
+    let resolved = false;
+    const finish = (val) => {
+      if (!resolved) {
+        resolved = true;
+        closeModal();
+        resolve(val);
+      }
+    };
+    openModal(`
+      <form class="modal" id="ws-create-form" style="max-width:440px">
+        <div class="modal-header"><h2>${icon("branch")}${t("workspace_create", "New Branch Workspace")}</h2></div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <label class="field">
+            <span>Branch Name</span>
+            <input name="branch" required placeholder="e.g. feature/checkout" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>${t("workspace_db_mode", "Database Mode")}</span>
+            <select name="database" class="select sm">
+              <option value="shared">${t("workspace_db_shared", "Shared (use parent database)")}</option>
+              <option value="clone">${t("workspace_db_clone", "Clone (isolated copy of database)")}</option>
+              <option value="empty">${t("workspace_db_empty", "Empty (isolated blank database)")}</option>
+            </select>
+          </label>
+          <label class="check-item" style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+            <input type="checkbox" name="run_migrate" checked>
+            <span>Run database migrations after creation</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>${t("cancel", "Cancel")}</button>
+          <button type="submit" class="btn primary">${t("create", "Create")}</button>
+        </div>
+      </form>`, (root) => {
+      const form = $("#ws-create-form", root);
+      form.elements.branch.focus();
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const branch = form.elements.branch.value.trim();
+        const database = form.elements.database.value;
+        const no_migrate = !form.elements.run_migrate.checked;
+        if (!branch) return;
+        finish({ branch, database, no_migrate });
+      });
+      $("[data-dismiss]", form).addEventListener("click", () => finish(null));
+    });
+
+    const observer = new MutationObserver(() => {
+      if ($("#modal-root").hidden && !resolved) {
+        resolved = true;
+        observer.disconnect();
+        resolve(null);
       }
     });
     observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
@@ -4105,6 +4694,18 @@ document.addEventListener("click", async (e) => {
     return LD.call("open", { target: "url", url: openUrl.dataset.openUrl });
   }
 
+  const agentDocs = t.closest("[data-agent-docs]");
+  if (agentDocs) {
+    e.stopPropagation();
+    agentDocs.disabled = true;
+    LD.call("agent_docs_write", { name: agentDocs.dataset.agentDocs })
+      .then((r) => toast("success", window.t("agent_docs_done", "Agent instructions written"),
+        (r.files || []).map((f) => `${f.action}: ${f.file}`).join("\n")))
+      .catch((err) => toast("error", window.t("agent_docs_failed", "Could not write agent instructions"), err.message))
+      .finally(() => { agentDocs.disabled = false; });
+    return;
+  }
+
   const openDb = t.closest("[data-open-db]");
   if (openDb) {
     e.stopPropagation();
@@ -4126,10 +4727,22 @@ document.addEventListener("click", async (e) => {
     return addSiteModal("link", { path: site.path, name: slugify(site.name), type: site.type });
   }
 
+  const favBtn = t.closest("[data-fav]");
+  if (favBtn) {
+    e.stopPropagation();
+    return toggleFavorite(favBtn.dataset.fav);
+  }
+
+  const toggleGroup = t.closest("[data-toggle-group]");
+  if (toggleGroup) {
+    e.stopPropagation();
+    return toggleGroupCollapse(toggleGroup.dataset.toggleGroup);
+  }
+
   const add = t.closest("[data-add]");
   if (add) return addSiteModal(add.dataset.add);
 
-  const row = t.closest(".site-row[data-site]");
+  const row = t.closest(".site-row[data-site], .site-card[data-site]");
   if (row) return state.drawer.name === row.dataset.site ? closeDrawer() : openDrawer(row.dataset.site);
 
   if (t.closest("[data-close-drawer], .drawer-close, [aria-label='Close drawer'], #btn-close-drawer") || t.id === "drawer-scrim") return tryCloseDrawer();
@@ -4400,6 +5013,13 @@ document.addEventListener("click", async (e) => {
     return refreshServices();
   }
 
+  const phpPool = t.closest("[data-php-debug-pool]");
+  if (phpPool) {
+    const version = phpPool.dataset.phpDebugPool;
+    await runAction("php-debug-pool", { version, op: "enable" });
+    return refreshServices();
+  }
+
   const phpXdebug = t.closest("[data-php-xdebug]");
   if (phpXdebug) {
     const version = phpXdebug.dataset.phpXdebug;
@@ -4619,6 +5239,18 @@ document.addEventListener("change", (e) => {
 });
 
 $("#site-search").addEventListener("input", (e) => { state.filter = e.target.value; renderSites(); });
+$("#site-sort")?.addEventListener("change", (e) => {
+  if (!state.prefs) state.prefs = {};
+  state.prefs.site_sort = e.target.value;
+  savePrefs();
+  renderSites();
+});
+$("#toggle-site-view")?.addEventListener("click", () => {
+  if (!state.prefs) state.prefs = {};
+  state.prefs.site_view = state.prefs.site_view === "grid" ? "list" : "grid";
+  savePrefs();
+  renderSites();
+});
 $("#btn-trigger-palette")?.addEventListener("click", () => openCommandPalette());
 $("#add-site").addEventListener("click", () => addSiteModal("new"));
 $("#refresh-sites").addEventListener("click", () => { refreshSites(); refreshServices(); });
@@ -4857,6 +5489,106 @@ const Demo = {
         port: 80, workers: "auto", watch: false, url: "",
         requirements: { supervisor: true, swoole: false, node: true, chokidar: false },
       });
+      case "studio_agents_list": return ok({ ok: true, agents: [
+        { id: "claude", name: "Claude Code", kind: "cli", installed: true, source: "cli", mcp: true, description: "Claude Code CLI" },
+        { id: "antigravity", name: "Antigravity", kind: "cli", installed: true, source: "cli", mcp: false },
+        { id: "opencode", name: "OpenCode", kind: "cli", installed: true, source: "cli", mcp: false },
+        { id: "ollama", name: "Ollama (Local LLM)", kind: "local_llm", installed: false, source: "ollama", mcp: false },
+        { id: "cloud_llm", name: "Gemini (AI settings)", kind: "cloud_llm", installed: true, source: "settings", mcp: false }] });
+      case "studio_agent_run": return ok({ ok: true, agent: params.agent_id === "claude" ? "Claude Code" : "Gemini (AI settings)",
+        agent_id: params.agent_id === "claude" ? "claude" : "cloud_llm", source: params.agent_id === "claude" ? "cli" : "settings",
+        via_mcp: params.agent_id === "claude", reply: `Demo answer to: ${params.prompt}`, diff: "", files_changed: [], file_status: {},
+        conversation_id: params.conversation_id || "a1b2c3d4e5f6", conversation_title: params.prompt.slice(0, 60) });
+      case "studio_agent_models": return ok({
+        antigravity: { selectable: true, default: "", models: [{ id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)" }, { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" }] },
+        claude: { selectable: true, default: "", efforts: ["low", "medium", "high", "xhigh", "max"], models: [
+          { id: "opus", label: "Opus (latest)", group: "Latest" }, { id: "sonnet", label: "Sonnet (latest)", group: "Latest" },
+          { id: "haiku", label: "Haiku (latest)", group: "Latest" }, { id: "opusplan", label: "Opus Plan (Opus plans, Sonnet writes)", group: "Latest" },
+          { id: "claude-opus-4-7", label: "Opus 4.7", group: "Versions" }, { id: "claude-sonnet-4-6", label: "Sonnet 4.6", group: "Versions" },
+          { id: "claude-haiku-4-5", label: "Haiku 4.5", group: "Versions" }] },
+        opencode: { selectable: true, default: "", models: [
+          { id: "ollama/qwen3:8b", label: "qwen3:8b", group: "ollama" }, { id: "opencode/big-pickle", label: "big-pickle", group: "opencode" },
+          { id: "opencode/deepseek-v4.1-flash-free", label: "deepseek-v4.1-flash-free", group: "opencode" }] },
+        ollama: { selectable: true, default: "qwen3:8b", models: [{ id: "qwen3:8b", label: "qwen3:8b" }, { id: "qwen2.5-coder:7b", label: "qwen2.5-coder:7b" }] },
+        cloud_llm: { selectable: false, default: "gemini-2.5-flash", models: [] },
+      }[params.agent_id] || { selectable: false, models: [] });
+      case "studio_agent_start": {
+        const runId = Math.random().toString(16).slice(2, 14);
+        const words = `Demo streamed answer to: ${params.prompt}. Routes live in routes/web.php and routes/api.php; controllers in app/Http/Controllers.`.split(" ");
+        Demo.studioRuns = Demo.studioRuns || {};
+        const run = Demo.studioRuns[runId] = { cancelled: false };
+        const act = (a) => ({ activity: a });
+        // What a CLI agent reports on its way: thinking, a remark, tool calls, then the answer.
+        const script = [
+          [300, act({ kind: "status", code: "starting", agent: "Claude Code" })],
+          [700, act({ kind: "status", code: "thinking" })],
+          ...["The user wants ", "to know how routing ", "works. I should read ", "routes/web.php first ", "and check the controllers."].map((t) => [180, act({ kind: "thinking", text: t })]),
+          [300, { delta: "Let me look at the routes." }],
+          [400, act({ kind: "note", text: "Let me look at the routes." })],
+          [100, act({ kind: "tool", id: "t1", name: "Read", detail: "routes/web.php", state: "running" })],
+          [900, act({ kind: "tool", id: "t1", state: "done", summary: "<?php use Illuminate\\Support\\Facades\\Route;" })],
+          [100, act({ kind: "tool", id: "t2", name: "laravel-dev: get_routes", detail: "", state: "running" })],
+          [1400, act({ kind: "tool", id: "t2", state: "done", summary: "12 routes" })],
+          [300, { permission: { id: "p1", agent: "Claude Code", kind: "execute", tool: "Bash", title: "Run the test suite",
+            detail: "php artisan test --compact", editable: true } }],
+          [100, act({ kind: "tool", id: "t3", name: "Bash", detail: "php artisan test --compact", state: "running" })],
+          [3000, act({ kind: "tool", id: "t3", state: "done", summary: "Tests: 42 passed (118 assertions)" })],
+          [400, act({ kind: "thought", seconds: 2.1 })],
+        ];
+        const log = [];
+        let i = 0, w = 0, sent = "";
+        const finish = () => LD.onEvent({ type: "studio", run_id: runId, finished: true, result: { ok: !run.cancelled, cancelled: run.cancelled,
+          error: run.cancelled ? "Stopped by the user." : "", agent: "Claude Code", agent_id: "claude", source: "cli", model: "sonnet",
+          reply: run.denied ? "Stopped: the task needs Run the test suite, which you did not allow." : sent.trim(), diff: "", files_changed: [], file_status: {},
+          conversation_id: params.conversation_id || "a1b2c3d4e5f6", activity: log, duration: 24.6, denied: run.denied || [] } });
+        run.resume = (decision, input) => {
+          const perm = script[i - 1][1].permission;
+          const a = { kind: "permission", id: perm.id, perm_kind: perm.kind, tool: perm.tool, title: perm.title, detail: input || perm.detail, decision };
+          log.push(a);
+          LD.onEvent({ type: "studio", run_id: runId, events: [act(a)] });
+          if (decision === "deny") { run.denied = [perm.title]; sent = ""; return finish(); }
+          setTimeout(tick, 200);
+        };
+        const tick = () => {
+          if (run.cancelled) return finish();
+          if (i < script.length) {
+            const [, item] = script[i++];
+            if (item.permission) {  // waits for studio_permission_reply
+              LD.onEvent({ type: "studio", run_id: runId, events: [item] });
+              return;
+            }
+            if (item.activity && item.activity.kind !== "status") log.push(item.activity);
+            LD.onEvent({ type: "studio", run_id: runId, events: [item] });
+            return setTimeout(tick, script[i]?.[0] ?? 120);
+          }
+          if (w >= words.length) return finish();
+          const piece = words[w++] + " ";
+          sent += piece;
+          LD.onEvent({ type: "studio", run_id: runId, events: [{ delta: piece }] });
+          setTimeout(tick, 120);
+        };
+        setTimeout(tick, script[0][0]);
+        return ok({ run_id: runId, conversation_id: params.conversation_id || "a1b2c3d4e5f6" });
+      }
+      case "studio_permission_reply": {
+        const run = Demo.studioRuns?.[params.run_id];
+        if (!run?.resume) return ok({ ok: false, error: "This request is no longer waiting for an answer." });
+        setTimeout(() => run.resume(params.decision, params.input), 50);
+        return ok({ ok: true });
+      }
+      case "studio_agent_cancel":
+        if (Demo.studioRuns?.[params.run_id]) Demo.studioRuns[params.run_id].cancelled = true;
+        return ok({ ok: true });
+      case "studio_conversations_list": return ok({ conversations: [{ id: "a1b2c3d4e5f6", title: "Explain the routing", agent: "Claude Code", updated_at: Date.now() / 1000, messages: 2 }] });
+      case "studio_conversation_get": return ok({ id: params.id, title: "Explain the routing", agent_id: "claude", messages: [
+        { role: "user", text: "Explain the routing of this project." },
+        { role: "agent", text: "Routes live in routes/web.php and routes/api.php…", agent: "Claude Code", source: "cli", duration: 31,
+          activity: [{ kind: "thinking", text: "I need to read the route files." }, { kind: "tool", id: "a", name: "Read", detail: "routes/web.php", state: "done", summary: "<?php" },
+            { kind: "tool", id: "b", name: "Grep", detail: "Route::", state: "done", summary: "14 matches" }] }] });
+      case "studio_conversation_rename": return ok({ id: params.id, title: params.title });
+      case "studio_conversation_delete": return ok({ ok: true });
+      case "studio_revert": return ok({ ok: true, reverted: Object.keys(params.file_status || {}), errors: [] });
+      case "agent_docs_write": return ok({ ok: true, files: [{ file: `/home/you/Sites/${params.name}/AGENTS.md`, action: "created" }, { file: `/home/you/Sites/${params.name}/CLAUDE.md`, action: "created" }] });
       case "debug_write_launch_json": return ok({ ok: true, created: true, path: `/home/you/Sites/${params.name}/.vscode/launch.json`, message: "Created .vscode/launch.json." });
       case "octane_logs": return ok({ log: "INFO  Server running…\n  Local: http://127.0.0.1:4101\n" });
       case "debug_session_status": return ok({
@@ -5760,16 +6492,50 @@ const Demo = {
         proposed_content: "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\Product;\n\nclass ProductController extends Controller\n{\n    public function index()\n    {\n        $products = Product::with('categories')->get();\n        return view('products.index', compact('products'));\n    }\n}\n",
         diff: "--- app/Http/Controllers/ProductController.php\n+++ app/Http/Controllers/ProductController.php\n@@ -9,3 +9,3 @@\n     public function index()\n     {\n-        $products = Product::all();\n+        $products = Product::with('categories')->get();\n         return view('products.index', compact('products'));\n"
       });
-      case "ai_settings": return ok({
-        provider: "ollama", model: "", ollama_url: "http://127.0.0.1:11434", has_key: false, key_encrypted: false,
-        providers: ["ollama", "gemini", "openai", "anthropic"],
-        default_models: { ollama: "llama3", gemini: "gemini-2.5-flash", openai: "gpt-4o-mini", anthropic: "claude-sonnet-5-5" },
-      });
-      case "ai_settings_save": return ok({ provider: params.provider, model: params.model, has_key: !!params.api_key });
-      case "ai_test": return ok({ ok: true, provider: "demo-ai", reply: "pong" });
+      case "ai_settings": return ok(demoAi.pub());
+      case "ai_settings_save": return ok(demoAi.save(params));
+      case "ai_models": return ok(demoAi.models(params.provider));
+      case "ai_test": return ok({ ok: true, provider: demoAi.pub().provider_info[demoAi.state.provider].label, model: demoAi.pub().model || demoAi.pub().default_model, reply: "pong", ms: 640 });
       case "ai_apply_changes": return ok({ success: true, file: params.file_path, backup: (params.file_path || "file") + ".ldbak" });
       case "ai_revert_changes": return ok({ success: true, file: params.file_path });
       case "ai_generate_diff": return ok({ diff: "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-old\n+new\n" });
+      case "site_services_get": return ok({
+        ok: true,
+        services: {
+          database: { current: "mysql", is_managed: true, has_backup: true, options: [
+            { id: "sqlite", label: "SQLite", description: "Embedded database" },
+            { id: "mysql", label: "MySQL", description: "Local MySQL 8" },
+            { id: "mariadb", label: "MariaDB", description: "Local MariaDB" },
+            { id: "pgsql", label: "PostgreSQL", description: "Local PostgreSQL" },
+            { id: "unmanaged", label: "Unmanaged", description: "Manual in .env" }
+          ] },
+          queue: { current: "redis", is_managed: true, has_backup: true, options: [
+            { id: "sync", label: "Sync", description: "In-process sync" },
+            { id: "database", label: "Database", description: "Jobs table" },
+            { id: "redis", label: "Redis", description: "Redis queue" },
+            { id: "unmanaged", label: "Unmanaged", description: "Manual in .env" }
+          ] },
+          cache: { current: "redis", is_managed: true, has_backup: true, options: [
+            { id: "file", label: "File", description: "File cache" },
+            { id: "database", label: "Database", description: "Database cache" },
+            { id: "redis", label: "Redis", description: "Redis cache" },
+            { id: "array", label: "Array", description: "Ephemeral array" },
+            { id: "unmanaged", label: "Unmanaged", description: "Manual in .env" }
+          ] },
+          broadcasting: { current: "reverb", is_managed: false, has_backup: false, options: [
+            { id: "log", label: "Log", description: "laravel.log" },
+            { id: "null", label: "Null", description: "Disabled" },
+            { id: "reverb", label: "Reverb", description: "WebSocket server" },
+            { id: "unmanaged", label: "Unmanaged", description: "Manual in .env" }
+          ] },
+          mail: { current: "mailpit", is_managed: true, has_backup: true, options: [
+            { id: "log", label: "Log", description: "laravel.log" },
+            { id: "mailpit", label: "Mailpit", description: "Local SMTP (1025)" },
+            { id: "unmanaged", label: "Unmanaged", description: "Manual in .env" }
+          ] }
+        }
+      });
+      case "site_services_set": return ok({ ok: true, category: params.category, option: params.option });
       default: return ok(true);
     }
   },

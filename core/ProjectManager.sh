@@ -274,9 +274,20 @@ create_project() {
   local db_engine="${5:-sqlite}"
   local pest_flag="${6:-0}"
   local addons="${7:-}"
+  local using_pkg="${8:-}"
+  local git_flag="${9:-0}"
+  local boost_flag="${10:-0}"
   local dir="$LARAVEL_SITES_DIR/$name"
   local php_bin=""
   local domain="${custom_domain:-${name}.test}"
+
+  # Domain / site availability check
+  local nginx_conf
+  nginx_conf="$(get_nginx_config_path "$name")"
+  if [[ -f "$nginx_conf" ]]; then
+    echo "Error: Site '$name' or domain '$domain' already has an active configuration" >&2
+    exit 1
+  fi
 
   prepare_project_dir "$dir"
 
@@ -292,7 +303,9 @@ create_project() {
     exit 1
   fi
 
-  "$php_bin" "$(command -v composer)" create-project --no-interaction laravel/laravel "$dir"
+  local target_pkg="${using_pkg:-laravel/laravel}"
+  echo "Creating project using $target_pkg..."
+  "$php_bin" "$(command -v composer)" create-project --no-interaction "$target_pkg" "$dir"
   fix_project_permissions "$dir"
 
   # 1. Configure DB connection in .env if requested
@@ -374,6 +387,18 @@ create_project() {
   if [[ -f "$dir/package.json" ]] && command -v npm >/dev/null 2>&1; then
     echo "Compiling frontend assets..."
     (cd "$dir" && npm install --silent && npm run build --silent || true)
+  fi
+
+  # 6. Laravel Boost if requested
+  if [[ "$boost_flag" == "1" ]]; then
+    echo "Installing Laravel Boost..."
+    (cd "$dir" && "$php_bin" "$(command -v composer)" require boostphp/boost --dev --no-interaction || true)
+  fi
+
+  # 7. Git repository initialization
+  if [[ "$git_flag" == "1" ]] && command -v git >/dev/null 2>&1; then
+    echo "Initializing Git repository..."
+    (cd "$dir" && git init -b main >/dev/null 2>&1 && git add . >/dev/null 2>&1 && git commit -m "Initial commit via Laravel Dev" >/dev/null 2>&1 || true)
   fi
 
   fix_project_permissions "$dir"
