@@ -143,18 +143,18 @@ Usage:
   laravel-dev worker-config <project> [mode=queue|horizon] [queues=a,b] [processes=N] [tries=N] [timeout=SEC] [sleep=SEC]
   laravel-dev cron <enable|disable|status|log> <project> [php-version]
   laravel-dev reverb <start|stop|restart|status|log> <project>
-  laravel-dev tunnel <start|stop|restart|status|list|log|url|token|install> [project] [--mode quick|token] [--token TOKEN]
+  laravel-dev tunnel <start|stop|restart|status|list|log|url|token|install> [project] [--mode quick|token] [--token TOKEN] [--auth user:pass] [--subdomain HOST]
   laravel-dev cloudflare <status|accounts|switch|remove|auth|logout|zones|dns|purge|dev-mode|security|r2|tunnels> ...
   laravel-dev github <status|accounts|switch|remove|auth|logout|repos|repo|pr|issues|actions|publish|link> ...
   laravel-dev service <start|stop|restart> <unit>
-  laravel-dev service-install <mailpit|redis|meilisearch|minio|postgresql|mongodb|rustfs|pgvector|postgis>
+  laravel-dev service-install <mailpit|redis|meilisearch|minio|postgresql|mongodb|rustfs|pgvector|postgis> [version|db]
   laravel-dev service-repair <mailpit|meilisearch|minio|postgresql|all>
   laravel-dev dns <enable|disable|status>
   laravel-dev park <enable|disable|status>
   laravel-dev octane <enable|disable|reload|restart|logs|status> <project> [server] [workers] [--watch]
-  laravel-dev team <inspect|apply|export> <project> [filename]
+  laravel-dev team <inspect|apply|export|init> <project> [filename]
   laravel-dev workspace <list|create|delete|merge> <project> [branch] [options...]
-  laravel-dev instance <list|create|start|stop|delete|clone> [redis|mysql|postgresql] [name] [port]
+  laravel-dev instance <list|create|start|stop|delete|clone> [redis|mysql|postgresql] [name] [port] [version]
   laravel-dev services <versions> [--json]
   laravel-dev debug <project> [artisan] <command...>
   laravel-dev debug-session <on|off|status> <project> [minutes]
@@ -623,47 +623,67 @@ case "$COMMAND" in
     ;;
 
   tunnel)
-    SUBCMD="${ARG1:-}"
-    TARGET_PROJECT="${ARG2:-}"
+    shift || true
+    SUBCMD="${1:-}"
+    TARGET_PROJECT=""
+    TUNNEL_MODE="quick"
+    TUNNEL_TOKEN=""
+    TUNNEL_AUTH=""
+    TUNNEL_SUBDOMAIN=""
+    TUNNEL_FORMAT="text"
+    TUNNEL_LINES="50"
+    TUNNEL_CLEAR_TOKEN=false
+    TUNNEL_POSITIONAL_TOKEN=""
 
     if [[ "$SUBCMD" =~ ^(start|stop|restart|status|log|logs|url|token|list|install)$ ]]; then
-      :
-    elif [[ -n "$SUBCMD" && ! "$SUBCMD" =~ ^- ]]; then
-      TARGET_PROJECT="$ARG1"
-      SUBCMD="${ARG2:-status}"
+      shift || true
+      if [[ $# -gt 0 && "${1:-}" != --* ]]; then
+        TARGET_PROJECT="$1"
+        shift || true
+      fi
+    elif [[ -n "$SUBCMD" && "$SUBCMD" != -* ]]; then
+      TARGET_PROJECT="$SUBCMD"
+      shift || true
+      SUBCMD="${1:-status}"
+      if [[ $# -gt 0 && "$SUBCMD" != -* ]]; then
+        shift || true
+      else
+        SUBCMD="status"
+      fi
     else
       SUBCMD="list"
     fi
 
-    TUNNEL_MODE="quick"
-    TUNNEL_TOKEN=""
-    TUNNEL_FORMAT="text"
-    TUNNEL_LINES="50"
-
-    # Process additional flags
-    for arg_item in "$@"; do
-      if [[ "$arg_item" == "--mode" ]]; then
-        TUNNEL_MODE="${ARG3:-quick}"
-      elif [[ "$arg_item" == "--json" ]]; then
-        TUNNEL_FORMAT="json"
-      fi
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --mode) TUNNEL_MODE="${2:-quick}"; shift 2 2>/dev/null || shift ;;
+        --mode=*) TUNNEL_MODE="${1#*=}"; shift ;;
+        --token) TUNNEL_TOKEN="${2:-}"; shift 2 2>/dev/null || shift ;;
+        --token=*) TUNNEL_TOKEN="${1#*=}"; shift ;;
+        --auth) TUNNEL_AUTH="${2:-}"; shift 2 2>/dev/null || shift ;;
+        --auth=*) TUNNEL_AUTH="${1#*=}"; shift ;;
+        --subdomain) TUNNEL_SUBDOMAIN="${2:-}"; shift 2 2>/dev/null || shift ;;
+        --subdomain=*) TUNNEL_SUBDOMAIN="${1#*=}"; shift ;;
+        --json) TUNNEL_FORMAT="json"; shift ;;
+        --clear|clear) TUNNEL_CLEAR_TOKEN=true; shift ;;
+        --lines) TUNNEL_LINES="${2:-50}"; shift 2 2>/dev/null || shift ;;
+        --lines=*) TUNNEL_LINES="${1#*=}"; shift ;;
+        *)
+          if [[ "$SUBCMD" == "token" && -z "$TUNNEL_POSITIONAL_TOKEN" ]]; then
+            TUNNEL_POSITIONAL_TOKEN="$1"
+          elif [[ "$SUBCMD" =~ ^(log|logs)$ && "$1" =~ ^[0-9]+$ ]]; then
+            TUNNEL_LINES="$1"
+          fi
+          shift
+          ;;
+      esac
     done
-    if [[ "${ARG3:-}" == "--mode" ]]; then
-      TUNNEL_MODE="${ARG4:-quick}"
-    elif [[ "${ARG3:-}" == "--token" ]]; then
-      TUNNEL_TOKEN="${ARG4:-}"
-    elif [[ "${ARG3:-}" == "--json" ]]; then
-      TUNNEL_FORMAT="json"
-    fi
-    if [[ "${5:-}" == "--token" ]]; then
-      TUNNEL_TOKEN="${6:-}"
-    fi
 
     case "$SUBCMD" in
       start)
-        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel start <project> [--mode quick|token] [--token TOKEN]"; exit 1; }
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel start <project> [--mode quick|token] [--token TOKEN] [--auth user:pass] [--subdomain HOST]"; exit 1; }
         validate_project_name "$TARGET_PROJECT"
-        start_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN"
+        start_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN" "$TUNNEL_AUTH" "$TUNNEL_SUBDOMAIN"
         ;;
       stop)
         [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel stop <project>"; exit 1; }
@@ -671,9 +691,9 @@ case "$COMMAND" in
         stop_tunnel "$TARGET_PROJECT"
         ;;
       restart)
-        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel restart <project> [--mode quick|token] [--token TOKEN]"; exit 1; }
+        [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel restart <project> [--mode quick|token] [--token TOKEN] [--auth user:pass] [--subdomain HOST]"; exit 1; }
         validate_project_name "$TARGET_PROJECT"
-        restart_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN"
+        restart_tunnel "$TARGET_PROJECT" "$TUNNEL_MODE" "$TUNNEL_TOKEN" "$TUNNEL_AUTH" "$TUNNEL_SUBDOMAIN"
         ;;
       status)
         if [[ -n "$TARGET_PROJECT" ]]; then
@@ -699,12 +719,12 @@ case "$COMMAND" in
       token)
         [[ -n "$TARGET_PROJECT" ]] || { echo "Usage: laravel-dev tunnel token <project> [token|--clear]"; exit 1; }
         validate_project_name "$TARGET_PROJECT"
-        if [[ "${ARG3:-}" == "--clear" || "${ARG3:-}" == "clear" || "${TUNNEL_TOKEN:-}" == "--clear" ]]; then
+        if [[ "$TUNNEL_CLEAR_TOKEN" == true || "$TUNNEL_TOKEN" == "--clear" ]]; then
           set_tunnel_token "$TARGET_PROJECT" ""
         elif [[ -n "$TUNNEL_TOKEN" ]]; then
           set_tunnel_token "$TARGET_PROJECT" "$TUNNEL_TOKEN"
-        elif [[ -n "${ARG3:-}" && "${ARG3:-}" != "--"* ]]; then
-          set_tunnel_token "$TARGET_PROJECT" "$ARG3"
+        elif [[ -n "$TUNNEL_POSITIONAL_TOKEN" ]]; then
+          set_tunnel_token "$TARGET_PROJECT" "$TUNNEL_POSITIONAL_TOKEN"
         else
           tok="$(get_tunnel_token "$TARGET_PROJECT")"
           if [[ -n "$tok" ]]; then
@@ -752,7 +772,7 @@ case "$COMMAND" in
 
   service-install)
     SERVICE_NAME="$ARG1"
-    service_install "$SERVICE_NAME"
+    service_install "$SERVICE_NAME" "${ARG2:-}"
     ;;
 
   service-repair)
@@ -1003,15 +1023,39 @@ case "$COMMAND" in
     ;;
 
   share)
-    SHARE_PROJECT="${ARG1:-}"
-    if [[ -z "$SHARE_PROJECT" ]]; then
-      echo "Usage: laravel-dev share <project> [oauth]   (quick public tunnel; oauth prints callback URLs)"
+    shift || true
+    SHARE_PROJECT="${1:-}"
+    if [[ -z "$SHARE_PROJECT" || "$SHARE_PROJECT" == -* ]]; then
+      echo "Usage: laravel-dev share <project> [--auth user:pass] [--subdomain HOST] [--token TOKEN] [oauth]"
       exit 1
     fi
-    if [[ "${ARG2:-}" == "oauth" || "${ARG3:-}" == "oauth" ]]; then
-      tunnel_oauth_info "$SHARE_PROJECT" "${ARG3:-text}"
+    validate_project_name "$SHARE_PROJECT"
+    shift || true
+    SHARE_OAUTH=false
+    SHARE_AUTH=""
+    SHARE_SUBDOMAIN=""
+    SHARE_TOKEN=""
+    SHARE_MODE="quick"
+    SHARE_FMT="text"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        oauth) SHARE_OAUTH=true; shift ;;
+        --auth) SHARE_AUTH="${2:-}"; shift 2 2>/dev/null || shift ;;
+        --auth=*) SHARE_AUTH="${1#*=}"; shift ;;
+        --subdomain) SHARE_SUBDOMAIN="${2:-}"; shift 2 2>/dev/null || shift ;;
+        --subdomain=*) SHARE_SUBDOMAIN="${1#*=}"; shift ;;
+        --token) SHARE_TOKEN="${2:-}"; SHARE_MODE="token"; shift 2 2>/dev/null || shift ;;
+        --token=*) SHARE_TOKEN="${1#*=}"; SHARE_MODE="token"; shift ;;
+        --mode) SHARE_MODE="${2:-quick}"; shift 2 2>/dev/null || shift ;;
+        --mode=*) SHARE_MODE="${1#*=}"; shift ;;
+        --json) SHARE_FMT="json"; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "$SHARE_OAUTH" == true ]]; then
+      tunnel_oauth_info "$SHARE_PROJECT" "$SHARE_FMT"
     else
-      start_tunnel "$SHARE_PROJECT" "quick" ""
+      start_tunnel "$SHARE_PROJECT" "$SHARE_MODE" "$SHARE_TOKEN" "$SHARE_AUTH" "$SHARE_SUBDOMAIN"
     fi
     ;;
 
@@ -1317,7 +1361,7 @@ for s in site_list:
     sub_cmd="${ARG1:-inspect}"
     target_proj="${ARG2:-}"
     if [[ -z "$target_proj" ]]; then
-      echo "Usage: laravel-dev team <inspect|apply|export> <project> [filename]"
+      echo "Usage: laravel-dev team <inspect|apply|export|init> <project> [filename]"
       exit 1
     fi
     case "$sub_cmd" in
@@ -1330,8 +1374,11 @@ for s in site_list:
       export)
         team_export "$target_proj" "${ARG3:-herd.yml}"
         ;;
+      init)
+        team_init "$target_proj" "${ARG3:-herd.yml}"
+        ;;
       *)
-        echo "Usage: laravel-dev team <inspect|apply|export> <project> [filename]"
+        echo "Usage: laravel-dev team <inspect|apply|export|init> <project> [filename]"
         exit 1
         ;;
     esac
@@ -1432,7 +1479,7 @@ for s in site_list:
         service_instance_list
         ;;
       create)
-        service_instance_create "${ARG2:-}" "${ARG3:-}" "${ARG4:-}"
+        service_instance_create "${ARG2:-}" "${ARG3:-}" "${ARG4:-}" "${6:-}"
         ;;
       start|stop)
         service_instance_control "$inst_sub" "${ARG2:-}" "${ARG3:-}"

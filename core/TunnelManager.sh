@@ -61,6 +61,37 @@ tunnel_json_file() {
   echo "$(tunnel_runtime_dir)/${project}.json"
 }
 
+tunnel_auth_pid_file() {
+  local project="$1"
+  echo "$(tunnel_runtime_dir)/${project}.auth.pid"
+}
+
+tunnel_auth_port_file() {
+  local project="$1"
+  echo "$(tunnel_runtime_dir)/${project}.auth.port"
+}
+
+tunnel_auth_creds_file() {
+  local project="$1"
+  echo "$(tunnel_runtime_dir)/${project}.auth.creds"
+}
+
+_stop_tunnel_auth_proxy() {
+  local project="$1"
+  local apid_file aport_file acreds_file
+  apid_file="$(tunnel_auth_pid_file "$project")"
+  aport_file="$(tunnel_auth_port_file "$project")"
+  acreds_file="$(tunnel_auth_creds_file "$project")"
+  if [[ -f "$apid_file" ]]; then
+    local apid
+    apid="$(cat "$apid_file" 2>/dev/null || true)"
+    if [[ -n "$apid" ]] && kill -0 "$apid" 2>/dev/null; then
+      kill -TERM "$apid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$apid_file" "$aport_file" "$acreds_file" 2>/dev/null || true
+}
+
 tunnel_token_file() {
   local project="$1"
   echo "$(tunnel_config_dir)/${project}.token"
@@ -233,8 +264,22 @@ start_tunnel() {
   local project="$1"
   local mode="${2:-quick}"
   local custom_token="${3:-}"
+  local auth_creds="${4:-}"
+  local subdomain="${5:-}"
 
   ensure_tunnel_dirs
+
+  if [[ -n "$auth_creds" ]]; then
+    if [[ "$auth_creds" != *:* || -z "${auth_creds%%:*}" || -z "${auth_creds#*:}" ]]; then
+      echo "Error: --auth requires 'username:password' format." >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$subdomain" && ! "$subdomain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]]; then
+    echo "Error: invalid --subdomain value '$subdomain'." >&2
+    return 1
+  fi
 
   if ! command -v cloudflared >/dev/null 2>&1; then
     echo "Error: cloudflared is not installed."
@@ -263,6 +308,11 @@ start_tunnel() {
     token="$(get_tunnel_token "$project")"
   fi
 
+  if [[ -n "$subdomain" && -z "$token" && ! -f "${HOME}/.cloudflared/cert.pem" ]]; then
+    echo "Error: --subdomain requires either a Cloudflare Tunnel token (--token TOKEN) or 'cloudflared tunnel login' (~/.cloudflared/cert.pem)." >&2
+    return 1
+  fi
+
   local pid_file log_file url_file json_file
   pid_file="$(tunnel_pid_file "$project")"
   log_file="$(tunnel_log_file "$project")"
@@ -270,22 +320,96 @@ start_tunnel() {
   json_file="$(tunnel_json_file "$project")"
 
   # Clean old state
+  _stop_tunnel_auth_proxy "$project"
   rm -f "$pid_file" "$url_file" 2>/dev/null || true
   : > "$log_file"
+
+  local upstream_port="${port:-80}"
+  [[ "$upstream_port" == "0" || -z "$upstream_port" ]] && upstream_port="80"
+  local upstream_host_hdr=""
+  if [[ -z "$port" || "$port" == "80" ]]; then
+    upstream_host_hdr="$domain"
+  fi
+
+  local target_port="$upstream_port"
+  local target_host_hdr="$upstream_host_hdr"
+  local auth_enabled=false
+
+  if [[ -n "$auth_creds" ]]; then
+    local py_bin apid_file aport_file acreds_file proxy_script
+    py_bin="$(command -v python3 || true)"
+    if [[ -z "$py_bin" ]]; then
+      echo "Error: python3 is required for --auth Basic Authentication proxy." >&2
+      return 1
+    fi
+    proxy_script="${BASE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/ui/tunnel_auth_proxy.py"
+    if [[ ! -f "$proxy_script" ]]; then
+      echo "Error: auth proxy helper missing at $proxy_script." >&2
+      return 1
+    fi
+    apid_file="$(tunnel_auth_pid_file "$project")"
+    aport_file="$(tunnel_auth_port_file "$project")"
+    acreds_file="$(tunnel_auth_creds_file "$project")"
+    # Create the credentials file private from the start (no world-readable window).
+    ( umask 077; printf '%s' "$auth_creds" > "$acreds_file" )
+    chmod 600 "$acreds_file" 2>/dev/null || true
+
+    local proxy_args=(
+      "$proxy_script"
+      --upstream-host 127.0.0.1
+      --upstream-port "$upstream_port"
+      --port-file "$aport_file"
+      --creds-file "$acreds_file"
+    )
+    if [[ -n "$upstream_host_hdr" ]]; then
+      proxy_args+=(--host-header "$upstream_host_hdr")
+    fi
+    nohup "$py_bin" "${proxy_args[@]}" >> "$log_file" 2>&1 &
+    local apid=$!
+    echo "$apid" > "$apid_file"
+
+    local a_wait=0 auth_port=""
+    while [[ $a_wait -lt 30 ]]; do
+      if ! kill -0 "$apid" 2>/dev/null; then
+        break
+      fi
+      if [[ -s "$aport_file" ]]; then
+        auth_port="$(cat "$aport_file" 2>/dev/null || true)"
+        [[ -n "$auth_port" ]] && break
+      fi
+      sleep 0.1
+      a_wait=$((a_wait + 1))
+    done
+    if [[ -z "$auth_port" ]]; then
+      _stop_tunnel_auth_proxy "$project"
+      echo "Error: failed to start Basic Auth proxy for tunnel '$project'." >&2
+      return 1
+    fi
+    target_port="$auth_port"
+    target_host_hdr=""
+    auth_enabled=true
+  fi
 
   local cmd=()
   if [[ -n "$token" && "$mode" != "quick" ]]; then
     mode="token"
     echo "Starting Named Cloudflare Tunnel for '$project' using token..."
     cmd=(cloudflared tunnel run --token "$token")
+  elif [[ -n "$subdomain" ]]; then
+    mode="named"
+    echo "Starting Named Cloudflare Tunnel for '$project' at hostname '$subdomain'..."
+    cmd=(cloudflared tunnel --hostname "$subdomain" --url "http://127.0.0.1:${target_port}")
+    if [[ -n "$target_host_hdr" ]]; then
+      cmd+=(--http-host-header "$target_host_hdr")
+    fi
   else
     mode="quick"
-    if [[ -n "$port" && "$port" != "80" ]]; then
-      echo "Starting Quick Cloudflare Tunnel for '$project' (port $port)..."
-      cmd=(cloudflared tunnel --url "http://127.0.0.1:${port}")
-    else
+    if [[ -n "$target_host_hdr" ]]; then
       echo "Starting Quick Cloudflare Tunnel for '$project' ($domain)..."
-      cmd=(cloudflared tunnel --url "http://127.0.0.1:80" --http-host-header "$domain")
+      cmd=(cloudflared tunnel --url "http://127.0.0.1:${target_port}" --http-host-header "$target_host_hdr")
+    else
+      echo "Starting Quick Cloudflare Tunnel for '$project' (port $target_port)..."
+      cmd=(cloudflared tunnel --url "http://127.0.0.1:${target_port}")
     fi
   fi
 
@@ -309,10 +433,16 @@ start_tunnel() {
       if [[ -n "$url" ]]; then
         break
       fi
+    elif [[ "$mode" == "named" ]]; then
+      if grep -qE 'Registered tunnel connection|Connection.*registered' "$log_file" 2>/dev/null; then
+        url="https://${subdomain}"
+        break
+      fi
     else
       # For token tunnels, check if connected
       if grep -qE 'Registered tunnel connection|Connection.*registered' "$log_file" 2>/dev/null; then
-        url="custom-domain (token tunnel active)"
+        url="${subdomain:+https://${subdomain}}"
+        [[ -z "$url" ]] && url="custom-domain (token tunnel active)"
         break
       fi
     fi
@@ -322,6 +452,7 @@ start_tunnel() {
   done
 
   if ! kill -0 "$new_pid" 2>/dev/null; then
+    _stop_tunnel_auth_proxy "$project"
     rm -f "$pid_file" 2>/dev/null || true
     echo "Error: Cloudflare Tunnel failed to start."
     echo "Recent log output:"
@@ -343,13 +474,17 @@ start_tunnel() {
   "pid": $new_pid,
   "url": "$url",
   "mode": "$mode",
-  "port": "$port",
+  "port": "$upstream_port",
   "domain": "$domain",
+  "auth": $auth_enabled,
+  "subdomain": "$subdomain",
   "started": $started_ts
 }
 JSON
 
-  echo "Cloudflare Tunnel started successfully (PID: $new_pid)."
+  local auth_note=""
+  [[ "$auth_enabled" == true ]] && auth_note=" with Basic Auth enabled"
+  echo "Cloudflare Tunnel started successfully (PID: $new_pid)${auth_note}."
   if [[ -n "$url" ]]; then
     echo "Public URL: $url"
   fi
@@ -362,6 +497,8 @@ stop_tunnel() {
   pid_file="$(tunnel_pid_file "$project")"
   local json_file
   json_file="$(tunnel_json_file "$project")"
+
+  _stop_tunnel_auth_proxy "$project"
 
   local pid
   if ! pid="$(get_tunnel_pid "$project")"; then
@@ -406,9 +543,11 @@ restart_tunnel() {
   local project="$1"
   local mode="${2:-quick}"
   local token="${3:-}"
+  local auth_creds="${4:-}"
+  local subdomain="${5:-}"
   stop_tunnel "$project"
   sleep 0.5
-  start_tunnel "$project" "$mode" "$token"
+  start_tunnel "$project" "$mode" "$token" "$auth_creds" "$subdomain"
 }
 
 log_tunnel() {

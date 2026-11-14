@@ -253,6 +253,13 @@ workspace_create() {
 
   if command -v nginx >/dev/null 2>&1 && [[ -d /etc/nginx ]]; then
     require_system_access
+    if declare -F ensure_nginx_perf_logging >/dev/null 2>&1; then
+      ensure_nginx_perf_logging "$php_version" || true
+    fi
+    local fpm_target="unix:$php_socket"
+    if declare -F nginx_php_fpm_target >/dev/null 2>&1; then
+      fpm_target="$(nginx_php_fpm_target "$php_version" "$php_socket")"
+    fi
     local vhost_name="laravel-dev-ws-${project}-${sanitized_branch}"
     local vhost_conf
     vhost_conf="$(get_nginx_config_path "$vhost_name")"
@@ -285,7 +292,8 @@ workspace_create() {
         fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
         fastcgi_param DOCUMENT_ROOT \$document_root;
         fastcgi_param PHP_VALUE \"auto_prepend_file=$BASE_DIR/php/debug_prepend.php\";
-        fastcgi_pass unix:$php_socket;
+        # laravel-dev:php-socket unix:$php_socket
+        fastcgi_pass $fpm_target;
     }
 }"
 

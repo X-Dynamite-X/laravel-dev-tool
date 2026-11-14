@@ -24,7 +24,7 @@ import webhooks
 import team_config
 import ai_assistant
 from database import DatabaseManager, DBError, friendly_error, spec_from_env
-from remote import Remote, RemoteError
+from remote import AUTH_MODES, HOST_RE, Remote, RemoteError, USER_RE
 from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
 from tasks import TaskRunner
 from vault import VaultManager, VaultError
@@ -116,8 +116,8 @@ class Backend:
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
         self.vault = VaultManager(CONFIG_DIR)
         self.ai_settings = ai_assistant.AISettings(CONFIG_DIR, self.vault)
-        self.cf = CloudflareClient(CONFIG_DIR)
-        self.gh = GitHubClient(CONFIG_DIR)
+        self.cf = CloudflareClient(CONFIG_DIR, vault=self.vault)
+        self.gh = GitHubClient(CONFIG_DIR, vault=self.vault)
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
         self._auto_cache = (0.0, [])
@@ -361,7 +361,7 @@ class Backend:
 
     def api_version_check(self, p):
         force = bool(p.get("force"))
-        curr = (BASE_DIR / "VERSION").read_text().strip() if (BASE_DIR / "VERSION").is_file() else "2.0.0"
+        curr = (BASE_DIR / "VERSION").read_text().strip() if (BASE_DIR / "VERSION").is_file() else "2.5.0"
         return sites.check_for_updates(CONFIG_DIR, curr, force=force)
 
     def api_sites(self, _p):
@@ -730,20 +730,6 @@ class Backend:
         php_bin = sites.php_binary(site.get("php"))
         return laravel_dev.get_schedule_list(site["path"], php_bin=php_bin)
 
-    def api_schedule_run(self, p):
-        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
-        php_bin = sites.php_binary(site.get("php"))
-        return laravel_dev.run_scheduled_task(
-            site["path"],
-            php_bin=php_bin,
-            command=p.get("command", ""),
-            task_index=p.get("index"),
-        )
-
-    def api_backup_create(self, p):
-        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
-        return laravel_dev.create_backup(site["path"], backup_type=p.get("type", "full"), custom_name=p.get("custom_name"))
-
     def api_backup_list(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
         return laravel_dev.list_backups(site["path"])
@@ -755,10 +741,6 @@ class Backend:
     def api_backup_delete(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
         return laravel_dev.delete_backup(site["path"], filename=p.get("filename", ""))
-
-    def api_backup_restore(self, p):
-        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
-        return laravel_dev.restore_backup(site["path"], filename=p.get("filename", ""))
 
     def api_backup_schedule_get(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -1060,6 +1042,8 @@ class Backend:
     def _rekey_all_secrets(self, old_key, new_key):
         self.db.rekey_secrets(old_key, new_key)
         self.ai_settings.rekey(old_key, new_key)
+        self.cf.rekey_secrets(old_key, new_key)
+        self.gh.rekey_secrets(old_key, new_key)
 
     def api_clear_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -1074,6 +1058,13 @@ class Backend:
             url = p.get("url", "")
             if not re.match(r"^https?://", url):
                 raise ValueError("Only http(s) links can be opened")
+            if (
+                not p.get("external")
+                and re.match(r"^https?://(www\.|gist\.)?github\.com(/|$)", url, re.I)
+                and hasattr(self.shell, "open_github_browser")
+            ):
+                self.shell.open_github_browser(url)
+                return True
             return osutil.open_path(url)
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
         path = site["path"]
@@ -1166,6 +1157,7 @@ class Backend:
         site = self._app_site(p)
         PROCESSES.stop(site["name"], site["path"])
         self._start(site)
+        self.shell.refresh_tray()
         return True
 
     def api_app_log(self, p):
@@ -1229,6 +1221,36 @@ class Backend:
 
     def api_server_save(self, p):
         return self.remote.upsert(p)
+
+    def api_ssh_environment(self, _p):
+        return self.remote.discover_ssh_environment()
+
+    def api_server_test(self, p):
+        host = (p.get("host") or "").strip()
+        if p.get("id") and not host:
+            return self.remote.test_connection(p["id"])
+        user = (p.get("user") or "").strip()
+        port = str(p.get("port") if p.get("port") is not None else "").strip()
+        key = os.path.expanduser((p.get("key") or "").strip())
+        auth_mode = (p.get("auth_mode") or "auto").strip().lower()
+        if not HOST_RE.fullmatch(host):
+            raise RemoteError("Enter a valid host, IP or ~/.ssh/config alias")
+        if user and not USER_RE.fullmatch(user):
+            raise RemoteError("Invalid SSH username")
+        if port and (not port.isdigit() or not 0 < int(port) < 65536):
+            raise RemoteError("Port must be between 1 and 65535")
+        if key and not Path(key).is_file():
+            raise RemoteError("Identity file not found")
+        if auth_mode not in AUTH_MODES:
+            raise RemoteError("Invalid authentication mode")
+        return self.remote.test_connection({
+            "id": p.get("id") or "adhoc_server_test",
+            "host": host,
+            "user": user,
+            "port": port,
+            "key": key,
+            "auth_mode": auth_mode,
+        })
 
     def api_server_remove(self, p):
         return self.remote.remove(p.get("id", ""))
@@ -2425,32 +2447,11 @@ cat "$KEY_FILE.pub"
             return {"ok": False, "error": "Bucket name is required"}
         return self.cf.delete_r2_bucket(name)
 
-    def api_cf_r2_apply_site(self, p):
-        site_name = str(p.get("site") or "").strip()
-        bucket = str(p.get("bucket") or "").strip()
-        access_key = str(p.get("access_key") or "").strip()
-        secret_key = str(p.get("secret_key") or "").strip()
-        if not site_name or not bucket:
-            return {"ok": False, "error": "Site and bucket name are required"}
-
+    def _apply_site_env_updates(self, site_name: str, updates: dict[str, str]):
         site = sites.find_site(require(NAME_RE, site_name, "site name"))
         env_path = Path(site["path"]) / ".env"
         if not env_path.is_file():
             return {"ok": False, "error": f".env file not found at {env_path}"}
-
-        acc_id = self.cf.load_credentials().get("account_id", "")
-        endpoint = f"https://{acc_id}.r2.cloudflaredstorage.com" if acc_id else ""
-
-        updates = {
-            "FILESYSTEM_DISK": "r2",
-            "R2_BUCKET": bucket,
-        }
-        if endpoint:
-            updates["R2_ENDPOINT"] = endpoint
-        if access_key:
-            updates["R2_ACCESS_KEY_ID"] = access_key
-        if secret_key:
-            updates["R2_SECRET_ACCESS_KEY"] = secret_key
 
         try:
             lines = env_path.read_text(encoding="utf-8").splitlines()
@@ -2474,6 +2475,30 @@ cat "$KEY_FILE.pub"
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def api_cf_r2_apply_site(self, p):
+        site_name = str(p.get("site") or "").strip()
+        bucket = str(p.get("bucket") or "").strip()
+        access_key = str(p.get("access_key") or "").strip()
+        secret_key = str(p.get("secret_key") or "").strip()
+        if not site_name or not bucket:
+            return {"ok": False, "error": "Site and bucket name are required"}
+
+        acc_id = self.cf.load_credentials().get("account_id", "")
+        endpoint = f"https://{acc_id}.r2.cloudflarestorage.com" if acc_id else ""
+
+        updates = {
+            "FILESYSTEM_DISK": "r2",
+            "R2_BUCKET": bucket,
+        }
+        if endpoint:
+            updates["R2_ENDPOINT"] = endpoint
+        if access_key:
+            updates["R2_ACCESS_KEY_ID"] = access_key
+        if secret_key:
+            updates["R2_SECRET_ACCESS_KEY"] = secret_key
+
+        return self._apply_site_env_updates(site_name, updates)
+
     def api_cf_tunnels(self, _p):
         return self.cf.list_account_tunnels()
 
@@ -2494,6 +2519,426 @@ cat "$KEY_FILE.pub"
         if not tunnel_id:
             return {"ok": False, "error": "Tunnel ID is required"}
         return self.cf.delete_account_tunnel(tunnel_id)
+
+    def api_cf_tunnel_config_get(self, p):
+        tunnel_id = str(p.get("tunnel_id") or "").strip()
+        if not tunnel_id:
+            return {"ok": False, "error": "Tunnel ID is required"}
+        return self.cf.get_tunnel_config(tunnel_id)
+
+    def api_cf_tunnel_config_set(self, p):
+        tunnel_id = str(p.get("tunnel_id") or "").strip()
+        ingress = p.get("ingress")
+        if not tunnel_id or not isinstance(ingress, list):
+            return {"ok": False, "error": "tunnel_id and ingress list are required"}
+        return self.cf.update_tunnel_config(tunnel_id, ingress, warp_routing=bool(p.get("warp_routing", False)))
+
+    # ── Cloudflare Extended Platform Controls ───────────────────────────────
+    @staticmethod
+    def _require_cf_zone(p):
+        zone_id = str(p.get("zone_id") or "").strip()
+        if not zone_id:
+            return "", {"ok": False, "error": "zone_id is required"}
+        return zone_id, None
+
+    def api_cf_zone_create(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Domain name is required"}
+        return self.cf.create_zone(
+            name,
+            zone_type=str(p.get("zone_type") or "full"),
+            jump_start=bool(p.get("jump_start", True)),
+        )
+
+    def api_cf_zone_details(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.get_zone_details(zone_id)
+
+    def api_cf_zone_activation_check(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.zone_activation_check(zone_id)
+
+    def api_cf_zone_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.delete_zone(zone_id)
+
+    def api_cf_zone_settings(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.get_zone_settings_bundle(zone_id)
+
+    def api_cf_zone_setting_set(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        setting_id = str(p.get("setting_id") or "").strip()
+        if not setting_id:
+            return {"ok": False, "error": "setting_id is required"}
+        return self.cf.update_zone_setting(zone_id, setting_id, p.get("value"))
+
+    def api_cf_ssl_certs(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        univ = self.cf.get_universal_ssl(zone_id)
+        packs = self.cf.list_certificate_packs(zone_id)
+        if not univ.get("ok") and not packs.get("ok"):
+            return univ
+        return {
+            "ok": True,
+            "universal": univ.get("universal", {}) if univ.get("ok") else {},
+            "packs": packs.get("packs", []) if packs.get("ok") else [],
+            "packs_error": "" if packs.get("ok") else packs.get("error", ""),
+        }
+
+    def api_cf_ssl_universal_set(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.set_universal_ssl(zone_id, bool(p.get("enabled", True)))
+
+    def api_cf_analytics(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.get_zone_analytics(zone_id, days=int(p.get("days", 7) or 7))
+
+    def api_cf_ip_rules(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.list_ip_access_rules(zone_id, page=int(p.get("page", 1) or 1))
+
+    def api_cf_ip_rule_create(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        mode = str(p.get("mode") or "block").strip()
+        target = str(p.get("target") or "ip").strip()
+        value = str(p.get("value") or "").strip()
+        if not value:
+            return {"ok": False, "error": "Rule value (IP, range, or country) is required"}
+        return self.cf.create_ip_access_rule(zone_id, mode, target, value, notes=str(p.get("notes") or ""))
+
+    def api_cf_ip_rule_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        rule_id = str(p.get("rule_id") or "").strip()
+        if err:
+            return err
+        if not rule_id:
+            return {"ok": False, "error": "rule_id is required"}
+        return self.cf.delete_ip_access_rule(zone_id, rule_id)
+
+    def api_cf_waf_rules(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.get_waf_custom_rules(zone_id)
+
+    def api_cf_waf_rule_add(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        expr = str(p.get("expression") or "").strip()
+        if not expr:
+            return {"ok": False, "error": "WAF filter expression is required"}
+        return self.cf.add_waf_custom_rule(
+            zone_id,
+            description=str(p.get("description") or "Custom WAF Rule"),
+            expression=expr,
+            action=str(p.get("action") or "block"),
+            enabled=bool(p.get("enabled", True)),
+        )
+
+    def api_cf_waf_rule_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        rule_id = str(p.get("rule_id") or "").strip()
+        if err:
+            return err
+        if not rule_id:
+            return {"ok": False, "error": "rule_id is required"}
+        return self.cf.delete_waf_custom_rule(zone_id, rule_id)
+
+    def api_cf_bot_get(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.get_bot_management(zone_id)
+
+    def api_cf_bot_set(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.set_bot_management(zone_id, bool(p.get("fight_mode", True)))
+
+    def api_cf_page_rules(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.list_page_rules(zone_id)
+
+    def api_cf_page_rule_create(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        pattern = str(p.get("url_pattern") or "").strip()
+        actions = p.get("actions")
+        if not pattern or not isinstance(actions, list) or not actions:
+            return {"ok": False, "error": "url_pattern and at least one action are required"}
+        return self.cf.create_page_rule(
+            zone_id,
+            url_pattern=pattern,
+            actions=actions,
+            status=str(p.get("status") or "active"),
+            priority=int(p.get("priority", 1) or 1),
+        )
+
+    def api_cf_page_rule_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        rule_id = str(p.get("rule_id") or "").strip()
+        if err:
+            return err
+        if not rule_id:
+            return {"ok": False, "error": "rule_id is required"}
+        return self.cf.delete_page_rule(zone_id, rule_id)
+
+    def api_cf_r2_domain_get(self, p):
+        name = str(p.get("name") or "").strip()
+        return self.cf.get_r2_managed_domain(name) if name else {"ok": False, "error": "Bucket name is required"}
+
+    def api_cf_r2_domain_set(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Bucket name is required"}
+        return self.cf.set_r2_managed_domain(name, bool(p.get("enabled", True)))
+
+    def api_cf_r2_cors_get(self, p):
+        name = str(p.get("name") or "").strip()
+        return self.cf.get_r2_cors(name) if name else {"ok": False, "error": "Bucket name is required"}
+
+    def api_cf_r2_cors_set(self, p):
+        name = str(p.get("name") or "").strip()
+        rules = p.get("rules")
+        if not name or not isinstance(rules, list):
+            return {"ok": False, "error": "Bucket name and CORS rules list are required"}
+        return self.cf.set_r2_cors(name, rules)
+
+    def api_cf_workers(self, _p):
+        return self.cf.list_workers_scripts()
+
+    def api_cf_worker_delete(self, p):
+        name = str(p.get("name") or "").strip()
+        return self.cf.delete_worker_script(name) if name else {"ok": False, "error": "Worker script name is required"}
+
+    def api_cf_worker_routes(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        return err or self.cf.list_worker_routes(zone_id)
+
+    def api_cf_worker_route_create(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        pattern = str(p.get("pattern") or "").strip()
+        script = str(p.get("script") or "").strip()
+        if not pattern:
+            return {"ok": False, "error": "Route pattern is required"}
+        return self.cf.create_worker_route(zone_id, pattern, script)
+
+    def api_cf_worker_route_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        route_id = str(p.get("route_id") or "").strip()
+        if err:
+            return err
+        if not route_id:
+            return {"ok": False, "error": "route_id is required"}
+        return self.cf.delete_worker_route(zone_id, route_id)
+
+    def api_cf_kv_namespaces(self, p):
+        return self.cf.list_kv_namespaces(page=int(p.get("page", 1) or 1))
+
+    def api_cf_kv_namespace_create(self, p):
+        title = str(p.get("title") or "").strip()
+        return self.cf.create_kv_namespace(title) if title else {"ok": False, "error": "Namespace title is required"}
+
+    def api_cf_kv_namespace_delete(self, p):
+        nid = str(p.get("namespace_id") or "").strip()
+        return self.cf.delete_kv_namespace(nid) if nid else {"ok": False, "error": "namespace_id is required"}
+
+    def api_cf_kv_keys(self, p):
+        nid = str(p.get("namespace_id") or "").strip()
+        if not nid:
+            return {"ok": False, "error": "namespace_id is required"}
+        return self.cf.list_kv_keys(nid, prefix=str(p.get("prefix") or ""))
+
+    def api_cf_kv_get(self, p):
+        nid = str(p.get("namespace_id") or "").strip()
+        key = str(p.get("key") or "")
+        if not nid or not key:
+            return {"ok": False, "error": "namespace_id and key are required"}
+        return self.cf.get_kv_value(nid, key)
+
+    def api_cf_kv_put(self, p):
+        nid = str(p.get("namespace_id") or "").strip()
+        key = str(p.get("key") or "").strip()
+        value = str(p.get("value") if p.get("value") is not None else "")
+        if not nid or not key:
+            return {"ok": False, "error": "namespace_id and key are required"}
+        return self.cf.put_kv_value(nid, key, value)
+
+    def api_cf_kv_delete(self, p):
+        nid = str(p.get("namespace_id") or "").strip()
+        key = str(p.get("key") or "").strip()
+        if not nid or not key:
+            return {"ok": False, "error": "namespace_id and key are required"}
+        return self.cf.delete_kv_value(nid, key)
+
+    def api_cf_pages_projects(self, _p):
+        return self.cf.list_pages_projects()
+
+    def api_cf_pages_deployments(self, p):
+        proj = str(p.get("project") or "").strip()
+        return self.cf.list_pages_deployments(proj) if proj else {"ok": False, "error": "project is required"}
+
+    def api_cf_pages_deploy(self, p):
+        proj = str(p.get("project") or "").strip()
+        return self.cf.create_pages_deployment(proj) if proj else {"ok": False, "error": "project is required"}
+
+    def api_cf_pages_retry(self, p):
+        proj = str(p.get("project") or "").strip()
+        did = str(p.get("deployment_id") or "").strip()
+        if not proj or not did:
+            return {"ok": False, "error": "project and deployment_id are required"}
+        return self.cf.retry_pages_deployment(proj, did)
+
+    def api_cf_pages_rollback(self, p):
+        proj = str(p.get("project") or "").strip()
+        did = str(p.get("deployment_id") or "").strip()
+        if not proj or not did:
+            return {"ok": False, "error": "project and deployment_id are required"}
+        return self.cf.rollback_pages_deployment(proj, did)
+
+    def api_cf_d1_list(self, _p):
+        return self.cf.list_d1_databases()
+
+    def api_cf_d1_create(self, p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "Database name is required"}
+        return self.cf.create_d1_database(name, primary_location_hint=str(p.get("location") or ""))
+
+    def api_cf_d1_delete(self, p):
+        did = str(p.get("database_id") or "").strip()
+        return self.cf.delete_d1_database(did) if did else {"ok": False, "error": "database_id is required"}
+
+    def api_cf_d1_query(self, p):
+        did = str(p.get("database_id") or "").strip()
+        sql = str(p.get("sql") or "").strip()
+        if not did or not sql:
+            return {"ok": False, "error": "database_id and sql are required"}
+        return self.cf.query_d1_database(did, sql, params=p.get("params") if isinstance(p.get("params"), list) else None)
+
+    def api_cf_turnstile_list(self, _p):
+        return self.cf.list_turnstile_widgets()
+
+    def api_cf_turnstile_create(self, p):
+        name = str(p.get("name") or "").strip()
+        domains_raw = p.get("domains")
+        if isinstance(domains_raw, str):
+            domains = [d.strip() for d in domains_raw.split(",") if d.strip()]
+        elif isinstance(domains_raw, list):
+            domains = [str(d).strip() for d in domains_raw if str(d).strip()]
+        else:
+            domains = []
+        if not name or not domains:
+            return {"ok": False, "error": "Widget name and at least one domain are required"}
+        return self.cf.create_turnstile_widget(name, domains, mode=str(p.get("mode") or "managed"))
+
+    def api_cf_turnstile_delete(self, p):
+        skey = str(p.get("sitekey") or "").strip()
+        return self.cf.delete_turnstile_widget(skey) if skey else {"ok": False, "error": "sitekey is required"}
+
+    def api_cf_turnstile_apply_site(self, p):
+        site_name = str(p.get("site") or "").strip()
+        sitekey = str(p.get("sitekey") or "").strip()
+        secret = str(p.get("secret") or "").strip()
+        if not site_name or not sitekey:
+            return {"ok": False, "error": "site and sitekey are required"}
+        updates = {"TURNSTILE_SITE_KEY": sitekey}
+        if secret:
+            updates["TURNSTILE_SECRET_KEY"] = secret
+        return self._apply_site_env_updates(site_name, updates)
+
+    def api_cf_email_rules(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        st = self.cf.get_email_routing_status(zone_id)
+        rules = self.cf.list_email_routing_rules(zone_id)
+        if not rules.get("ok") and not st.get("ok"):
+            return rules
+        return {
+            "ok": True,
+            "routing": st.get("routing", {}) if st.get("ok") else {},
+            "rules": rules.get("rules", []) if rules.get("ok") else [],
+            "rules_error": "" if rules.get("ok") else rules.get("error", ""),
+        }
+
+    def api_cf_email_rule_create(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        if err:
+            return err
+        custom_addr = str(p.get("custom_address") or "").strip()
+        forward_to = str(p.get("forward_to") or "").strip()
+        if not custom_addr or not forward_to:
+            return {"ok": False, "error": "custom_address and forward_to are required"}
+        return self.cf.create_email_routing_rule(
+            zone_id,
+            name=str(p.get("name") or f"Forward {custom_addr}"),
+            custom_address=custom_addr,
+            forward_to=forward_to,
+            enabled=bool(p.get("enabled", True)),
+        )
+
+    def api_cf_email_rule_toggle(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        rule_id = str(p.get("rule_id") or "").strip()
+        custom_addr = str(p.get("custom_address") or "").strip()
+        forward_to = str(p.get("forward_to") or "").strip()
+        if err:
+            return err
+        if not rule_id or not custom_addr or not forward_to:
+            return {"ok": False, "error": "rule_id, custom_address, and forward_to are required"}
+        return self.cf.toggle_email_routing_rule(
+            zone_id,
+            rule_id=rule_id,
+            enabled=bool(p.get("enabled", True)),
+            name=str(p.get("name") or f"Forward {custom_addr}"),
+            custom_address=custom_addr,
+            forward_to=forward_to,
+        )
+
+    def api_cf_email_rule_delete(self, p):
+        zone_id, err = self._require_cf_zone(p)
+        rule_id = str(p.get("rule_id") or "").strip()
+        if err:
+            return err
+        if not rule_id:
+            return {"ok": False, "error": "rule_id is required"}
+        return self.cf.delete_email_routing_rule(zone_id, rule_id)
+
+    def api_cf_browser_open(self, p):
+        url = str(p.get("url") or "https://dash.cloudflare.com").strip()
+        if not re.match(r"^https?://", url):
+            url = "https://dash.cloudflare.com"
+        if hasattr(self.shell, "open_cf_browser"):
+            self.shell.open_cf_browser(url)
+            return {"ok": True, "embedded": True, "url": url}
+        osutil.open_path(url)
+        return {"ok": True, "embedded": False, "url": url}
+
+    def api_cf_browser_close(self, _p):
+        if hasattr(self.shell, "close_cf_browser"):
+            self.shell.close_cf_browser()
+        return {"ok": True}
+
+    def api_cf_browser_nav(self, p):
+        action = str(p.get("action") or "reload")
+        url = str(p.get("url") or "")
+        if hasattr(self.shell, "nav_cf_browser"):
+            self.shell.nav_cf_browser(action=action, url=url)
+            return {"ok": True}
+        return {"ok": False, "error": "Embedded browser not available"}
+
+    def api_cf_browser_status(self, _p):
+        if hasattr(self.shell, "get_cf_browser_status"):
+            return self.shell.get_cf_browser_status()
+        return {"ok": True, "supported": False, "embedded": False, "active": False, "url": ""}
 
     # ── GitHub Hub (Feature 16) ──────────────────────────────────
     def api_gh_status(self, _p):
@@ -2539,15 +2984,18 @@ cat "$KEY_FILE.pub"
         scopes = p.get("scopes") or []
         if not token:
             return {"ok": False, "error": "Token is required"}
-        ok = self.gh.save_credentials(
-            token=token,
-            username=username,
-            account_name=account_name,
-            avatar_url=avatar_url,
-            email=email,
-            scopes=scopes,
-            make_active=True,
-        )
+        try:
+            ok = self.gh.save_credentials(
+                token=token,
+                username=username,
+                account_name=account_name,
+                avatar_url=avatar_url,
+                email=email,
+                scopes=scopes,
+                make_active=True,
+            )
+        except VaultError as exc:
+            return {"ok": False, "error": str(exc)}
         return {"ok": ok, "status": self.gh.get_status()}
 
     def api_gh_disconnect(self, _p):
@@ -2746,4 +3194,411 @@ cat "$KEY_FILE.pub"
         if not owner or not repo or not title or not key:
             return {"ok": False, "error": "Owner, repo, title, and SSH key are required"}
         return self.gh.add_deploy_key(owner, repo, title, key, read_only=read_only)
+
+    # ── Extended GitHub Explorer, PR/Issue/CI Details & Embedded Web Browser ─
+
+    @staticmethod
+    def _gh_repo_parts(p: dict) -> tuple[str, str, dict | None]:
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        full = str(p.get("full_name") or "").strip()
+        if (not owner or not repo) and "/" in full:
+            owner, repo = full.split("/", 1)
+            owner, repo = owner.strip(), repo.strip()
+        if not owner or not repo:
+            return "", "", {"ok": False, "error": "Owner and repository are required"}
+        return owner, repo, None
+
+    def api_gh_repo_detail(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo(o, r)
+
+    def api_gh_tags(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_tags(o, r, page=int(p.get("page", 1)), per_page=int(p.get("per_page", 30)))
+
+    def api_gh_languages(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo_languages(o, r)
+
+    def api_gh_contents(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo_contents(o, r, path=str(p.get("path") or ""), ref=str(p.get("ref") or ""))
+
+    def api_gh_readme(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo_readme(
+            o, r, ref=str(p.get("ref") or ""), render_html=bool(p.get("render_html", True))
+        )
+
+    def api_gh_tree(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo_tree(
+            o, r, ref=str(p.get("ref") or "main"), recursive=bool(p.get("recursive", True))
+        )
+
+    def api_gh_markdown(self, p):
+        return self.gh.render_markdown(
+            str(p.get("text") or ""),
+            context_repo=str(p.get("context_repo") or ""),
+            mode=str(p.get("mode") or "gfm"),
+        )
+
+    def api_gh_file_save(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.update_or_create_file(
+            o, r,
+            path=str(p.get("path") or ""),
+            content=str(p.get("content") or ""),
+            message=str(p.get("message") or ""),
+            branch=str(p.get("branch") or ""),
+            sha=str(p.get("sha") or ""),
+        )
+
+    def api_gh_file_delete(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.delete_file(
+            o, r,
+            path=str(p.get("path") or ""),
+            message=str(p.get("message") or ""),
+            sha=str(p.get("sha") or ""),
+            branch=str(p.get("branch") or ""),
+        )
+
+    def api_gh_commits(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_commits(
+            o, r,
+            sha=str(p.get("sha") or ""),
+            path=str(p.get("path") or ""),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 30)),
+        )
+
+    def api_gh_commit_detail(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        sha = str(p.get("sha") or "").strip()
+        if not sha:
+            return {"ok": False, "error": "Commit SHA is required"}
+        return self.gh.get_commit_detail(o, r, sha)
+
+    def api_gh_compare(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        base = str(p.get("base") or "").strip()
+        head = str(p.get("head") or "").strip()
+        if not base or not head:
+            return {"ok": False, "error": "Base and head refs are required"}
+        return self.gh.compare_refs(o, r, base, head)
+
+    def api_gh_releases(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_releases(o, r, page=int(p.get("page", 1)), per_page=int(p.get("per_page", 20)))
+
+    def api_gh_create_release(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        tag = str(p.get("tag_name") or "").strip()
+        if not tag:
+            return {"ok": False, "error": "Tag name is required"}
+        return self.gh.create_release(
+            o, r, tag,
+            name=str(p.get("name") or ""),
+            body=str(p.get("body") or ""),
+            draft=bool(p.get("draft", False)),
+            prerelease=bool(p.get("prerelease", False)),
+            target_commitish=str(p.get("target_commitish") or ""),
+        )
+
+    def api_gh_delete_release(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        rid = int(p.get("release_id", 0))
+        if not rid:
+            return {"ok": False, "error": "release_id is required"}
+        return self.gh.delete_release(o, r, rid)
+
+    def api_gh_contributors(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_contributors(o, r, per_page=int(p.get("per_page", 30)))
+
+    def api_gh_star_status(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.is_repo_starred(o, r)
+
+    def api_gh_star_toggle(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        starred = bool(p.get("starred", False))
+        return self.gh.unstar_repo(o, r) if starred else self.gh.star_repo(o, r)
+
+    def api_gh_fork(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.fork_repo(o, r, organization=str(p.get("organization") or ""))
+
+    def api_gh_repo_update(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.update_repo_settings(o, r, p.get("updates") or {})
+
+    def api_gh_webhooks(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_repo_webhooks(o, r)
+
+    def api_gh_webhook_create(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        url = str(p.get("url") or "").strip()
+        if not url:
+            return {"ok": False, "error": "Webhook payload URL is required"}
+        return self.gh.create_repo_webhook(
+            o, r, url,
+            events=p.get("events") or ["push"],
+            secret=str(p.get("secret") or ""),
+            active=bool(p.get("active", True)),
+        )
+
+    def api_gh_webhook_delete(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        hid = int(p.get("hook_id", 0))
+        if not hid:
+            return {"ok": False, "error": "hook_id is required"}
+        return self.gh.delete_repo_webhook(o, r, hid)
+
+    def api_gh_collaborators(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_collaborators(o, r)
+
+    def api_gh_deploy_keys(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_deploy_keys(o, r)
+
+    def api_gh_delete_deploy_key(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        kid = int(p.get("key_id", 0))
+        if not kid:
+            return {"ok": False, "error": "key_id is required"}
+        return self.gh.delete_deploy_key(o, r, kid)
+
+    def api_gh_security_alerts(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_dependabot_alerts(o, r, state=str(p.get("state") or "open"))
+
+    def api_gh_pull_detail(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_pull_detail(o, r, int(p.get("pull_number", 0)))
+
+    def api_gh_pull_commits(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_pull_commits(o, r, int(p.get("pull_number", 0)), page=int(p.get("page", 1)))
+
+    def api_gh_pull_files(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_pull_files(o, r, int(p.get("pull_number", 0)), page=int(p.get("page", 1)))
+
+    def api_gh_pull_reviews(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_pull_reviews(o, r, int(p.get("pull_number", 0)))
+
+    def api_gh_pull_review_create(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.create_pull_review(
+            o, r, int(p.get("pull_number", 0)),
+            event=str(p.get("event") or "COMMENT"),
+            body=str(p.get("body") or ""),
+            comments=p.get("comments"),
+        )
+
+    def api_gh_pull_update_branch(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.update_pull_branch(
+            o, r, int(p.get("pull_number", 0)), expected_head_sha=str(p.get("expected_head_sha") or "")
+        )
+
+    def api_gh_check_runs(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        if err:
+            return err
+        ref = str(p.get("ref") or "").strip()
+        if not ref:
+            return {"ok": False, "error": "Commit ref is required"}
+        return self.gh.list_check_runs(o, r, ref)
+
+    def api_gh_issue_detail(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_issue_detail(o, r, int(p.get("issue_number", 0)))
+
+    def api_gh_issue_comments(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_issue_comments(o, r, int(p.get("issue_number", 0)), page=int(p.get("page", 1)))
+
+    def api_gh_issue_comment_create(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.create_issue_comment(o, r, int(p.get("issue_number", 0)), str(p.get("body") or ""))
+
+    def api_gh_issue_update(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.update_issue(
+            o, r, int(p.get("issue_number", 0)),
+            title=p.get("title"),
+            body=p.get("body"),
+            state=p.get("state"),
+            state_reason=p.get("state_reason"),
+            labels=p.get("labels"),
+            assignees=p.get("assignees"),
+        )
+
+    def api_gh_labels(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_repo_labels(o, r)
+
+    def api_gh_workflows(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_workflows(o, r)
+
+    def api_gh_workflow_jobs(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_workflow_jobs(o, r, int(p.get("run_id", 0)))
+
+    def api_gh_job_logs(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_job_logs(o, r, int(p.get("job_id", 0)))
+
+    def api_gh_workflow_rerun(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.rerun_workflow(o, r, int(p.get("run_id", 0)), failed_only=bool(p.get("failed_only", False)))
+
+    def api_gh_workflow_cancel(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.cancel_workflow_run(o, r, int(p.get("run_id", 0)))
+
+    def api_gh_run_artifacts(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.list_run_artifacts(o, r, int(p.get("run_id", 0)))
+
+    def api_gh_notifications(self, p):
+        return self.gh.list_notifications(
+            all_notifs=bool(p.get("all", False)),
+            participating=bool(p.get("participating", False)),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 30)),
+        )
+
+    def api_gh_notification_read(self, p):
+        tid = str(p.get("thread_id") or "").strip()
+        if not tid:
+            return {"ok": False, "error": "thread_id is required"}
+        return self.gh.mark_notification_read(tid)
+
+    def api_gh_notifications_read_all(self, _p):
+        return self.gh.mark_all_notifications_read()
+
+    def api_gh_orgs(self, _p):
+        return self.gh.list_orgs()
+
+    def api_gh_org_repos(self, p):
+        org = str(p.get("org") or "").strip()
+        if not org:
+            return {"ok": False, "error": "Organization login is required"}
+        return self.gh.list_org_repos(
+            org,
+            repo_type=str(p.get("type") or "all"),
+            sort=str(p.get("sort") or "updated"),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 30)),
+        )
+
+    def api_gh_org_members(self, p):
+        org = str(p.get("org") or "").strip()
+        if not org:
+            return {"ok": False, "error": "Organization login is required"}
+        return self.gh.list_org_members(org, page=int(p.get("page", 1)))
+
+    def api_gh_search(self, p):
+        return self.gh.search_github(
+            kind=str(p.get("kind") or "repositories"),
+            q=str(p.get("q") or ""),
+            sort=str(p.get("sort") or ""),
+            order=str(p.get("order") or "desc"),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 25)),
+        )
+
+    def api_gh_gists(self, p):
+        return self.gh.list_gists(page=int(p.get("page", 1)), per_page=int(p.get("per_page", 30)))
+
+    def api_gh_gist_detail(self, p):
+        gid = str(p.get("gist_id") or "").strip()
+        if not gid:
+            return {"ok": False, "error": "gist_id is required"}
+        return self.gh.get_gist(gid)
+
+    def api_gh_gist_create(self, p):
+        return self.gh.create_gist(
+            files=p.get("files") or {},
+            description=str(p.get("description") or ""),
+            public=bool(p.get("public", False)),
+        )
+
+    def api_gh_gist_update(self, p):
+        gid = str(p.get("gist_id") or "").strip()
+        if not gid:
+            return {"ok": False, "error": "gist_id is required"}
+        return self.gh.update_gist(gid, files=p.get("files"), description=p.get("description"))
+
+    def api_gh_profile(self, p):
+        return self.gh.get_user_profile(str(p.get("username") or ""))
+
+    def api_gh_starred(self, p):
+        return self.gh.list_starred_repos(
+            username=str(p.get("username") or ""),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 30)),
+        )
+
+    def api_gh_events(self, p):
+        return self.gh.list_user_events(
+            username=str(p.get("username") or ""),
+            received=bool(p.get("received", True)),
+            page=int(p.get("page", 1)),
+            per_page=int(p.get("per_page", 30)),
+        )
+
+    def api_gh_browser_open(self, p):
+        url = str(p.get("url") or "https://github.com").strip()
+        if not re.match(r"^https?://", url):
+            url = "https://github.com"
+        if hasattr(self.shell, "open_github_browser"):
+            self.shell.open_github_browser(url)
+            return {"ok": True, "embedded": True, "url": url}
+        osutil.open_path(url)
+        return {"ok": True, "embedded": False, "url": url}
+
+    def api_gh_browser_close(self, _p):
+        if hasattr(self.shell, "close_github_browser"):
+            self.shell.close_github_browser()
+        return {"ok": True}
+
+    def api_gh_browser_nav(self, p):
+        action = str(p.get("action") or "reload")
+        url = str(p.get("url") or "")
+        if hasattr(self.shell, "nav_github_browser"):
+            self.shell.nav_github_browser(action=action, url=url)
+            return {"ok": True}
+        return {"ok": False, "error": "Embedded browser not available"}
+
+    def api_gh_browser_status(self, _p):
+        if hasattr(self.shell, "get_github_browser_status"):
+            return self.shell.get_github_browser_status()
+        return {"ok": True, "supported": False, "embedded": False, "active": False, "url": "", "repo": ""}
 

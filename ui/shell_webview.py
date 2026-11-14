@@ -33,11 +33,104 @@ class Bridge:
 class WebviewShell:
     has_tray = False
 
-    def __init__(self, start_hidden=False):
+    def __init__(self, start_hidden=False, initial_route=""):
         self.start_hidden = start_hidden
+        self.initial_route = initial_route or ""
         self.window = None
+        self._web_windows = {}
+        self._web_urls = {"github": "https://github.com", "cloudflare": "https://dash.cloudflare.com"}
         self.ready = threading.Event()
         self.backend = Backend(self)
+
+    def _open_web_window(self, key: str, title: str, url: str, default_url: str, bg: str = "#0d1117"):
+        target = (url or default_url).strip()
+        if not target.startswith(("http://", "https://")):
+            target = default_url
+        self._web_urls[key] = target
+        try:
+            existing = self._web_windows.get(key)
+            if existing is not None:
+                try:
+                    existing.load_url(target)
+                    return {"ok": True}
+                except Exception:
+                    self._web_windows.pop(key, None)
+            win = webview.create_window(
+                title,
+                url=target,
+                width=1240,
+                height=780,
+                min_size=(860, 560),
+                background_color=bg,
+            )
+            self._web_windows[key] = win
+
+            def _on_closed():
+                self._web_windows.pop(key, None)
+
+            win.events.closed += _on_closed
+            return {"ok": True}
+        except Exception:
+            osutil.open_path(target)
+            return {"ok": True, "external": True}
+
+    def _close_web_window(self, key: str):
+        win = self._web_windows.pop(key, None)
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _nav_web_window(self, key: str, action: str = "reload", url: str = ""):
+        win = self._web_windows.get(key)
+        if win is None:
+            return
+        try:
+            if action in ("load", "goto") and url.startswith(("http://", "https://")):
+                win.load_url(url)
+                self._web_urls[key] = url
+            elif action == "reload" and hasattr(win, "evaluate_js"):
+                win.evaluate_js("location.reload()")
+        except Exception:
+            pass
+
+    def open_github_browser(self, url="https://github.com"):
+        return self._open_web_window("github", "GitHub — Laravel Dev", url, "https://github.com", "#0d1117")
+
+    def close_github_browser(self):
+        self._close_web_window("github")
+
+    def nav_github_browser(self, action="reload", url=""):
+        self._nav_web_window("github", action=action, url=url)
+
+    def get_github_browser_status(self):
+        return {
+            "ok": True,
+            "supported": True,
+            "embedded": False,
+            "active": "github" in self._web_windows,
+            "url": self._web_urls.get("github", "https://github.com"),
+            "repo": "",
+        }
+
+    def open_cf_browser(self, url="https://dash.cloudflare.com"):
+        return self._open_web_window("cloudflare", "Cloudflare — Laravel Dev", url, "https://dash.cloudflare.com", "#0f172a")
+
+    def close_cf_browser(self):
+        self._close_web_window("cloudflare")
+
+    def nav_cf_browser(self, action="reload", url=""):
+        self._nav_web_window("cloudflare", action=action, url=url)
+
+    def get_cf_browser_status(self):
+        return {
+            "ok": True,
+            "supported": True,
+            "embedded": False,
+            "active": "cloudflare" in self._web_windows,
+            "url": self._web_urls.get("cloudflare", "https://dash.cloudflare.com"),
+        }
 
     # shell interface used by Backend
     def post(self, fn, *args):
@@ -73,8 +166,11 @@ class WebviewShell:
         threading.Thread(target=ask, daemon=True).start()
 
     def run(self):
+        base_url = (UI_DIR / "web" / "index.html").as_uri()
+        if self.initial_route:
+            base_url = f"{base_url}#{self.initial_route}"
         self.window = webview.create_window(
-            "Laravel Dev", url=(UI_DIR / "web" / "index.html").as_uri(), js_api=Bridge(self),
+            "Laravel Dev", url=base_url, js_api=Bridge(self),
             # No tray icon here, so a hidden window could never be shown again: ignore --hidden.
             width=1240, height=780, min_size=(860, 560), background_color="#f6f6f7",
         )
@@ -84,5 +180,5 @@ class WebviewShell:
         return 0
 
 
-def run(start_hidden=False):
-    return WebviewShell(start_hidden=start_hidden).run()
+def run(start_hidden=False, initial_route=""):
+    return WebviewShell(start_hidden=start_hidden, initial_route=initial_route).run()

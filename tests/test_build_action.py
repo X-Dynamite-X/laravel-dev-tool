@@ -312,6 +312,20 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("Test Coverage (Xdebug) · my-cool-site", task_cov["title"])
         self.assertEqual(task_cov["steps"][0][1], [str(sites.CLI), "coverage", "my-cool-site", "artisan", "test", "--filter=UserTest"])
 
+    def test_nginx_xdebug_pool_routing_templates(self):
+        repo = Path(__file__).resolve().parent.parent
+        tpl = (repo / "config" / "nginx-template.conf").read_text()
+        park_tpl = (repo / "config" / "nginx-park-template.conf").read_text()
+        nginx_mgr = (repo / "core" / "NginxManager.sh").read_text()
+        php_mgr = (repo / "core" / "PHPManager.sh").read_text()
+
+        self.assertIn("fastcgi_pass PHP_FPM_TARGET;", tpl)
+        self.assertIn("fastcgi_pass PHP_FPM_TARGET;", park_tpl)
+        self.assertIn("nginx_php_fpm_target()", nginx_mgr)
+        self.assertIn("laravel_dev_xdebug", nginx_mgr)
+        self.assertIn("php_fpm_debug_pool_enabled", php_mgr)
+        self.assertIn("ensure_nginx_perf_logging", php_mgr)
+
 
 if __name__ == "__main__":
     unittest.main()

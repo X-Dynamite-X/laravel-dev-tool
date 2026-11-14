@@ -17,19 +17,34 @@ const Database = (() => {
     tree: {},          // conn id -> {open, loading, error, version, databases, dbs: {name: {open, loading, tables, error}}}
     filter: "",
     showSystem: false,
+    sideCollapsed: false,
     tabs: [],
     active: null,
     recent: [],        // tab ids, most recent first
     servers: [],
+    sshEnv: null,
   };
   let seq = 0;
   let menuEl = null;
 
   const view = () => $("#view-database");
   const conn = (id) => S.conns.find((c) => c.id === id);
-  const tab = () => S.tabs.find((t) => t.id === S.active);
+  const tab = () => S.tabs.find((x) => x.id === S.active);
   const inDb = (el) => el.closest("#view-database");
   const q = (driver, name) => driver === "mysql" || driver === "mariadb" ? "`" + name.replace(/`/g, "``") + "`" : `"${name.replace(/"/g, '""')}"`;
+
+  function tunnelBadge(c) {
+    if (!c || c.driver === "sqlite" || !(c.use_ssh || c.ssh_host || c.server)) {
+      return `<span class="dbm-tunnel-badge">${esc(t("db_local_conn"))}</span>`;
+    }
+    if (c.ssh_mode === "server" || (c.server && !c.ssh_host)) {
+      return `<span class="dbm-tunnel-badge auto">${icon("cloud")} ${esc(t("db_tunnel_server"))}</span>`;
+    }
+    const mode = (c.ssh_auth || "auto").toLowerCase();
+    if (mode === "key") return `<span class="dbm-tunnel-badge key">${icon("key")} ${esc(t("db_tunnel_key"))}</span>`;
+    if (mode === "auto") return `<span class="dbm-tunnel-badge auto">${icon("key")} ${esc(t("db_tunnel_auto"))}</span>`;
+    return `<span class="dbm-tunnel-badge">${icon("lock")} ${esc(t("db_tunnel_pass"))}</span>`;
+  }
 
   function fmtNum(n) {
     if (n === null || n === undefined) return "";
@@ -100,16 +115,17 @@ const Database = (() => {
     if (!root) return;
     if (!$(".dbm", root)) {
       root.innerHTML = `
-        <div class="dbm">
+        <div class="dbm ${S.sideCollapsed ? "side-collapsed" : ""}">
           <aside class="dbm-side">
             <div class="dbm-side-head">
-              <b>Connections</b>
+              <b>${esc(t("db_connections"))}</b>
               <span class="spacer"></span>
-              <button class="btn ghost icon-btn sm" data-db="open-diff" title="Compare Schemas (Schema Diff)">${icon("layers")}</button>
-              <button class="btn ghost icon-btn sm" data-db="refresh-conns" title="Refresh">${icon("refresh")}</button>
-              <button class="btn ghost icon-btn sm" data-db="new-conn" title="New connection">${icon("plus")}</button>
+              <button class="btn ghost icon-btn sm" data-db="open-diff" title="Schema Diff">${icon("layers")}</button>
+              <button class="btn ghost icon-btn sm" data-db="refresh-conns" title="${esc(t("db_refresh"))}">${icon("refresh")}</button>
+              <button class="btn ghost icon-btn sm" data-db="new-conn" title="${esc(t("db_add_conn"))}">${icon("plus")}</button>
+              <button class="btn ghost icon-btn sm" data-db="toggle-side" title="${esc(t("db_sidebar_toggle"))}">${icon("sidebar")}</button>
             </div>
-            <div class="search sm dbm-filter">${icon("search")}<input data-db-filter placeholder="Filter tables" autocomplete="off" spellcheck="false"></div>
+            <div class="search sm dbm-filter">${icon("search")}<input data-db-filter placeholder="${esc(t("db_search_tree"))}" value="${esc(S.filter)}" autocomplete="off" spellcheck="false"></div>
             <div class="dbm-tree" id="dbm-tree"></div>
           </aside>
           <section class="dbm-main">
@@ -117,6 +133,8 @@ const Database = (() => {
             <div class="dbm-content" id="dbm-content"></div>
           </section>
         </div>`;
+    } else {
+      $(".dbm", root).classList.toggle("side-collapsed", Boolean(S.sideCollapsed));
     }
     renderTree();
     renderTabs();
@@ -133,11 +151,11 @@ const Database = (() => {
     const filter = S.filter.trim().toLowerCase();
     const groups = [
       ["Projects", S.conns.filter((c) => c.source === "site")],
-      ["Connections", S.conns.filter((c) => c.source === "local" || c.source === "saved")],
-      ["Servers", S.conns.filter((c) => c.source === "server")],
+      [t("db_connections"), S.conns.filter((c) => c.source === "local" || c.source === "saved")],
+      [t("servers"), S.conns.filter((c) => c.source === "server")],
     ].filter(([, list]) => list.length);
     if (!groups.length) {
-      el.innerHTML = `<div class="dbm-hint">No connections yet.<br><button class="btn sm primary" data-db="new-conn">${icon("plus")}New connection</button></div>`;
+      el.innerHTML = `<div class="dbm-hint">${esc(t("db_no_match"))}<br><button class="btn sm primary" data-db="new-conn">${icon("plus")}${esc(t("db_add_conn"))}</button></div>`;
       return;
     }
     el.innerHTML = groups.map(([label, list]) => `
@@ -149,18 +167,18 @@ const Database = (() => {
     const node = S.tree[c.id] || {};
     const open = node.open;
     const isSsh = Boolean(c.use_ssh || c.ssh_host || c.server);
+    const sshTag = isSsh ? (c.ssh_mode === "server" ? "SSH Server" : (c.ssh_auth === "key" ? "SSH Key" : "SSH")) : "";
     const sub = c.driver === "sqlite"
       ? (c.file || "").split(/[\\/]/).pop()
-      : `${isSsh ? "SSH · " : ""}${c.server_name ? `${c.server_name} · ` : ""}${c.database || c.host || ""}`;
+      : `${sshTag ? `${sshTag} · ` : ""}${c.server_name ? `${c.server_name} · ` : ""}${c.database || c.host || ""}`;
     let children = "";
     if (open) {
-      if (node.loading) children = `<div class="dbm-node dim" style="--depth:1"><span class="spin-dot"></span>Connecting…</div>`;
+      if (node.loading) children = `<div class="dbm-node dim" style="--depth:1"><span class="spin-dot"></span>${esc(t("db_loading"))}</div>`;
       else if (node.error) children = `<div class="dbm-node error" style="--depth:1" title="${esc(node.error)}">${icon("alert")}<span class="label">${esc(node.error)}</span></div>`;
       else {
-        // A project's connection shows just the project's database until asked for the rest.
         const focused = c.source !== "saved" && c.source !== "local" && node.default && !node.showAll;
         const dbs = (node.databases || []).filter((d) => focused ? d.name === node.default : S.showSystem || !d.system || d.name === node.default);
-        children = dbs.map((d) => dbNode(c, d, filter)).join("") || `<div class="dbm-node dim" style="--depth:1">No databases</div>`;
+        children = dbs.map((d) => dbNode(c, d, filter)).join("") || `<div class="dbm-node dim" style="--depth:1">${esc(t("db_no_match"))}</div>`;
         const hidden = (node.databases || []).length - dbs.length;
         if (hidden > 0) children += focused
           ? `<div class="dbm-node dim link" style="--depth:1" data-db="show-all" data-conn="${esc(c.id)}">Show ${hidden} other database${hidden > 1 ? "s" : ""} on this server</div>`
@@ -174,7 +192,7 @@ const Database = (() => {
         <span class="drv" style="--c:${c.color || DRIVER_COLORS[c.driver] || "#888"}" title="${esc(DRIVERS[c.driver] || c.driver)}">${esc((DRIVERS[c.driver] || "?").slice(0, 2))}</span>
         <span class="label"><b>${esc(c.name)}</b><small>${esc(sub)}</small></span>
         ${isSsh ? `<span title="SSH Tunneled Connection" style="color:var(--muted);display:grid;place-items:center;">${icon("cloud")}</span>` : ""}
-        <span class="dot ${c.open ? "on" : "off"}" title="${c.open ? "Connected" : "Not connected"}"></span>
+        <span class="dot ${c.open ? "on" : "off"}" title="${esc(c.open ? t("db_connected") : "")}"></span>
         <button class="btn ghost icon-btn xs node-more" data-menu="conn" title="More">⋯</button>
       </div>${children}`;
   }
@@ -183,97 +201,112 @@ const Database = (() => {
     const dbn = S.tree[c.id].dbs[d.name] || {};
     let children = "";
     if (dbn.open) {
-      if (dbn.loading) children = `<div class="dbm-node dim" style="--depth:2"><span class="spin-dot"></span>Loading…</div>`;
+      if (dbn.loading) children = `<div class="dbm-node dim" style="--depth:2"><span class="spin-dot"></span>${esc(t("db_loading"))}</div>`;
       else if (dbn.error) children = `<div class="dbm-node error" style="--depth:2" title="${esc(dbn.error)}">${icon("alert")}<span class="label">${esc(dbn.error)}</span></div>`;
       else {
-        const tables = (dbn.tables || []).filter((t) => !filter || t.name.toLowerCase().includes(filter));
-        children = tables.map((t) => `
-          <div class="dbm-node table ${isActiveTable(c.id, d.name, t.name) ? "active" : ""}" style="--depth:2" data-node="table" data-conn="${esc(c.id)}" data-dbname="${esc(d.name)}" data-table="${esc(t.name)}" title="${esc(t.name)}${t.comment ? ` — ${esc(t.comment)}` : ""}">
-            ${icon(t.view ? "eye" : "grid")}<span class="label">${esc(t.name)}</span>
-            <span class="count">${fmtNum(t.rows)}</span>
-          </div>`).join("") || `<div class="dbm-node dim" style="--depth:2">${filter ? "No match" : "No tables"}</div>`;
+        const tables = (dbn.tables || []).filter((tb) => !filter || tb.name.toLowerCase().includes(filter));
+        children = tables.map((tb) => `
+          <div class="dbm-node table ${isActiveTable(c.id, d.name, tb.name) ? "active" : ""}" style="--depth:2" data-node="table" data-conn="${esc(c.id)}" data-dbname="${esc(d.name)}" data-table="${esc(tb.name)}" title="${esc(tb.name)}${tb.comment ? ` — ${esc(tb.comment)}` : ""}">
+            ${icon(tb.view ? "eye" : "grid")}<span class="label">${esc(tb.name)}</span>
+            <span class="count">${fmtNum(tb.rows)}</span>
+          </div>`).join("") || `<div class="dbm-node dim" style="--depth:2">${esc(t("db_no_match"))}</div>`;
       }
     }
     return `
       <div class="dbm-node db ${dbn.open ? "open" : ""} ${d.system ? "system" : ""}" style="--depth:1" data-node="db" data-conn="${esc(c.id)}" data-dbname="${esc(d.name)}">
         <span class="chev">${icon("back", "flip-down")}</span>${icon("database")}
         <span class="label">${esc(d.name)}</span>
-        <button class="btn ghost icon-btn xs node-more" data-db="open-hologram" data-conn="${esc(c.id)}" data-dbname="${esc(d.name)}" title="Hologram (ERD)">${icon("layers")}</button>
-        <button class="btn ghost icon-btn xs node-more" data-db="query-here" title="New query">${icon("terminal")}</button>
+        <button class="btn ghost icon-btn xs node-more" data-db="open-hologram" data-conn="${esc(c.id)}" data-dbname="${esc(d.name)}" title="${esc(t("holo_title"))}">${icon("layers")}</button>
+        <button class="btn ghost icon-btn xs node-more" data-db="query-here" title="${esc(t("db_new_query"))}">${icon("terminal")}</button>
         <button class="btn ghost icon-btn xs node-more" data-menu="db" title="More">⋯</button>
       </div>${children}`;
   }
 
-  const isActiveTable = (c, d, t) => { const a = tab(); return a && a.kind === "table" && a.conn === c && a.db === d && a.table === t; };
+  const isActiveTable = (c, d, tbl) => { const a = tab(); return a && a.kind === "table" && a.conn === c && a.db === d && a.table === tbl; };
 
   function renderTabs() {
     const el = $("#dbm-tabs");
     if (!el) return;
-    el.innerHTML = S.tabs.map((t) => {
-      const dirty = t.kind === "table" && pendingCount(t);
-      const label = t.kind === "query" ? t.title : t.kind === "hologram" ? `Hologram · ${t.db}` : t.kind === "diff" ? `Diff · ${t.srcDb || "Source"} ➔ ${t.tgtDb || "Target"}` : t.kind === "db" ? t.db : t.table;
-      const ico = t.kind === "query" ? "terminal" : t.kind === "hologram" ? "layers" : t.kind === "diff" ? "layers" : t.kind === "db" ? "database" : "grid";
-      return `<button class="dbm-tab ${t.id === S.active ? "active" : ""}" data-tab-id="${t.id}" title="${esc(conn(t.conn)?.name || "")} · ${esc(t.db)}${t.table ? ` · ${esc(t.table)}` : ""}">
+    const reopenBtn = S.sideCollapsed
+      ? `<button class="dbm-side-reopen" data-db="toggle-side" title="${esc(t("db_sidebar_show"))}">${icon("sidebar")}</button>`
+      : "";
+    el.innerHTML = reopenBtn + S.tabs.map((item) => {
+      const dirty = item.kind === "table" && pendingCount(item);
+      const label = item.kind === "query" ? item.title : item.kind === "hologram" ? `ERD · ${item.db}` : item.kind === "diff" ? `Diff · ${item.srcDb || "Source"} ➔ ${item.tgtDb || "Target"}` : item.kind === "db" ? item.db : item.table;
+      const ico = item.kind === "query" ? "terminal" : item.kind === "hologram" ? "layers" : item.kind === "diff" ? "layers" : item.kind === "db" ? "database" : "grid";
+      return `<button class="dbm-tab ${item.id === S.active ? "active" : ""}" data-tab-id="${item.id}" title="${esc(conn(item.conn)?.name || "")} · ${esc(item.db)}${item.table ? ` · ${esc(item.table)}` : ""}">
         ${icon(ico)}<span>${esc(label)}</span>${dirty ? `<span class="dirty-dot"></span>` : ""}
-        <span class="x" data-close-tab="${t.id}">${icon("x")}</span></button>`;
-    }).join("") + (S.tabs.length ? `<button class="dbm-tab add" data-db="new-query" title="New query (Ctrl+T)">${icon("plus")}</button>` : "");
+        <span class="x" data-close-tab="${item.id}">${icon("x")}</span></button>`;
+    }).join("") + (S.tabs.length ? `<button class="dbm-tab add" data-db="new-query" title="${esc(t("db_new_query"))} (Ctrl+T)">${icon("plus")}</button>` : "");
   }
 
   function renderMain() {
     const el = $("#dbm-content");
     if (!el) return;
-    const t = tab();
-    if (!t) return (el.innerHTML = welcome());
-    // Re-rendering replaces the grid: keep its scroll position when it is the same tab.
+    const curTab = tab();
+    if (!curTab) return (el.innerHTML = welcome());
     const grid = $(".dbm-grid-wrap", el);
-    const key = t.id + (t.sub || "");
+    const key = curTab.id + (curTab.sub || "");
     const scroll = grid && el.dataset.tab === key ? [grid.scrollTop, grid.scrollLeft] : null;
     el.dataset.tab = key;
-    if (t.kind === "db") el.innerHTML = dbTab(t);
-    if (t.kind === "table") el.innerHTML = tableTab(t);
-    if (t.kind === "hologram") {
-      el.innerHTML = hologramTab(t);
-      bindHologramEvents(t, el);
+    if (curTab.kind === "db") el.innerHTML = dbTab(curTab);
+    if (curTab.kind === "table") el.innerHTML = tableTab(curTab);
+    if (curTab.kind === "hologram") {
+      el.innerHTML = hologramTab(curTab);
+      bindHologramEvents(curTab, el);
     }
-    if (t.kind === "diff") {
-      el.innerHTML = diffTab(t);
-      bindDiffEvents(t, el);
+    if (curTab.kind === "diff") {
+      el.innerHTML = diffTab(curTab);
+      bindDiffEvents(curTab, el);
     }
-    if (scroll && t.kind !== "query" && t.kind !== "hologram" && t.kind !== "diff") {
+    if (scroll && curTab.kind !== "query" && curTab.kind !== "hologram" && curTab.kind !== "diff") {
       const next = $(".dbm-grid-wrap", el);
       if (next) [next.scrollTop, next.scrollLeft] = scroll;
     }
-    if (t.kind === "query") {
+    if (curTab.kind === "query") {
       const editor = $(".sql-editor", el);
-      if (editor && editor.dataset.tab === t.id) {
-        $("#dbm-query-results").innerHTML = queryResults(t);
-        $("#dbm-query-bar").innerHTML = queryBar(t);
+      if (editor && editor.dataset.tab === curTab.id) {
+        $("#dbm-query-results").innerHTML = queryResults(curTab);
+        $("#dbm-query-bar").innerHTML = queryBar(curTab);
         return;
       }
-      el.innerHTML = queryTab(t);
+      el.innerHTML = queryTab(curTab);
       const area = $(".sql-editor", el);
-      area.value = t.sql;
+      area.value = curTab.sql;
       area.focus();
     }
   }
 
   function welcome() {
-    const projects = S.conns.filter((c) => c.source === "site");
+    const cards = S.conns.slice(0, 8);
     return `
       <div class="dbm-welcome">
         <div class="empty-icon">${icon("database")}</div>
-        <h2>Databases</h2>
-        <p class="muted">Browse and edit MySQL, MariaDB, PostgreSQL and SQLite — your projects' databases are already here, read from their <code>.env</code>. Server databases open through SSH.</p>
+        <h2>${esc(t("db_welcome_title"))}</h2>
+        <p class="muted">${esc(t("db_welcome_sub"))}</p>
         <div class="btn-row" style="justify-content:center">
-          <button class="btn primary" data-db="new-conn">${icon("plus")}New connection</button>
-          ${S.conns.length ? `<button class="btn" data-db="new-query">${icon("terminal")}New query</button>` : ""}
+          <button class="btn primary" data-db="new-conn">${icon("plus")}${esc(t("db_add_conn"))}</button>
+          ${S.conns.length ? `<button class="btn" data-db="new-query">${icon("terminal")}${esc(t("db_new_query"))}</button>` : ""}
           ${S.conns.length ? `<button class="btn" data-db="open-diff">${icon("layers")}Schema Diff</button>` : ""}
         </div>
-        ${projects.length ? `<div class="dbm-cards">${projects.map((c) => `
-          <button class="dbm-card" data-open-conn="${esc(c.id)}">
-            <span class="drv" style="--c:${DRIVER_COLORS[c.driver]}">${esc(DRIVERS[c.driver].slice(0, 2))}</span>
-            <span><b>${esc(c.name)}</b><small>${esc(c.database || (c.file || "").split(/[\\/]/).pop())}</small></span>
-          </button>`).join("")}</div>` : ""}
+        ${cards.length ? `<div class="dbm-welcome-cards-grid">${cards.map((c) => {
+          const dbName = c.database || (c.file || "").split(/[\\/]/).pop() || (c.driver === "sqlite" ? "main" : "");
+          return `
+            <div class="dbm-card-rich" data-open-conn="${esc(c.id)}" style="cursor:pointer;">
+              <div class="dbm-card-top">
+                <span class="drv" style="--c:${c.color || DRIVER_COLORS[c.driver] || "#888"}">${esc((DRIVERS[c.driver] || "?").slice(0, 2))}</span>
+                <span class="dbm-card-meta"><b>${esc(c.name)}</b><small>${esc(dbName || c.host || "")}</small></span>
+                ${tunnelBadge(c)}
+              </div>
+              <div class="dbm-card-foot">
+                <span class="muted" style="font-size:11px;">${esc(DRIVERS[c.driver] || c.driver)}</span>
+                <span class="btn-row" style="gap:4px;">
+                  ${dbName ? `<button type="button" class="btn ghost xs" data-db="open-hologram" data-conn="${esc(c.id)}" data-dbname="${esc(dbName)}" title="${esc(t("holo_title"))}">${icon("layers")} ERD</button>` : ""}
+                  <button type="button" class="btn ghost xs" data-db="query-here" data-conn="${esc(c.id)}" data-dbname="${esc(dbName)}" title="${esc(t("db_new_query"))}">${icon("terminal")} SQL</button>
+                </span>
+              </div>
+            </div>`;
+        }).join("")}</div>` : ""}
       </div>`;
   }
 
@@ -297,13 +330,28 @@ const Database = (() => {
   }
 
   function openTab(spec) {
-    const existing = S.tabs.find((t) => t.kind === spec.kind && t.conn === spec.conn && t.db === spec.db && (spec.kind !== "table" || t.table === spec.table) && spec.kind !== "query");
+    const existing = S.tabs.find((item) => item.kind === spec.kind && item.conn === spec.conn && item.db === spec.db && (spec.kind !== "table" || item.table === spec.table) && spec.kind !== "query");
     if (existing) {
+      let needsReload = false;
       if (spec.showFilters !== undefined) existing.showFilters = spec.showFilters;
-      return activate(existing.id);
+      if (spec.filters) {
+        existing.filters = [...spec.filters];
+        existing.page = 1;
+        existing.showFilters = true;
+        needsReload = true;
+      }
+      if (spec.where !== undefined && spec.where !== existing.where) {
+        existing.where = spec.where;
+        existing.page = 1;
+        needsReload = true;
+      }
+      if (spec.sub) existing.sub = spec.sub;
+      activate(existing.id);
+      if (needsReload && existing.kind === "table") loadRows(existing, { keepPage: false });
+      return;
     }
-    const t = { id: `t${++seq}`, ...spec };
-    if (t.kind === "table") Object.assign(t, {
+    const newTab = { id: `t${++seq}`, ...spec };
+    if (newTab.kind === "table") Object.assign(newTab, {
       sub: spec.sub || "data",
       page: 1,
       limit: 100,
@@ -321,11 +369,29 @@ const Database = (() => {
       selected: new Set(),
       structure: null
     });
-    if (t.kind === "db") Object.assign(t, { tableSearch: "" });
-    if (t.kind === "query") Object.assign(t, { title: `Query ${seq}`, sql: spec.sql || "", results: null, running: false, resultIndex: 0 });
-    if (t.kind === "hologram") Object.assign(t, { title: `Hologram · ${spec.db}`, zoom: 1, panX: 60, panY: 60, data: null, loading: false, compact: false, filter: "", positions: {} });
-    S.tabs.push(t);
-    activate(t.id);
+    if (newTab.kind === "db") Object.assign(newTab, { tableSearch: "", tableSort: "name", tableDir: "ASC" });
+    if (newTab.kind === "query") Object.assign(newTab, { title: `Query ${seq}`, sql: spec.sql || "", results: null, running: false, resultIndex: 0 });
+    if (newTab.kind === "hologram") Object.assign(newTab, {
+      title: `Hologram · ${spec.db}`,
+      zoom: 1,
+      panX: 60,
+      panY: 60,
+      data: null,
+      loading: false,
+      compact: false,
+      filter: "",
+      layoutMode: "hierarchical",
+      edgeFilter: "all",
+      hideIsolated: false,
+      selectedTable: null,
+      selectedRel: null,
+      showInspector: true,
+      showMinimap: true,
+      showLegend: false,
+      positions: {}
+    });
+    S.tabs.push(newTab);
+    activate(newTab.id);
   }
 
   async function closeTab(id) {
@@ -341,104 +407,196 @@ const Database = (() => {
   }
 
   /* ── database (objects) tab ─────────────────────────────── */
-  function dbTab(t) {
-    const c = conn(t.conn);
-    const dbn = S.tree[t.conn]?.dbs[t.db] || {};
+  function dbTab(tabObj) {
+    const c = conn(tabObj.conn);
+    const dbn = S.tree[tabObj.conn]?.dbs[tabObj.db] || {};
     const tables = dbn.tables || [];
-    const search = (t.tableSearch || "").trim().toLowerCase();
-    const filtered = search
+    const totalRows = tables.reduce((acc, tb) => acc + (Number(tb.rows) || 0), 0);
+    const totalSize = tables.reduce((acc, tb) => acc + (Number(tb.size) || 0), 0);
+    const search = (tabObj.tableSearch || "").trim().toLowerCase();
+    const sortBy = tabObj.tableSort || "name";
+    const sortDir = tabObj.tableDir === "DESC" ? -1 : 1;
+    const filtered = (search
       ? tables.filter((tb) => tb.name.toLowerCase().includes(search) || (tb.comment && tb.comment.toLowerCase().includes(search)) || (tb.engine && tb.engine.toLowerCase().includes(search)))
-      : tables;
+      : [...tables]
+    ).sort((a, b) => {
+      if (sortBy === "rows") return ((Number(a.rows) || 0) - (Number(b.rows) || 0)) * sortDir;
+      if (sortBy === "size") return ((Number(a.size) || 0) - (Number(b.size) || 0)) * sortDir;
+      if (sortBy === "engine") return String(a.engine || "").localeCompare(String(b.engine || "")) * sortDir;
+      return String(a.name || "").localeCompare(String(b.name || "")) * sortDir;
+    });
+    const sortMark = (col) => tabObj.tableSort === col ? ` ${tabObj.tableDir === "DESC" ? "▼" : "▲"}` : "";
     return `
       <div class="dbm-pane">
         <div class="dbm-bar">
-          <div class="crumbs-db">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(t.db)}</b>
-            ${S.tree[t.conn]?.version ? `<span class="chip">${esc(S.tree[t.conn].version)}</span>` : ""}</div>
+          <div class="crumbs-db">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(tabObj.db)}</b>
+            ${S.tree[tabObj.conn]?.version ? `<span class="chip">${esc(S.tree[tabObj.conn].version)}</span>` : ""}
+            ${tunnelBadge(c)}</div>
           <span class="spacer"></span>
-          <button class="btn sm" data-db="open-hologram" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" title="Open interactive schema diagram">${icon("layers")}Hologram (ERD)</button>
-          <button class="btn sm" data-db="query-db">${icon("terminal")}New query</button>
-          <button class="btn sm" data-db="import">${icon("upload")}Import .sql</button>
-          <button class="btn sm" data-db="export-db">${icon("download")}Export</button>
-          <button class="btn sm" data-db="snapshots-db" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" title="Save &amp; restore database snapshots">${icon("camera")}Snapshots</button>
-          <button class="btn icon-btn sm" data-db="refresh-db" title="Refresh">${icon("refresh")}</button>
+          <button class="btn sm" data-db="open-hologram" data-conn="${esc(tabObj.conn)}" data-dbname="${esc(tabObj.db)}" title="${esc(t("holo_title"))}">${icon("layers")}${esc(t("holo_title"))}</button>
+          <button class="btn sm" data-db="query-db">${icon("terminal")}${esc(t("db_new_query"))}</button>
+          <button class="btn sm" data-db="import">${icon("upload")}${esc(t("db_import"))}</button>
+          <button class="btn sm" data-db="export-db">${icon("download")}${esc(t("db_export"))}</button>
+          <button class="btn sm" data-db="snapshots-db" data-conn="${esc(tabObj.conn)}" data-dbname="${esc(tabObj.db)}" title="${esc(t("db_snapshots"))}">${icon("history")}${esc(t("db_snapshots"))}</button>
+          <button class="btn icon-btn sm" data-db="refresh-db" title="${esc(t("db_refresh"))}">${icon("refresh")}</button>
+        </div>
+        <div class="dbm-kpi-strip">
+          <div class="dbm-kpi-card"><span class="dbm-kpi-ico">${icon("grid")}</span><span class="dbm-kpi-meta"><small>${esc(t("db_tables"))}</small><b>${tables.length.toLocaleString()}</b></span></div>
+          <div class="dbm-kpi-card"><span class="dbm-kpi-ico">${icon("layers")}</span><span class="dbm-kpi-meta"><small>${esc(t("db_total_rows"))}</small><b>${totalRows ? totalRows.toLocaleString() : "—"}</b></span></div>
+          <div class="dbm-kpi-card"><span class="dbm-kpi-ico">${icon("database")}</span><span class="dbm-kpi-meta"><small>${esc(t("db_total_size"))}</small><b>${fmtBytes(totalSize)}</b></span></div>
+          <div class="dbm-kpi-card"><span class="dbm-kpi-ico">${icon("cloud")}</span><span class="dbm-kpi-meta"><small>${esc(t("db_engine"))}</small><b>${esc(DRIVERS[c?.driver] || c?.driver || "DB")}</b></span></div>
         </div>
         <div class="dbm-toolbar" style="background:var(--surface-2);">
           <div class="search sm dbm-table-search" style="width:240px;">
             ${icon("search")}
-            <input data-db-table-search placeholder="Filter tables…" value="${esc(t.tableSearch || "")}" autocomplete="off" spellcheck="false">
-            ${t.tableSearch ? `<button type="button" class="btn ghost icon-btn xs" data-db-clear-table-search title="Clear">✕</button>` : ""}
+            <input data-db-table-search placeholder="${esc(t("db_filter_tables"))}" value="${esc(tabObj.tableSearch || "")}" autocomplete="off" spellcheck="false">
+            ${tabObj.tableSearch ? `<button type="button" class="btn ghost icon-btn xs" data-db-clear-table-search title="Clear">✕</button>` : ""}
           </div>
-          <span class="muted" style="font-size:12px;">${filtered.length} ${filtered.length === 1 ? "table" : "tables"}${search ? ` (filtered from ${tables.length})` : ""}</span>
+          <span class="muted" style="font-size:12px;">${filtered.length} / ${tables.length} ${esc(t("db_tables"))}</span>
           <span class="spacer"></span>
-          <button class="btn sm" data-db="query-db" title="Open SQL Editor">${icon("terminal")} SQL Editor</button>
+          <button class="btn sm" data-db="query-db" title="${esc(t("db_new_query"))}">${icon("terminal")} SQL Editor</button>
         </div>
         <div class="dbm-grid-wrap">
           ${dbn.loading && !tables.length ? `<div class="skeleton" style="height:120px;margin:16px"></div>` : `
           <table class="dbg objects">
-            <thead><tr><th>Name</th><th class="num">Rows</th><th class="num">Size</th>${c?.driver === "sqlite" ? "" : "<th>Engine</th>"}<th>Comment</th><th style="text-align:right;">Actions</th></tr></thead>
+            <thead><tr>
+              <th class="obj-sort-btn" data-db-sort="name">${esc(t("db_sort_name"))}${sortMark("name")}</th>
+              <th class="num obj-sort-btn" data-db-sort="rows">${esc(t("db_sort_rows"))}${sortMark("rows")}</th>
+              <th class="num obj-sort-btn" data-db-sort="size">${esc(t("db_sort_size"))}${sortMark("size")}</th>
+              ${c?.driver === "sqlite" ? "" : `<th class="obj-sort-btn" data-db-sort="engine">${esc(t("db_sort_engine"))}${sortMark("engine")}</th>`}
+              <th>Comment</th>
+              <th style="text-align:end;">Actions</th>
+            </tr></thead>
             <tbody>${filtered.map((tb) => `
-              <tr data-node="table" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" data-table="${esc(tb.name)}">
+              <tr data-node="table" data-conn="${esc(tabObj.conn)}" data-dbname="${esc(tabObj.db)}" data-table="${esc(tb.name)}">
                 <td>${icon(tb.view ? "eye" : "grid")} <b>${esc(tb.name)}</b>${tb.view ? ` <span class="chip">view</span>` : ""}</td>
                 <td class="num">${tb.rows === null ? "—" : `${tb.rows > 0 && c?.driver !== "sqlite" ? "~" : ""}${Number(tb.rows).toLocaleString()}`}</td>
                 <td class="num">${fmtBytes(tb.size)}</td>${c?.driver === "sqlite" ? "" : `<td>${esc(tb.engine)}</td>`}
                 <td class="muted">${esc(tb.comment)}</td>
                 <td class="row-actions" style="white-space:nowrap;">
-                  <button class="btn ghost icon-btn xs" data-db-quick-query="${esc(tb.name)}" title="Query this table (${c?.driver === 'mysql' || c?.driver === 'mariadb' ? '`' + esc(tb.name) + '`' : esc(tb.name)})">${icon("terminal")}</button>
-                  <button class="btn ghost icon-btn xs" data-db-open-filtered="${esc(tb.name)}" title="Open with filter builder">${icon("filter")}</button>
-                  <button class="btn ghost icon-btn xs" data-node="table" data-conn="${esc(t.conn)}" data-dbname="${esc(t.db)}" data-table="${esc(tb.name)}" title="Browse data">${icon("grid")}</button>
-                  <button class="btn ghost icon-btn xs" data-menu="table" title="More options">⋯</button>
+                  <button class="btn ghost icon-btn xs" data-db-quick-query="${esc(tb.name)}" title="SELECT * FROM ${esc(tb.name)}">${icon("terminal")}</button>
+                  <button class="btn ghost icon-btn xs" data-db-open-filtered="${esc(tb.name)}" title="Filter">${icon("filter")}</button>
+                  <button class="btn ghost icon-btn xs" data-node="table" data-conn="${esc(tabObj.conn)}" data-dbname="${esc(tabObj.db)}" data-table="${esc(tb.name)}" title="${esc(t("db_open_table"))}">${icon("grid")}</button>
+                  <button class="btn ghost icon-btn xs" data-menu="table" title="More">⋯</button>
                 </td>
-              </tr>`).join("") || `<tr><td colspan="6" class="dbm-hint">${search ? "No tables match your filter." : "No tables in this database."}</td></tr>`}</tbody>
+              </tr>`).join("") || `<tr><td colspan="6" class="dbm-hint">${esc(t("db_no_match"))}</td></tr>`}</tbody>
           </table>`}
         </div>
       </div>`;
   }
 
   /* ── table tab ──────────────────────────────────────────── */
-  const pendingCount = (t) => t.kind === "table" ? t.edits.size + t.inserts.length + t.deletes.size : 0;
+  const pendingCount = (tabObj) => tabObj.kind === "table" ? tabObj.edits.size + tabObj.inserts.length + tabObj.deletes.size : 0;
 
-  async function loadRows(t, { keepPage = true } = {}) {
-    t.loading = true;
-    if (!keepPage) t.page = 1;
-    if (S.active === t.id) renderMain();
+  async function loadRows(tabObj, { keepPage = true } = {}) {
+    tabObj.loading = true;
+    if (!keepPage) tabObj.page = 1;
+    if (S.active === tabObj.id) renderMain();
     const started = performance.now();
+    if (!tabObj.structure && !tabObj._loadingStruct) {
+      tabObj._loadingStruct = true;
+      LD.call("db_structure", { conn: tabObj.conn, database: tabObj.db, table: tabObj.table })
+        .then((res) => {
+          tabObj.structure = res;
+          tabObj._loadingStruct = false;
+          if (S.active === tabObj.id && !tabObj.loading && tabObj.sub === "data") renderMain();
+        })
+        .catch(() => { tabObj._loadingStruct = false; });
+    }
     try {
-      t.data = await LD.call("db_rows", {
-        conn: t.conn,
-        database: t.db,
-        table: t.table,
-        page: t.page,
-        limit: t.limit,
-        sort: t.sort,
-        dir: t.dir,
-        where: t.where,
-        search: t.search,
-        filters: t.filters || []
+      tabObj.data = await LD.call("db_rows", {
+        conn: tabObj.conn,
+        database: tabObj.db,
+        table: tabObj.table,
+        page: tabObj.page,
+        limit: tabObj.limit,
+        sort: tabObj.sort,
+        dir: tabObj.dir,
+        where: tabObj.where,
+        search: tabObj.search,
+        filters: tabObj.filters || []
       });
-      t.error = "";
-      t.ms = Math.round(performance.now() - started);
-      t.selected = new Set();
+      tabObj.error = "";
+      tabObj.ms = Math.round(performance.now() - started);
+      tabObj.selected = new Set();
     } catch (err) {
-      t.error = err.message;
+      tabObj.error = err.message;
     }
-    t.loading = false;
-    if (S.active === t.id) renderMain();
+    tabObj.loading = false;
+    if (S.active === tabObj.id) renderMain();
   }
 
-  async function loadStructure(t) {
+  async function loadStructure(tabObj) {
     try {
-      t.structure = await LD.call("db_structure", { conn: t.conn, database: t.db, table: t.table });
+      tabObj.structure = await LD.call("db_structure", { conn: tabObj.conn, database: tabObj.db, table: tabObj.table });
     } catch (err) {
-      t.structure = { error: err.message };
+      tabObj.structure = { error: err.message };
     }
-    if (S.active === t.id) renderMain();
+    if (S.active === tabObj.id) renderMain();
   }
 
-  function tableTab(t) {
-    const c = conn(t.conn);
+  async function inspectCellModal(tabObj, ri, colIndex) {
+    if (!tabObj?.data) return;
+    const col = tabObj.data.columns[colIndex];
+    const row = tabObj.data.rows[ri];
+    if (!col || !row) return;
+    const edits = tabObj.edits.get(ri) || {};
+    const hasEdit = Object.prototype.hasOwnProperty.call(edits, col.name);
+    let raw = hasEdit ? edits[col.name] : row[colIndex];
+    const isCut = !hasEdit && tabObj.data.truncated?.some(([r, ci]) => r === ri && ci === colIndex);
+
+    openModal(`
+      <div class="modal" style="max-width:640px;">
+        <div class="modal-header">
+          <h2>${esc(t("db_cell_inspector"))}: <code>${esc(col.name)}</code></h2>
+          <p>${esc(tabObj.table)} · ${esc(col.type || "")}</p>
+        </div>
+        <div class="modal-body">
+          <pre class="mono" data-cell-full style="max-height:52vh;overflow:auto;padding:12px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);white-space:pre-wrap;word-break:break-word;font-size:12px;">${isCut ? esc(t("db_loading")) : ""}</pre>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-cell-copy>${icon("copy")} ${esc(t("db_copy_value"))}</button>
+          <button type="button" class="btn primary" data-dismiss>${esc(t("close") || "Close")}</button>
+        </div>
+      </div>`, async (mRoot) => {
+      const pre = $("[data-cell-full]", mRoot);
+      const formatVal = (v) => {
+        if (v === null || v === undefined) return "NULL";
+        const s = String(v);
+        const tr = s.trim();
+        if ((tr.startsWith("{") && tr.endsWith("}")) || (tr.startsWith("[") && tr.endsWith("]"))) {
+          try { return JSON.stringify(JSON.parse(tr), null, 2); } catch {}
+        }
+        return s;
+      };
+      let currentText = formatVal(raw);
+      pre.textContent = currentText;
+      if (isCut) {
+        try {
+          const full = await LD.call("db_cell", {
+            conn: tabObj.conn, database: tabObj.db, table: tabObj.table,
+            key: rowKey(tabObj, ri), column: col.name,
+          });
+          currentText = formatVal(full.value);
+          pre.textContent = currentText;
+        } catch (err) {
+          pre.textContent = `${currentText}\n\n[Failed to load full value: ${err.message}]`;
+        }
+      }
+      $("[data-cell-copy]", mRoot).addEventListener("click", () => {
+        copyText(currentText);
+        toast("success", t("db_copied"));
+      });
+      $("[data-dismiss]", mRoot).addEventListener("click", closeModal);
+    });
+  }
+
+  function tableTab(tabObj) {
+    const c = conn(tabObj.conn);
+    const subLabels = { data: t("db_data"), structure: t("db_structure"), ddl: "DDL" };
     const sub = `
       <div class="seg sm">
-        ${["data", "structure", "ddl"].map((s) => `<button class="${t.sub === s ? "active" : ""}" data-sub="${s}">${{ data: "Data", structure: "Structure", ddl: "DDL" }[s]}</button>`).join("")}
+        ${["data", "structure", "ddl"].map((s) => `<button class="${tabObj.sub === s ? "active" : ""}" data-sub="${s}">${esc(subLabels[s])}</button>`).join("")}
       </div>`;
     const tools = `
       <div class="dbm-quick-tools">
@@ -448,50 +606,60 @@ const Database = (() => {
       </div>`;
     const head = `
       <div class="dbm-bar">
-        <div class="crumbs-db">${esc(c?.name || "")}<span class="sep">›</span>${esc(t.db)}<span class="sep">›</span><b>${esc(t.table)}</b></div>
+        <div class="crumbs-db">${esc(c?.name || "")}<span class="sep">›</span>${esc(tabObj.db)}<span class="sep">›</span><b>${esc(tabObj.table)}</b></div>
         <span class="spacer"></span>
         ${tools}
         ${sub}
       </div>`;
-    if (t.sub !== "data") {
-      if (!t.structure) { loadStructure(t); return head + `<div class="skeleton" style="height:160px;margin:16px"></div>`; }
-      if (t.structure.error) return head + `<div class="card error-card" style="margin:16px">${esc(t.structure.error)}</div>`;
-      return head + (t.sub === "structure" ? structureView(t.structure) : `
-        <div class="dbm-pane-scroll"><div class="ddl-box"><button class="btn sm" data-db="copy-ddl">${icon("copy")}Copy</button><pre class="mono">${esc(t.structure.ddl || "-- not available")}</pre></div></div>`);
+    if (tabObj.sub !== "data") {
+      if (!tabObj.structure) { loadStructure(tabObj); return head + `<div class="skeleton" style="height:160px;margin:16px"></div>`; }
+      if (tabObj.structure.error) return head + `<div class="card error-card" style="margin:16px">${esc(tabObj.structure.error)}</div>`;
+      return head + (tabObj.sub === "structure" ? structureView(tabObj.structure) : `
+        <div class="dbm-pane-scroll"><div class="ddl-box"><button class="btn sm" data-db="copy-ddl">${icon("copy")}${esc(t("copy") || "Copy")}</button><pre class="mono">${esc(tabObj.structure.ddl || "-- not available")}</pre></div></div>`);
     }
-    return head + dataView(t);
+    return head + dataView(tabObj);
   }
 
-  function dataView(t) {
-    const d = t.data;
-    const pending = pendingCount(t);
+  function dataView(tabObj) {
+    const d = tabObj.data;
+    const pending = pendingCount(tabObj);
     const readOnly = d?.view;
     const cols = d?.columns || [];
-    const filterCount = (t.filters || []).length;
-    const hasSearch = Boolean((t.search || "").trim());
+    const filterCount = (tabObj.filters || []).length;
+    const hasSearch = Boolean((tabObj.search || "").trim());
+
+    const fkMap = new Map();
+    (tabObj.structure?.foreign_keys || []).forEach((fk) => {
+      (fk.columns || []).forEach((colName, idx) => {
+        fkMap.set(colName, {
+          ref_table: fk.ref_table,
+          ref_col: fk.ref_columns?.[idx] || fk.ref_columns?.[0] || "id",
+        });
+      });
+    });
 
     const toolbar = `
       <div class="dbm-toolbar">
-        <button class="btn icon-btn sm" data-db="reload" title="Refresh (F5)">${icon("refresh")}</button>
+        <button class="btn icon-btn sm" data-db="reload" title="${esc(t("db_refresh"))} (F5)">${icon("refresh")}</button>
         ${readOnly ? `<span class="chip">Read-only view</span>` : `
         <button class="btn sm" data-db="add-row">${icon("plus")}Row</button>
-        <button class="btn sm" data-db="delete-rows" ${t.selected.size ? "" : "disabled"}>${icon("trash")}Delete${t.selected.size ? ` (${t.selected.size})` : ""}</button>`}
+        <button class="btn sm" data-db="delete-rows" ${tabObj.selected.size ? "" : "disabled"}>${icon("trash")}Delete${tabObj.selected.size ? ` (${tabObj.selected.size})` : ""}</button>`}
         
-        <button class="btn sm ${t.showFilters || filterCount ? "active" : ""}" data-db="toggle-filters" title="Filter table rows">
-          ${icon("filter")} Filter ${filterCount ? `<span class="badge" style="margin-left:4px;">${filterCount}</span>` : ""}
+        <button class="btn sm ${tabObj.showFilters || filterCount ? "active" : ""}" data-db="toggle-filters" title="Filter table rows">
+          ${icon("filter")} Filter ${filterCount ? `<span class="badge" style="margin-inline-start:4px;">${filterCount}</span>` : ""}
         </button>
 
         <div class="search sm">
           ${icon("search")}
-          <input data-row-search placeholder="Search all columns…" value="${esc(t.search)}" autocomplete="off" spellcheck="false">
+          <input data-row-search placeholder="Search all columns…" value="${esc(tabObj.search)}" autocomplete="off" spellcheck="false">
           ${hasSearch ? `<button type="button" class="btn ghost icon-btn xs" data-db-clear-row-search title="Clear search">✕</button>` : ""}
         </div>
 
-        <button class="btn sm" data-db="open-as-query" title="Open this table view as SQL query in Query Editor">${icon("terminal")} SQL Editor</button>
-        <button class="btn icon-btn sm" data-db="export-table" title="Export">${icon("download")}</button>
+        <button class="btn sm" data-db="open-as-query" title="Open in SQL Editor">${icon("terminal")} SQL Editor</button>
+        <button class="btn icon-btn sm" data-db="export-table" title="${esc(t("db_export"))}">${icon("download")}</button>
       </div>
 
-      ${t.showFilters || filterCount || t.showRawWhere ? `
+      ${tabObj.showFilters || filterCount || tabObj.showRawWhere ? `
       <div class="dbm-filter-panel">
         <div class="dbm-filter-row">
           <span class="filter-lbl">${icon("filter")} Filter:</span>
@@ -514,20 +682,20 @@ const Database = (() => {
           </select>
           <input class="sm mono" data-flt-value placeholder="Value…" spellcheck="false" autocomplete="off">
           <button class="btn sm primary" data-db="add-filter">${icon("plus")} Add Filter</button>
-          <button class="btn ghost sm" data-db="toggle-raw-where" title="Switch to custom SQL WHERE clause">${t.showRawWhere ? "Hide Raw SQL" : "Custom SQL WHERE"}</button>
+          <button class="btn ghost sm" data-db="toggle-raw-where" title="Switch to custom SQL WHERE clause">${tabObj.showRawWhere ? "Hide Raw SQL" : "Custom SQL WHERE"}</button>
         </div>
 
-        ${t.showRawWhere ? `
+        ${tabObj.showRawWhere ? `
         <form class="dbm-raw-where-form" data-where-form>
           <span class="mono" style="font-size:11px; font-weight:700; color:var(--accent);">WHERE</span>
-          <input name="where" class="mono" value="${esc(t.where)}" placeholder="e.g. id > 100 AND status = 'active'" spellcheck="false" autocomplete="off">
+          <input name="where" class="mono" value="${esc(tabObj.where)}" placeholder="e.g. id > 100 AND status = 'active'" spellcheck="false" autocomplete="off">
           <button class="btn sm" type="submit">Apply SQL</button>
         </form>` : ""}
 
         ${filterCount ? `
         <div class="dbm-filter-chips">
           <span class="filter-chips-title">Active Filters:</span>
-          ${t.filters.map((f, fi) => `
+          ${tabObj.filters.map((f, fi) => `
             <span class="filter-chip">
               <b>${esc(f.column)}</b> <i>${esc(f.op)}</i> ${f.op.includes("NULL") ? "" : `<code>${esc(String(f.value ?? ""))}</code>`}
               <button type="button" class="filter-chip-remove" data-remove-filter="${fi}" title="Remove this filter">✕</button>
@@ -539,48 +707,54 @@ const Database = (() => {
 
       ${pending ? `<div class="dbm-pending"><span><b>${pending}</b> unsaved change${pending > 1 ? "s" : ""}</span><span class="spacer"></span>
         <button class="btn sm" data-db="discard">Discard</button><button class="btn sm primary" data-db="save">${icon("check")}Save (Ctrl+S)</button></div>` : ""}`;
-    if (t.error && !d) return toolbar + `<div class="card error-card" style="margin:16px"><h3>${icon("alert")}Couldn't load rows</h3><p class="muted">${esc(t.error)}</p></div>`;
+    if (tabObj.error && !d) return toolbar + `<div class="card error-card" style="margin:16px"><h3>${icon("alert")}Couldn't load rows</h3><p class="muted">${esc(tabObj.error)}</p></div>`;
     if (!d) return toolbar + `<div class="skeleton" style="height:220px;margin:16px"></div>`;
 
     const visible = cols.map((col, i) => ({ ...col, i })).filter((col) => !col.hidden);
     const truncated = new Set(d.truncated.map(([r, ci]) => `${r}:${ci}`));
-    const headCells = visible.map((col) => `
-      <th data-sort="${esc(col.name)}" class="${t.sort === col.name ? "sorted" : ""}" title="${esc(col.type || "")}${col.nullable ? "" : " · NOT NULL"}${col.comment ? ` — ${esc(col.comment)}` : ""}">
-        <span>${col.pk ? `<span class="pk">PK</span>` : ""}${esc(col.name)}</span><small>${esc((col.type || "").replace(/\(.*\)/, ""))}</small>
-        ${t.sort === col.name ? `<i>${t.dir === "ASC" ? "▲" : "▼"}</i>` : ""}
-      </th>`).join("");
+    const headCells = visible.map((col) => {
+      const fk = fkMap.get(col.name);
+      return `
+      <th data-sort="${esc(col.name)}" class="${tabObj.sort === col.name ? "sorted" : ""}" title="${esc(col.type || "")}${col.nullable ? "" : " · NOT NULL"}${fk ? ` · FK → ${fk.ref_table}.${fk.ref_col}` : ""}${col.comment ? ` — ${col.comment}` : ""}">
+        <span>${col.pk ? `<span class="pk">PK</span>` : ""}${fk ? `<span class="fk-tag">FK</span>` : ""}${esc(col.name)}</span><small>${esc((col.type || "").replace(/\(.*\)/, ""))}</small>
+        ${tabObj.sort === col.name ? `<i>${tabObj.dir === "ASC" ? "▲" : "▼"}</i>` : ""}
+      </th>`;
+    }).join("");
 
-    const insertRows = t.inserts.map((row, ni) => `
+    const insertRows = tabObj.inserts.map((row, ni) => `
       <tr class="new" data-new="${ni}">
         <td class="rn"><button class="btn ghost icon-btn xs" data-db="drop-new" title="Remove">${icon("x")}</button></td>
         ${visible.map((col) => `<td data-new-cell="${esc(col.name)}" class="${row[col.name] !== undefined ? "dirty" : ""}">${row[col.name] !== undefined ? display(row[col.name]) : `<span class="null">${col.auto ? "auto" : col.default !== null && col.default !== undefined ? "default" : "NULL"}</span>`}</td>`).join("")}
       </tr>`).join("");
 
     const bodyRows = d.rows.map((row, ri) => {
-      const edits = t.edits.get(ri) || {};
-      const deleted = t.deletes.has(ri);
+      const edits = tabObj.edits.get(ri) || {};
+      const deleted = tabObj.deletes.has(ri);
       return `
-        <tr class="${deleted ? "deleted" : ""} ${t.selected.has(ri) ? "selected" : ""}" data-row="${ri}">
+        <tr class="${deleted ? "deleted" : ""} ${tabObj.selected.has(ri) ? "selected" : ""}" data-row="${ri}">
           <td class="rn" data-select-row>${(d.page - 1) * d.limit + ri + 1}</td>
           ${visible.map((col) => {
             const has = Object.prototype.hasOwnProperty.call(edits, col.name);
             const value = has ? edits[col.name] : row[col.i];
             const cut = !has && truncated.has(`${ri}:${col.i}`);
-            return `<td data-cell="${col.i}" class="${has ? "dirty" : ""} ${col.binary ? "bin" : ""} ${typeof value === "number" ? "num" : ""}">${display(value)}${cut ? `<span class="cut">…</span>` : ""}</td>`;
+            const fk = fkMap.get(col.name);
+            const rawStr = value === null || value === undefined ? "" : String(value);
+            const isLongOrJson = cut || (!col.binary && (rawStr.length > 72 || (rawStr.trim().startsWith("{") && rawStr.trim().endsWith("}"))));
+            return `<td data-cell="${col.i}" class="${has ? "dirty" : ""} ${col.binary ? "bin" : ""} ${typeof value === "number" ? "num" : ""}">${display(value)}${cut ? `<span class="cut">…</span>` : ""}${fk && value !== null && value !== undefined ? `<button type="button" class="fk-jump-btn" data-fk-table="${esc(fk.ref_table)}" data-fk-col="${esc(fk.ref_col)}" data-fk-val="${esc(rawStr)}" title="${esc(t("db_jump_fk"))} → ${esc(fk.ref_table)}.${esc(fk.ref_col)}">${icon("external")}</button>` : ""}${isLongOrJson ? `<button type="button" class="cell-inspect-btn" data-inspect-row="${ri}" data-inspect-col="${col.i}" title="${esc(t("db_cell_inspector"))}">${icon("eye")}</button>` : ""}</td>`;
           }).join("")}
         </tr>`;
     }).join("");
 
     const from = d.total ? (d.page - 1) * d.limit + 1 : 0;
     return toolbar + `
-      <div class="dbm-grid-wrap ${t.loading ? "loading" : ""}" tabindex="0" data-grid>
+      <div class="dbm-grid-wrap ${tabObj.loading ? "loading" : ""}" tabindex="0" data-grid>
         <table class="dbg">
           <thead><tr><th class="rn" data-select-all title="Select all">#</th>${headCells}</tr></thead>
-          <tbody>${insertRows}${bodyRows || (insertRows ? "" : `<tr><td colspan="${visible.length + 1}" class="dbm-hint">${t.where || t.search ? "No rows match." : "This table is empty."}</td></tr>`)}</tbody>
+          <tbody>${insertRows}${bodyRows || (insertRows ? "" : `<tr><td colspan="${visible.length + 1}" class="dbm-hint">${tabObj.where || tabObj.search ? esc(t("db_no_match")) : esc(t("db_empty_table"))}</td></tr>`)}</tbody>
         </table>
       </div>
       <div class="dbm-foot">
-        <span class="muted">${from}–${Math.min(d.page * d.limit, d.total)} of ${d.estimated ? "~" : ""}${Number(d.total).toLocaleString()} rows${t.ms ? ` · ${t.ms} ms` : ""}</span>
+        <span class="muted">${from}–${Math.min(d.page * d.limit, d.total)} of ${d.estimated ? "~" : ""}${Number(d.total).toLocaleString()} ${esc(t("db_rows"))}${tabObj.ms ? ` · ${tabObj.ms} ms` : ""}</span>
         ${!d.identity.length && !d.view ? `<span class="chip warn" title="Edits match the whole row and change one row at a time">No primary key</span>` : ""}
         <span class="spacer"></span>
         <button class="btn icon-btn sm" data-page="first" ${d.page <= 1 ? "disabled" : ""} title="First page">«</button>
@@ -595,7 +769,7 @@ const Database = (() => {
   function structureView(s) {
     return `
       <div class="dbm-pane-scroll">
-        <h4 class="dbm-h">Columns <span class="muted">${s.columns.length}</span></h4>
+        <h4 class="dbm-h">${esc(t("db_columns"))} <span class="muted">${s.columns.length}</span></h4>
         <table class="dbg plain">
           <thead><tr><th>#</th><th>Name</th><th>Type</th><th>Null</th><th>Default</th><th>Key</th><th>Extra</th><th>Comment</th></tr></thead>
           <tbody>${s.columns.map((c, i) => `<tr>
@@ -605,17 +779,17 @@ const Database = (() => {
             <td>${c.pk ? `<span class="pk">PK</span>` : ""}</td><td class="mono muted">${esc(c.extra || (c.auto ? "auto increment" : ""))}</td><td class="muted">${esc(c.comment)}</td>
           </tr>`).join("")}</tbody>
         </table>
-        <h4 class="dbm-h">Indexes <span class="muted">${s.indexes.length}</span></h4>
+        <h4 class="dbm-h">${esc(t("db_indexes"))} <span class="muted">${s.indexes.length}</span></h4>
         <table class="dbg plain">
           <thead><tr><th>Name</th><th>Columns</th><th>Kind</th><th>Method</th></tr></thead>
           <tbody>${s.indexes.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td class="mono">${esc(x.columns.join(", "))}</td>
             <td>${x.primary ? `<span class="pk">PRIMARY</span>` : x.unique ? `<span class="chip">UNIQUE</span>` : "INDEX"}</td><td class="muted">${esc(x.type || "")}</td></tr>`).join("") || `<tr><td colspan="4" class="dbm-hint">No indexes</td></tr>`}</tbody>
         </table>
-        <h4 class="dbm-h">Foreign keys <span class="muted">${s.foreign_keys.length}</span></h4>
+        <h4 class="dbm-h">${esc(t("db_foreign_keys"))} <span class="muted">${s.foreign_keys.length}</span></h4>
         <table class="dbg plain">
           <thead><tr><th>Name</th><th>Columns</th><th>References</th><th>On update</th><th>On delete</th></tr></thead>
           <tbody>${s.foreign_keys.map((f) => `<tr><td><b>${esc(f.name)}</b></td><td class="mono">${esc(f.columns.join(", "))}</td>
-            <td class="mono">${esc(f.ref_table)}(${esc(f.ref_columns.join(", "))})</td><td>${esc(f.on_update || "")}</td><td>${esc(f.on_delete || "")}</td></tr>`).join("") || `<tr><td colspan="5" class="dbm-hint">No foreign keys</td></tr>`}</tbody>
+            <td class="mono"><button type="button" class="btn ghost xs mono" data-struct-jump-table="${esc(f.ref_table)}" title="${esc(t("db_open_table"))}">${esc(f.ref_table)}(${esc(f.ref_columns.join(", "))}) ${icon("external")}</button></td><td>${esc(f.on_update || "")}</td><td>${esc(f.on_delete || "")}</td></tr>`).join("") || `<tr><td colspan="5" class="dbm-hint">No foreign keys</td></tr>`}</tbody>
         </table>
       </div>`;
   }
@@ -895,20 +1069,47 @@ const Database = (() => {
     insertSqlSnippet(sql, true);
   }
 
+  function exportQueryResult(result, format) {
+    if (!result?.columns || !result?.rows) return;
+    let content = "";
+    let mime = "text/plain;charset=utf-8";
+    const ext = format === "json" ? "json" : "csv";
+    if (format === "json") {
+      const objs = result.rows.map((row) => Object.fromEntries(result.columns.map((c, idx) => [c, row[idx]])));
+      content = JSON.stringify(objs, null, 2);
+      mime = "application/json;charset=utf-8";
+    } else {
+      const csvCell = (val) => {
+        if (val === null || val === undefined) return "";
+        const s = String(val);
+        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      content = [result.columns.map(csvCell).join(","), ...result.rows.map((row) => row.map(csvCell).join(","))].join("\n");
+      mime = "text/csv;charset=utf-8";
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `query_result_${Date.now()}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   /* ── query tab ──────────────────────────────────────────── */
-  function queryTab(t) {
-    const c = conn(t.conn);
-    const dbs = (S.tree[t.conn]?.databases || []).filter((d) => S.showSystem || !d.system || d.name === t.db);
-    const dbn = S.tree[t.conn]?.dbs[t.db] || {};
+  function queryTab(tabObj) {
+    const c = conn(tabObj.conn);
+    const dbs = (S.tree[tabObj.conn]?.databases || []).filter((d) => S.showSystem || !d.system || d.name === tabObj.db);
+    const dbn = S.tree[tabObj.conn]?.dbs[tabObj.db] || {};
     const tables = dbn.tables || [];
 
     return `
       <div class="dbm-query">
         <div class="dbm-bar">
-          <select data-query-conn class="sm">${S.conns.map((x) => `<option value="${esc(x.id)}" ${x.id === t.conn ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>
-          ${c?.driver === "sqlite" ? "" : `<select data-query-db class="sm"><option value="">(no database)</option>${dbs.map((d) => `<option ${d.name === t.db ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select>`}
+          <select data-query-conn class="sm">${S.conns.map((x) => `<option value="${esc(x.id)}" ${x.id === tabObj.conn ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>
+          ${c?.driver === "sqlite" ? "" : `<select data-query-db class="sm"><option value="">(no database)</option>${dbs.map((d) => `<option ${d.name === tabObj.db ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select>`}
           <span class="spacer"></span>
-          <div id="dbm-query-bar">${queryBar(t)}</div>
+          <div id="dbm-query-bar">${queryBar(tabObj)}</div>
         </div>
 
         <div class="dbm-query-tools">
@@ -952,24 +1153,24 @@ const Database = (() => {
           </div>
         </div>
 
-        <textarea class="sql-editor mono" data-tab="${t.id}" spellcheck="false" placeholder="SELECT * FROM users LIMIT 100;&#10;&#10;Ctrl+Enter runs the selection, or everything."></textarea>
-        <div class="dbm-results" id="dbm-query-results">${queryResults(t)}</div>
+        <textarea class="sql-editor mono" data-tab="${tabObj.id}" spellcheck="false" placeholder="SELECT * FROM users LIMIT 100;&#10;&#10;Ctrl+Enter runs the selection, or everything."></textarea>
+        <div class="dbm-results" id="dbm-query-results">${queryResults(tabObj)}</div>
       </div>`;
   }
 
-  function queryBar(t) {
+  function queryBar(tabObj) {
     return `
-      <button class="btn sm" data-db="explain-query" ${t.running ? "disabled" : ""} title="Analyze query execution plan (EXPLAIN)">${icon("pulse")} EXPLAIN</button>
-      <button class="btn sm primary" data-db="run-query" ${t.running ? "disabled" : ""}>${icon("play")}${t.running ? "Running…" : "Run"} <kbd>Ctrl ↵</kbd></button>
+      <button class="btn sm" data-db="explain-query" ${tabObj.running ? "disabled" : ""} title="Analyze query execution plan (EXPLAIN)">${icon("pulse")} EXPLAIN</button>
+      <button class="btn sm primary" data-db="run-query" ${tabObj.running ? "disabled" : ""}>${icon("play")}${tabObj.running ? "Running…" : esc(t("db_run_query"))} <kbd>Ctrl ↵</kbd></button>
     `;
   }
 
-  function queryResults(t) {
-    if (t.running) return `<div class="dbm-hint"><span class="spin-dot"></span>Running…</div>`;
-    if (t.showExplain && t.explain) return renderExplainView(t);
-    if (!t.results) return `<div class="dbm-hint">Results show up here.</div>`;
-    const results = t.results;
-    const index = Math.min(t.resultIndex, results.length - 1);
+  function queryResults(tabObj) {
+    if (tabObj.running) return `<div class="dbm-hint"><span class="spin-dot"></span>Running…</div>`;
+    if (tabObj.showExplain && tabObj.explain) return renderExplainView(tabObj);
+    if (!tabObj.results) return `<div class="dbm-hint">Results show up here.</div>`;
+    const results = tabObj.results;
+    const index = Math.min(tabObj.resultIndex, results.length - 1);
     const r = results[index];
     const tabs = results.length > 1 ? `<div class="seg sm result-tabs">${results.map((x, i) => `<button class="${i === index ? "active" : ""}" data-result="${i}">${x.error ? "⚠ Error" : x.columns ? `Result ${i + 1}` : `Query ${i + 1}`}</button>`).join("")}</div>` : "";
     let body;
@@ -979,62 +1180,85 @@ const Database = (() => {
     else body = `
       <div class="dbm-grid-wrap"><table class="dbg">
         <thead><tr><th class="rn">#</th>${r.columns.map((c) => `<th><span>${esc(c)}</span></th>`).join("")}</tr></thead>
-        <tbody>${r.rows.map((row, i) => `<tr><td class="rn">${i + 1}</td>${row.map((v) => `<td class="${typeof v === "number" ? "num" : ""}">${display(v)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${r.columns.length + 1}" class="dbm-hint">No rows</td></tr>`}</tbody>
+        <tbody>${r.rows.map((row, i) => `<tr><td class="rn">${i + 1}</td>${row.map((v) => `<td class="${typeof v === "number" ? "num" : ""}">${display(v)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${r.columns.length + 1}" class="dbm-hint">${esc(t("db_empty_table"))}</td></tr>`}</tbody>
       </table></div>
-      <div class="dbm-foot"><span class="muted">${r.rows.length}${r.more ? "+" : ""} row${r.rows.length === 1 ? "" : "s"} · ${r.ms} ms${r.more ? " · showing the first 1000" : ""}</span></div>`;
+      <div class="dbm-foot">
+        <span class="muted">${r.rows.length}${r.more ? "+" : ""} ${esc(t("db_rows"))} · ${r.ms} ms${r.more ? " · showing the first 1000" : ""}</span>
+        <span class="spacer"></span>
+        ${r.rows.length ? `
+          <button type="button" class="btn xs ghost" data-db="export-query-csv">${icon("download")} ${esc(t("db_export_csv"))}</button>
+          <button type="button" class="btn xs ghost" data-db="export-query-json">${icon("code")} ${esc(t("db_export_json"))}</button>
+        ` : ""}
+      </div>`;
     return tabs + body;
   }
 
-  async function runQuery(t) {
+  async function runQuery(tabObj) {
     const area = $(".sql-editor");
-    if (area) t.sql = area.value;
-    const selected = area && area.selectionEnd > area.selectionStart ? area.value.slice(area.selectionStart, area.selectionEnd) : t.sql;
+    if (area) tabObj.sql = area.value;
+    const selected = area && area.selectionEnd > area.selectionStart ? area.value.slice(area.selectionStart, area.selectionEnd) : tabObj.sql;
     if (!selected.trim()) return toast("error", "Write a query first");
     saveQueryHistory(selected);
-    t.running = true;
-    t.showExplain = false;
+    tabObj.running = true;
+    tabObj.showExplain = false;
     renderMain();
     try {
-      const res = await LD.call("db_query", { conn: t.conn, database: t.db, sql: selected });
-      t.results = res.results;
+      const res = await LD.call("db_query", { conn: tabObj.conn, database: tabObj.db, sql: selected });
+      tabObj.results = res.results;
       const firstError = res.results.findIndex((r) => r.error);
       const lastGrid = res.results.map((r, i) => (r.columns ? i : -1)).filter((i) => i >= 0).pop();
-      t.resultIndex = firstError >= 0 ? firstError : lastGrid ?? res.results.length - 1;
-      if (/\b(create|drop|alter|rename)\b/i.test(selected) && S.tree[t.conn]?.dbs[t.db]) openDb(t.conn, t.db, true);
+      tabObj.resultIndex = firstError >= 0 ? firstError : lastGrid ?? res.results.length - 1;
+      if (/\b(create|drop|alter|rename)\b/i.test(selected) && S.tree[tabObj.conn]?.dbs[tabObj.db]) openDb(tabObj.conn, tabObj.db, true);
     } catch (err) {
-      t.results = [{ error: err.message, sql: selected.slice(0, 120) }];
-      t.resultIndex = 0;
+      tabObj.results = [{ error: err.message, sql: selected.slice(0, 120) }];
+      tabObj.resultIndex = 0;
     }
-    t.running = false;
+    tabObj.running = false;
     renderMain();
   }
 
   /* ── connections (Navicat-style with SSH) ──────────────── */
   async function connModal(existing = {}) {
     if (!S.servers.length) {
-      try { S.servers = (await LD.call("servers")).servers; } catch { S.servers = []; }
+      try { S.servers = (await LD.call("servers")).servers || []; } catch { S.servers = []; }
     }
+    const sshEnv = await LD.call("ssh_environment").catch(() => ({
+      local_user: "", keys: [], config_hosts: [], agent_active: false, agent_keys: [],
+    }));
+    S.sshEnv = sshEnv;
+    const configHosts = sshEnv.config_hosts || [];
+    const discKeys = sshEnv.keys || [];
+    const localUser = sshEnv.local_user || "";
     const driver = existing.driver || "mysql";
     const useSsh = Boolean(existing.use_ssh || existing.ssh_host || existing.server);
     const sshMode = existing.ssh_mode || (existing.server && !existing.ssh_host ? "server" : "custom");
-    const sshAuth = existing.ssh_auth || (existing.ssh_key ? "key" : "password");
+    const sshAuth = existing.ssh_auth || (existing.has_ssh_password ? "password" : existing.ssh_key ? "key" : "auto");
+    const curSshKey = existing.ssh_key || "";
+    const sshKeyMatched = discKeys.some((k) => k.path === curSshKey);
+    const sshKeySelectVal = !curSshKey ? "" : (sshKeyMatched ? curSshKey : "__custom__");
+    const userChips = Array.from(new Set([localUser, "root", "ubuntu", "forge", "deploy"].filter(Boolean)));
+    const agentBadge = sshEnv.agent_active
+      ? (sshEnv.agent_keys?.length
+        ? `<span class="ssh-agent-pill ok">${icon("key")} ${esc(t("ssh_agent_running"))} (${sshEnv.agent_keys.length})</span>`
+        : `<span class="ssh-agent-pill">${icon("key")} ${esc(t("ssh_agent_empty"))}</span>`)
+      : `<span class="ssh-agent-pill">${icon("info")} ${esc(t("ssh_agent_inactive"))}</span>`;
     const colors = ["", "#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6"];
 
     openModal(`
-      <form class="modal" id="conn-form" novalidate style="max-width:540px;">
+      <form class="modal" id="conn-form" novalidate style="max-width:560px;">
         <div class="modal-header">
-          <h2>${existing.id ? "Edit connection" : "New connection"}</h2>
-          <p>Navicat-style connection setup with dedicated SSH tunnel support.</p>
+          <h2>${existing.id ? "Edit connection" : esc(t("db_add_conn"))}</h2>
+          <p>${esc(t("db_ssh_tab_title"))}</p>
         </div>
 
         <div class="modal-body" style="padding-bottom: 8px;">
-          <!-- Top Nav Tabs (Navicat style) -->
+          <!-- Top Nav Tabs -->
           <div class="conn-nav-tabs">
             <button type="button" class="conn-nav-btn active" data-nav-panel="general">
-              ${icon("database")} General
+              ${icon("database")} ${esc(t("db_general_tab"))}
             </button>
             <button type="button" class="conn-nav-btn" data-nav-panel="ssh">
-              ${icon("cloud")} SSH Tunnel <span class="badge" data-ssh-badge ${useSsh ? "" : "hidden"}>Active</span>
+              ${icon("cloud")} ${esc(t("db_ssh_tunnel_tab"))} <span class="badge" data-ssh-badge ${useSsh ? "" : "hidden"}>${esc(sshAuth.toUpperCase())}</span>
             </button>
           </div>
 
@@ -1102,7 +1326,7 @@ const Database = (() => {
                 <span>Database File</span>
                 <span class="input-group" style="width:100%">
                   <input name="file" value="${esc(existing.file || "")}" spellcheck="false" placeholder="/path/to/database.sqlite">
-                  <button type="button" class="btn" data-pick-sqlite>Browse</button>
+                  <button type="button" class="btn" data-pick-sqlite>${esc(t("ssh_browse"))}</button>
                 </span>
               </label>
             </div>
@@ -1110,84 +1334,100 @@ const Database = (() => {
 
           <!-- SSH Tunnel Tab Panel -->
           <div class="conn-panel" id="conn-panel-ssh" hidden>
-            <div class="ssh-notice" style="margin-bottom: 12px;">
-              <b>Navicat SSH Tunnel</b>: Connect securely to a database behind a firewall or remote server without exposing database ports.
-            </div>
-
             <label class="place-opt" style="margin-bottom: 12px; cursor: pointer;">
               <input type="checkbox" name="use_ssh" ${useSsh ? "checked" : ""} class="switch">
               <span>
-                <b>Use SSH Tunnel</b>
-                <small>Route database connection through an encrypted SSH tunnel.</small>
+                <b>${esc(t("db_use_ssh"))}</b>
+                <small>${esc(t("srv_modal_sub"))}</small>
               </span>
             </label>
 
             <div id="ssh-details" ${useSsh ? "" : "hidden"}>
               <div class="segmented" style="grid-template-columns: 1fr 1fr; margin-bottom: 12px;">
                 <button type="button" class="segment ${sshMode === "custom" ? "active" : ""}" data-ssh-mode="custom">
-                  ${icon("wrench")} Dedicated SSH Settings
+                  ${icon("wrench")} ${esc(t("db_ssh_source_custom"))}
                 </button>
                 <button type="button" class="segment ${sshMode === "server" ? "active" : ""}" data-ssh-mode="server">
-                  ${icon("cloud")} Saved Server
+                  ${icon("cloud")} ${esc(t("db_ssh_source_server"))}
                 </button>
               </div>
               <input type="hidden" name="ssh_mode" value="${esc(sshMode)}">
 
               <!-- Custom SSH settings -->
               <div id="ssh-custom-box" ${sshMode === "custom" ? "" : "hidden"}>
+                ${configHosts.length ? `
+                <label class="field" style="margin-bottom:8px;">
+                  <span>${esc(t("ssh_config_import"))}</span>
+                  <select class="input" data-db-ssh-config-pick>
+                    <option value="">${esc(t("ssh_config_select"))}</option>
+                    ${configHosts.map((h) => `<option value="${esc(h.alias)}">${esc(h.alias)}${h.hostname ? ` → ${esc(h.hostname)}` : ""}${h.user ? ` (${esc(h.user)})` : ""}</option>`).join("")}
+                  </select>
+                </label>` : ""}
                 <div class="grid-2">
                   <label class="field">
-                    <span>SSH Host / IP</span>
-                    <input name="ssh_host" value="${esc(existing.ssh_host || "")}" placeholder="e.g. 165.245.242.88" spellcheck="false">
+                    <span>${esc(t("srv_host_label"))}</span>
+                    <input name="ssh_host" value="${esc(existing.ssh_host || "")}" placeholder="e.g. 165.245.242.88 or config-alias" spellcheck="false">
                   </label>
                   <label class="field">
-                    <span>SSH Port</span>
-                    <input name="ssh_port" value="${esc(existing.ssh_port || "22")}" placeholder="22" inputmode="numeric">
+                    <span>${esc(t("srv_port_label"))}</span>
+                    <input name="ssh_port" value="${esc(existing.ssh_port || "")}" placeholder="22 / ~/.ssh/config" inputmode="numeric">
                   </label>
                 </div>
-                <label class="field">
-                  <span>SSH User</span>
-                  <input name="ssh_user" value="${esc(existing.ssh_user || "")}" placeholder="root or ubuntu" spellcheck="false" autocomplete="off">
-                </label>
 
                 <div class="field" style="margin-top: 6px;">
-                  <span>Authentication Method</span>
-                  <div class="segmented" style="grid-template-columns: 1fr 1fr; margin-top: 4px;">
-                    <button type="button" class="segment ${sshAuth === "password" ? "active" : ""}" data-ssh-auth="password">
-                      ${icon("lock")} Password
+                  <span>${esc(t("ssh_auth_mode"))}</span>
+                  <div class="segmented" style="grid-template-columns: 1fr 1fr 1fr; margin-top: 4px;">
+                    <button type="button" class="segment ${sshAuth === "auto" ? "active" : ""}" data-ssh-auth="auto">
+                      ${icon("sparkles")} ${esc(t("ssh_auth_auto"))}
                     </button>
                     <button type="button" class="segment ${sshAuth === "key" ? "active" : ""}" data-ssh-auth="key">
-                      ${icon("key")} Private Key
+                      ${icon("key")} ${esc(t("ssh_auth_key"))}
+                    </button>
+                    <button type="button" class="segment ${sshAuth === "password" ? "active" : ""}" data-ssh-auth="password">
+                      ${icon("lock")} ${esc(t("ssh_auth_password"))}
                     </button>
                   </div>
                   <input type="hidden" name="ssh_auth" value="${esc(sshAuth)}">
+                  <small class="ssh-auth-hint" data-db-ssh-hint></small>
                 </div>
 
-                <!-- Password Auth -->
-                <div id="ssh-auth-password" ${sshAuth === "password" ? "" : "hidden"}>
+                <label class="field" style="margin-top:6px;">
+                  <span>${esc(t("ssh_user_label"))} <small data-db-ssh-user-opt>(${esc(t("ssh_user_optional"))})</small></span>
+                  <input name="ssh_user" value="${esc(existing.ssh_user || "")}" placeholder="${esc(localUser || "ubuntu / root")}" spellcheck="false" autocomplete="off">
+                  ${userChips.length ? `<div class="ssh-quick-chips">${userChips.map((u) => `<button type="button" class="ssh-chip-btn" data-db-user-chip="${esc(u)}">${esc(u)}</button>`).join("")}</div>` : ""}
+                </label>
+
+                <!-- Key Auth (Auto + Key modes) -->
+                <div id="ssh-auth-key" ${sshAuth === "password" ? "hidden" : ""}>
                   <label class="field">
-                    <span>SSH Password</span>
+                    <span>${esc(t("ssh_key_label"))}</span>
+                    <select class="input" data-db-key-select style="margin-bottom:6px;">
+                      <option value="" ${sshKeySelectVal === "" ? "selected" : ""}>${esc(t("ssh_key_auto_opt"))}</option>
+                      ${discKeys.map((k) => `<option value="${esc(k.path)}" ${sshKeySelectVal === k.path ? "selected" : ""}>${esc(k.name)} (${esc(k.type)}${k.has_pub ? "" : ", no .pub"})</option>`).join("")}
+                      <option value="__custom__" ${sshKeySelectVal === "__custom__" ? "selected" : ""}>${esc(t("ssh_key_custom_opt"))}</option>
+                    </select>
+                    <span class="input-group" style="width:100%;display:${sshKeySelectVal === "__custom__" ? "flex" : "none"}" data-db-key-custom>
+                      <input name="ssh_key" value="${esc(curSshKey)}" placeholder="~/.ssh/id_ed25519" spellcheck="false">
+                      <button type="button" class="btn" data-pick-ssh-key>${esc(t("ssh_browse"))}</button>
+                    </span>
+                    <div>${agentBadge}</div>
+                  </label>
+                  <label class="field">
+                    <span>${esc(t("ssh_passphrase_label"))}</span>
                     <div class="input-with-eye">
-                      <input name="ssh_password" type="password" placeholder="${existing.has_ssh_password ? "(unchanged)" : "Enter SSH password"}" autocomplete="new-password">
-                      <button type="button" class="input-eye-btn" data-toggle-pass title="Show/Hide Password">${icon("eye")}</button>
+                      <input name="ssh_passphrase" type="password" placeholder="${existing.has_ssh_passphrase ? "(unchanged)" : "Optional key passphrase"}" autocomplete="new-password">
+                      <button type="button" class="input-eye-btn" data-toggle-pass title="Show/Hide Passphrase">${icon("eye")}</button>
                     </div>
                   </label>
                 </div>
 
-                <!-- Key Auth -->
-                <div id="ssh-auth-key" ${sshAuth === "key" ? "" : "hidden"}>
+                <!-- Password Auth (Auto + Password modes) -->
+                <div id="ssh-auth-password" ${sshAuth === "key" ? "hidden" : ""}>
                   <label class="field">
-                    <span>Private Key File</span>
-                    <span class="input-group" style="width:100%">
-                      <input name="ssh_key" value="${esc(existing.ssh_key || "")}" placeholder="~/.ssh/id_rsa or /path/to/key" spellcheck="false">
-                      <button type="button" class="btn" data-pick-ssh-key>Browse</button>
-                    </span>
-                  </label>
-                  <label class="field">
-                    <span>Passphrase <small>(if key is encrypted)</small></span>
+                    <span>SSH Password ${sshAuth === "auto" ? "<small>(optional)</small>" : ""}</span>
                     <div class="input-with-eye">
-                      <input name="ssh_passphrase" type="password" placeholder="${existing.has_ssh_passphrase ? "(unchanged)" : "Optional key passphrase"}" autocomplete="new-password">
-                      <button type="button" class="input-eye-btn" data-toggle-pass title="Show/Hide Passphrase">${icon("eye")}</button>
+                      <input name="ssh_password" type="password" placeholder="${existing.has_ssh_password ? "(unchanged)" : (sshAuth === "auto" ? "Leave blank to use SSH key / agent" : "Enter SSH password")}" autocomplete="new-password">
+                      <button type="button" class="input-eye-btn" data-toggle-pass title="Show/Hide Password">${icon("eye")}</button>
                     </div>
                   </label>
                 </div>
@@ -1196,7 +1436,7 @@ const Database = (() => {
               <!-- Saved Server option -->
               <div id="ssh-server-box" ${sshMode === "server" ? "" : "hidden"}>
                 <label class="field">
-                  <span>Select Saved Server</span>
+                  <span>${esc(t("db_ssh_select_server"))}</span>
                   <select name="server">
                     <option value="">Choose a server...</option>
                     ${S.servers.map((s) => `
@@ -1209,9 +1449,9 @@ const Database = (() => {
               </div>
 
               <!-- SSH Test button -->
-              <div style="display:flex; align-items:center; gap:8px; margin-top:10px;">
-                <button type="button" class="btn sm" data-test-ssh>${icon("pulse")} Test SSH Tunnel</button>
-                <div id="ssh-test-inline" style="font-size:12px;"></div>
+              <div class="ssh-inline-test">
+                <button type="button" class="btn sm" data-test-ssh>${icon("pulse")} ${esc(t("db_test_ssh_btn"))}</button>
+                <div id="ssh-test-inline" class="ssh-inline-result muted"></div>
               </div>
             </div>
           </div>
@@ -1221,13 +1461,17 @@ const Database = (() => {
 
         <div class="modal-footer">
           ${existing.id ? `<button type="button" class="btn danger" data-remove style="margin-right:auto">${icon("trash")}Remove</button>` : ""}
-          <button type="button" class="btn" data-test>${icon("pulse")}Test Connection</button>
-          <button type="button" class="btn" data-dismiss>Cancel</button>
-          <button type="submit" class="btn primary">${existing.id ? "Save" : `${icon("plus")}Add`}</button>
+          <button type="button" class="btn" data-test>${icon("pulse")}${esc(t("db_test_db_btn"))}</button>
+          <button type="button" class="btn" data-dismiss>${esc(t("cancel"))}</button>
+          <button type="submit" class="btn primary">${existing.id ? esc(t("save")) : `${icon("plus")}Add`}</button>
         </div>
       </form>`, (root) => {
       const form = $("#conn-form", root);
       const f = form.elements;
+      const hintEl = $("[data-db-ssh-hint]", form);
+      const userOptEl = $("[data-db-ssh-user-opt]", form);
+      const keySelect = $("[data-db-key-select]", form);
+      const keyCustomRow = $("[data-db-key-custom]", form);
 
       const sync = () => {
         const sqlite = f.driver.value === "sqlite";
@@ -1235,6 +1479,20 @@ const Database = (() => {
         $("[data-file]", form).hidden = !sqlite;
         f.port.placeholder = f.driver.value === "pgsql" ? "5432" : "3306";
       };
+
+      const syncSshAuth = (mode) => {
+        f.ssh_auth.value = mode;
+        $$("[data-ssh-auth]", form).forEach((x) => x.classList.toggle("active", x.dataset.sshAuth === mode));
+        const hints = { auto: t("ssh_auth_auto_hint"), key: t("ssh_auth_key_hint"), password: t("ssh_auth_password_hint") };
+        if (hintEl) hintEl.textContent = hints[mode] || "";
+        if (userOptEl) userOptEl.hidden = mode === "password";
+        $("#ssh-auth-password", form).hidden = mode === "key";
+        $("#ssh-auth-key", form).hidden = mode === "password";
+        const badge = $("[data-ssh-badge]", form);
+        if (badge) badge.textContent = mode.toUpperCase();
+      };
+
+      syncSshAuth(sshAuth);
 
       // Top Tab Navigation
       $$("[data-nav-panel]", form).forEach((btn) => {
@@ -1285,13 +1543,45 @@ const Database = (() => {
         $("#ssh-server-box", form).hidden = f.ssh_mode.value !== "server";
       }));
 
-      // SSH auth (password vs key)
+      // SSH auth (auto / key / password)
       $$("[data-ssh-auth]", form).forEach((b) => b.addEventListener("click", () => {
-        $$("[data-ssh-auth]", form).forEach((x) => x.classList.toggle("active", x === b));
-        f.ssh_auth.value = b.dataset.sshAuth;
-        $("#ssh-auth-password", form).hidden = f.ssh_auth.value !== "password";
-        $("#ssh-auth-key", form).hidden = f.ssh_auth.value !== "key";
+        syncSshAuth(b.dataset.sshAuth);
       }));
+
+      $("[data-db-ssh-config-pick]", form)?.addEventListener("change", (e) => {
+        const picked = configHosts.find((h) => h.alias === e.target.value);
+        if (!picked) return;
+        f.ssh_host.value = picked.alias;
+        f.ssh_port.value = picked.port || "";
+        f.ssh_user.value = picked.user || "";
+        if (picked.identityfile) {
+          const matched = discKeys.some((k) => k.path === picked.identityfile);
+          if (keySelect) keySelect.value = matched ? picked.identityfile : "__custom__";
+          if (keyCustomRow) keyCustomRow.style.display = matched ? "none" : "flex";
+          f.ssh_key.value = picked.identityfile;
+          syncSshAuth("key");
+        } else {
+          if (keySelect) keySelect.value = "";
+          if (keyCustomRow) keyCustomRow.style.display = "none";
+          f.ssh_key.value = "";
+          syncSshAuth("auto");
+        }
+      });
+
+      $$("[data-db-user-chip]", form).forEach((chip) => {
+        chip.addEventListener("click", () => { f.ssh_user.value = chip.dataset.dbUserChip; });
+      });
+
+      keySelect?.addEventListener("change", () => {
+        const val = keySelect.value;
+        if (val === "__custom__") {
+          keyCustomRow.style.display = "flex";
+          f.ssh_key.focus();
+        } else {
+          keyCustomRow.style.display = "none";
+          f.ssh_key.value = val;
+        }
+      });
 
       const payload = () => ({
         id: existing.id,
@@ -1308,9 +1598,9 @@ const Database = (() => {
         ssh_mode: f.ssh_mode.value,
         server: f.server ? f.server.value : "",
         ssh_host: f.ssh_host ? f.ssh_host.value : "",
-        ssh_port: f.ssh_port ? f.ssh_port.value : "22",
+        ssh_port: f.ssh_port ? f.ssh_port.value : "",
         ssh_user: f.ssh_user ? f.ssh_user.value : "",
-        ssh_auth: f.ssh_auth ? f.ssh_auth.value : "password",
+        ssh_auth: f.ssh_auth ? f.ssh_auth.value : "auto",
         ssh_password: f.ssh_password && f.ssh_password.value === "" && existing.has_ssh_password ? null : (f.ssh_password ? f.ssh_password.value : ""),
         ssh_key: f.ssh_key ? f.ssh_key.value : "",
         ssh_passphrase: f.ssh_passphrase && f.ssh_passphrase.value === "" && existing.has_ssh_passphrase ? null : (f.ssh_passphrase ? f.ssh_passphrase.value : ""),
@@ -1327,17 +1617,23 @@ const Database = (() => {
       });
 
       $("[data-pick-ssh-key]", form)?.addEventListener("click", async () => {
-        const path = await LD.call("pick_file", { title: "Choose SSH Private Key", current: f.ssh_key?.value }).catch(() => "");
-        if (path && f.ssh_key) f.ssh_key.value = path;
+        const path = await LD.call("pick_file", { title: t("ssh_key_label"), current: f.ssh_key?.value || "~/.ssh" }).catch(() => "");
+        if (path && f.ssh_key) {
+          f.ssh_key.value = path;
+          if (keySelect) keySelect.value = "__custom__";
+          if (keyCustomRow) keyCustomRow.style.display = "flex";
+        }
       });
 
       // Inline SSH Test
       $("[data-test-ssh]", form)?.addEventListener("click", async () => {
         const out = $("#ssh-test-inline", form);
-        out.innerHTML = `<span class="spin-dot"></span> Testing SSH tunnel…`;
+        out.className = "ssh-inline-result muted";
+        out.innerHTML = `<span class="spin-dot"></span> ${esc(t("ssh_testing"))}`;
         const p = payload();
         try {
           const res = await LD.call("db_test_ssh", {
+            id: existing.id,
             ssh_mode: p.ssh_mode,
             server: p.server,
             ssh_host: p.ssh_host,
@@ -1348,10 +1644,10 @@ const Database = (() => {
             ssh_password: p.ssh_password,
             ssh_passphrase: p.ssh_passphrase,
           });
-          out.style.color = "var(--green)";
-          out.innerHTML = `${icon("check")} SSH connected · ${res.ms} ms`;
+          out.className = "ssh-inline-result ok";
+          out.innerHTML = `${icon("check")} SSH connected · ${res.ms} ms${res.auth_mode ? ` (${esc(res.auth_mode)})` : ""}`;
         } catch (err) {
-          out.style.color = "var(--red)";
+          out.className = "ssh-inline-result err";
           out.innerHTML = `${icon("alert")} ${esc(err.message)}`;
         }
       });
@@ -1382,7 +1678,7 @@ const Database = (() => {
         closeModal();
         if (!(await confirmModal({ title: `Remove ${existing.name}?`, message: "Only the saved connection is removed; the database is not touched.", confirm: "Remove", danger: true }))) return;
         await LD.call("db_remove", { id: existing.id });
-        S.tabs.filter((t) => t.conn === existing.id).forEach((t) => closeTab(t.id));
+        S.tabs.filter((x) => x.conn === existing.id).forEach((x) => closeTab(x.id));
         delete S.tree[existing.id];
         await loadConns();
         render();
@@ -1408,155 +1704,419 @@ const Database = (() => {
 
   /* ── hologram (schema ERD visualizer) ────────────────────── */
   function openHologram(connId, dbName) {
-    const existing = S.tabs.find((t) => t.kind === "hologram" && t.conn === connId && t.db === dbName);
+    const existing = S.tabs.find((x) => x.kind === "hologram" && x.conn === connId && x.db === dbName);
     if (existing) return activate(existing.id);
     openTab({ kind: "hologram", conn: connId, db: dbName });
   }
 
-  async function loadHologram(t, force = false) {
-    if (t.loading) return;
-    t.loading = true;
-    t.error = "";
-    if (force) t.data = null;
+  async function loadHologram(tabObj, force = false) {
+    if (tabObj.loading) return;
+    tabObj.loading = true;
+    tabObj.error = "";
+    if (force) tabObj.data = null;
     renderMain();
     try {
-      t.data = await LD.call("db_hologram", { conn: t.conn, database: t.db });
-      const savedKey = `ld_holo_${t.conn}_${t.db}`;
+      tabObj.data = await LD.call("db_hologram", { conn: tabObj.conn, database: tabObj.db });
+      const savedKey = `ld_holo_${tabObj.conn}_${tabObj.db}`;
       const savedPos = localStorage.getItem(savedKey);
       if (savedPos && !force) {
-        try { t.positions = JSON.parse(savedPos); } catch { t.positions = {}; }
+        try { tabObj.positions = JSON.parse(savedPos); } catch { tabObj.positions = {}; }
       } else {
-        t.positions = {};
+        tabObj.positions = {};
       }
-      autoLayout(t, false);
+      autoLayout(tabObj, false);
     } catch (err) {
-      t.error = err.message;
+      tabObj.error = err.message;
     }
-    t.loading = false;
+    tabObj.loading = false;
     renderMain();
   }
 
-  function autoLayout(t, overwrite = true) {
-    if (!t.data || !t.data.tables) return;
-    const tables = t.data.tables;
-    const relations = t.data.relations || [];
-    t.positions = t.positions || {};
-
-    const inDegree = {};
-    const outDegree = {};
-    tables.forEach((tb) => { inDegree[tb.name] = 0; outDegree[tb.name] = 0; });
-    relations.forEach((r) => {
-      if (inDegree[r.target_table] !== undefined) inDegree[r.target_table]++;
-      if (outDegree[r.source_table] !== undefined) outDegree[r.source_table]++;
-    });
-
-    const sorted = [...tables].sort((a, b) => {
-      const scoreA = inDegree[a.name] * 2 - outDegree[a.name];
-      const scoreB = inDegree[b.name] * 2 - outDegree[b.name];
-      return scoreB - scoreA;
-    });
-
-    const colWidth = 270;
-    const colGap = 80;
-    const rowGap = 30;
-    const colsCount = Math.max(2, Math.min(5, Math.ceil(Math.sqrt(tables.length))));
-    const colHeights = new Array(colsCount).fill(60);
-
-    sorted.forEach((tb) => {
-      if (!overwrite && t.positions[tb.name]) return;
-      let minCol = 0;
-      for (let c = 1; c < colsCount; c++) {
-        if (colHeights[c] < colHeights[minCol]) minCol = c;
+  function buildHoloGraph(tabObj) {
+    const tables = tabObj.data?.tables || [];
+    const allRels = tabObj.data?.relations || [];
+    const edgeFilter = tabObj.edgeFilter || "all";
+    const visibleRelations = edgeFilter === "explicit" ? allRels.filter((r) => !r.inferred) : allRels;
+    const adj = {};
+    tables.forEach((tb) => { adj[tb.name] = { out: [], in: [], neighbors: new Set() }; });
+    visibleRelations.forEach((rel) => {
+      if (!adj[rel.source_table] || !adj[rel.target_table]) return;
+      adj[rel.source_table].out.push(rel);
+      adj[rel.target_table].in.push(rel);
+      if (rel.source_table !== rel.target_table) {
+        adj[rel.source_table].neighbors.add(rel.target_table);
+        adj[rel.target_table].neighbors.add(rel.source_table);
       }
-      const x = 60 + minCol * (colWidth + colGap);
-      const y = colHeights[minCol];
-      t.positions[tb.name] = { x, y };
-
-      const visibleCols = t.compact
-        ? tb.columns.filter((col) => col.pk || relations.some((r) => (r.source_table === tb.name && r.source_col === col.name) || (r.target_table === tb.name && r.target_col === col.name)))
-        : tb.columns;
-      const cardHeight = Math.min(260, 42 + visibleCols.length * 24);
-      colHeights[minCol] += cardHeight + rowGap;
     });
+    const isolatedSet = new Set(
+      tables.filter((tb) => !adj[tb.name].out.length && !adj[tb.name].in.length).map((tb) => tb.name)
+    );
+    return { tables, allRels, visibleRelations, adj, isolatedSet };
+  }
+
+  function holoVisibleCols(tabObj, tb, relations) {
+    if (!tabObj.compact) return tb.columns || [];
+    return (tb.columns || []).filter((col) =>
+      col.pk || col.unique || relations.some((r) =>
+        (r.source_table === tb.name && r.source_col === col.name) ||
+        (r.target_table === tb.name && r.target_col === col.name)
+      )
+    );
+  }
+
+  function holoCardEstHeight(tabObj, tb, relations) {
+    const count = Math.max(1, holoVisibleCols(tabObj, tb, relations).length);
+    return Math.min(272, 42 + count * 23);
+  }
+
+  function autoLayout(tabObj, overwrite = true) {
+    if (!tabObj.data || !tabObj.data.tables) return;
+    const { tables, visibleRelations, adj, isolatedSet } = buildHoloGraph(tabObj);
+    tabObj.positions = tabObj.positions || {};
+    const cardW = 256;
+
+    if (tabObj.layoutMode === "grid") {
+      const sorted = [...tables].sort((a, b) => {
+        const degA = adj[a.name].in.length * 2 + adj[a.name].out.length;
+        const degB = adj[b.name].in.length * 2 + adj[b.name].out.length;
+        return degB - degA || a.name.localeCompare(b.name);
+      });
+      const colsCount = Math.max(2, Math.min(5, Math.ceil(Math.sqrt(sorted.length))));
+      const colHeights = new Array(colsCount).fill(60);
+      sorted.forEach((tb) => {
+        if (!overwrite && tabObj.positions[tb.name]) return;
+        let minCol = 0;
+        for (let c = 1; c < colsCount; c++) {
+          if (colHeights[c] < colHeights[minCol]) minCol = c;
+        }
+        tabObj.positions[tb.name] = { x: 60 + minCol * (cardW + 84), y: colHeights[minCol] };
+        colHeights[minCol] += holoCardEstHeight(tabObj, tb, visibleRelations) + 32;
+      });
+    } else {
+      const tableMap = Object.fromEntries(tables.map((tb) => [tb.name, tb]));
+      const connectedNames = tables.map((tb) => tb.name).filter((n) => !isolatedSet.has(n));
+      const seen = new Set();
+      const components = [];
+      connectedNames.forEach((start) => {
+        if (seen.has(start)) return;
+        const comp = [];
+        const queue = [start];
+        seen.add(start);
+        while (queue.length) {
+          const cur = queue.shift();
+          comp.push(cur);
+          adj[cur].neighbors.forEach((nb) => {
+            if (!seen.has(nb) && !isolatedSet.has(nb)) { seen.add(nb); queue.push(nb); }
+          });
+        }
+        components.push(comp);
+      });
+      components.sort((a, b) => b.length - a.length);
+
+      let cursorY = 60;
+      let maxUsedX = 60;
+      const colGap = 116;
+      const rowGap = 32;
+
+      components.forEach((comp) => {
+        const compSet = new Set(comp);
+        const depth = {};
+        comp.forEach((n) => { depth[n] = 0; });
+        const maxDepth = Math.max(1, comp.length - 1);
+        for (let iter = 0; iter < comp.length; iter++) {
+          let changed = false;
+          visibleRelations.forEach((rel) => {
+            if (!compSet.has(rel.source_table) || !compSet.has(rel.target_table)) return;
+            if (rel.source_table === rel.target_table) return;
+            const nextDepth = Math.min(maxDepth, depth[rel.target_table] + 1);
+            if (nextDepth > depth[rel.source_table]) {
+              depth[rel.source_table] = nextDepth;
+              changed = true;
+            }
+          });
+          if (!changed) break;
+        }
+
+        const layers = new Map();
+        comp.forEach((n) => {
+          const d = depth[n];
+          if (!layers.has(d)) layers.set(d, []);
+          layers.get(d).push(n);
+        });
+        const layerKeys = [...layers.keys()].sort((a, b) => a - b);
+        const layerYOrder = {};
+        let compBottom = cursorY;
+
+        layerKeys.forEach((lk, li) => {
+          const nodes = layers.get(lk);
+          nodes.sort((a, b) => {
+            const avgA = adj[a].out.length
+              ? adj[a].out.reduce((sum, r) => sum + (layerYOrder[r.target_table] ?? 0), 0) / adj[a].out.length
+              : 0;
+            const avgB = adj[b].out.length
+              ? adj[b].out.reduce((sum, r) => sum + (layerYOrder[r.target_table] ?? 0), 0) / adj[b].out.length
+              : 0;
+            return (li > 0 ? avgA - avgB : 0) || (adj[b].in.length - adj[a].in.length) || a.localeCompare(b);
+          });
+          let y = cursorY;
+          const x = 60 + li * (cardW + colGap);
+          nodes.forEach((n, idx) => {
+            layerYOrder[n] = idx;
+            if (overwrite || !tabObj.positions[n]) {
+              tabObj.positions[n] = { x, y };
+            }
+            const h = holoCardEstHeight(tabObj, tableMap[n], visibleRelations);
+            y += h + rowGap;
+          });
+          compBottom = Math.max(compBottom, y);
+          maxUsedX = Math.max(maxUsedX, x + cardW);
+        });
+        cursorY = compBottom + 44;
+      });
+
+      const isolatedList = [...isolatedSet].sort((a, b) => a.localeCompare(b));
+      if (isolatedList.length) {
+        const isoStartX = connectedNames.length ? maxUsedX + 120 : 60;
+        const isoCols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(isolatedList.length))));
+        const isoHeights = new Array(isoCols).fill(60);
+        isolatedList.forEach((n) => {
+          if (!overwrite && tabObj.positions[n]) return;
+          let minCol = 0;
+          for (let c = 1; c < isoCols; c++) {
+            if (isoHeights[c] < isoHeights[minCol]) minCol = c;
+          }
+          tabObj.positions[n] = { x: isoStartX + minCol * (cardW + 64), y: isoHeights[minCol] };
+          isoHeights[minCol] += holoCardEstHeight(tabObj, tableMap[n], visibleRelations) + rowGap;
+        });
+      }
+    }
 
     try {
-      localStorage.setItem(`ld_holo_${t.conn}_${t.db}`, JSON.stringify(t.positions));
+      localStorage.setItem(`ld_holo_${tabObj.conn}_${tabObj.db}`, JSON.stringify(tabObj.positions));
     } catch {}
   }
 
-  function hologramTab(t) {
-    const c = conn(t.conn);
-    if (t.loading && !t.data) {
+  function buildJoinSql(driver, tableName, rels) {
+    const tblRef = q(driver, tableName);
+    if (!rels || !rels.length) return `SELECT * FROM ${tblRef} LIMIT 100;`;
+    const seen = new Set([tableName]);
+    const joins = [];
+    rels.forEach((rel) => {
+      if (rel.source_table === tableName && !seen.has(rel.target_table)) {
+        seen.add(rel.target_table);
+        joins.push(`LEFT JOIN ${q(driver, rel.target_table)} ON ${tblRef}.${q(driver, rel.source_col)} = ${q(driver, rel.target_table)}.${q(driver, rel.target_col)}`);
+      } else if (rel.target_table === tableName && !seen.has(rel.source_table)) {
+        seen.add(rel.source_table);
+        joins.push(`LEFT JOIN ${q(driver, rel.source_table)} ON ${q(driver, rel.source_table)}.${q(driver, rel.source_col)} = ${tblRef}.${q(driver, rel.target_col)}`);
+      }
+    });
+    return `SELECT ${tblRef}.*\nFROM ${tblRef}${joins.length ? `\n${joins.join("\n")}` : ""}\nLIMIT 100;`;
+  }
+
+  function hologramInspectorHtml(tabObj, graph) {
+    if (tabObj.showInspector === false) return "";
+    const c = conn(tabObj.conn);
+    if (tabObj.selectedRel) {
+      const rel = graph.visibleRelations.find((r) => r.id === tabObj.selectedRel) || graph.allRels.find((r) => r.id === tabObj.selectedRel);
+      if (!rel) return "";
+      const sql = `SELECT s.*, tgt.*\nFROM ${q(c?.driver, rel.source_table)} s\nINNER JOIN ${q(c?.driver, rel.target_table)} tgt ON s.${q(c?.driver, rel.source_col)} = tgt.${q(c?.driver, rel.target_col)}\nLIMIT 100;`;
+      return `
+        <aside class="hologram-inspector" data-holo-inspector>
+          <div class="hologram-inspector-head">
+            ${icon("git")}
+            <b>${esc(t("holo_inspector_edge"))}</b>
+            <button type="button" class="btn ghost icon-btn xs" data-holo="clear-focus" title="${esc(t("holo_clear_focus"))}">${icon("x")}</button>
+          </div>
+          <div class="hologram-inspector-body">
+            <div class="hologram-inspector-section">
+              <span class="chip ${rel.inferred ? "" : "ok"}">${esc(rel.inferred ? t("holo_inferred_fk") : t("holo_explicit_fk"))}</span>
+              <div style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">
+                <button type="button" class="hologram-fk-pill" data-holo-jump-table="${esc(rel.source_table)}">
+                  <span class="mono"><b>${esc(rel.source_table)}</b>.${esc(rel.source_col)}</span>
+                  <span>→</span>
+                </button>
+                <button type="button" class="hologram-fk-pill" data-holo-jump-table="${esc(rel.target_table)}">
+                  <span class="mono"><b>${esc(rel.target_table)}</b>.${esc(rel.target_col)}</span>
+                  <span>${icon("external")}</span>
+                </button>
+              </div>
+            </div>
+            ${rel.constraint ? `<div class="hologram-inspector-section"><h5>${esc(t("holo_constraint"))}</h5><code class="mono">${esc(rel.constraint)}</code></div>` : ""}
+            ${(rel.on_update || rel.on_delete) ? `
+            <div class="hologram-inspector-section">
+              <div class="grid-2">
+                <div><h5>${esc(t("holo_on_update"))}</h5><span class="chip">${esc(rel.on_update || "—")}</span></div>
+                <div><h5>${esc(t("holo_on_delete"))}</h5><span class="chip">${esc(rel.on_delete || "—")}</span></div>
+              </div>
+            </div>` : ""}
+            <div class="hologram-inspector-section">
+              <button type="button" class="btn sm primary" style="width:100%;" data-holo-run-join="${esc(sql)}">${icon("terminal")} ${esc(t("holo_run_join"))}</button>
+            </div>
+          </div>
+        </aside>`;
+    }
+    if (tabObj.selectedTable) {
+      const tb = graph.tables.find((x) => x.name === tabObj.selectedTable);
+      if (!tb) return "";
+      const nodeAdj = graph.adj[tb.name] || { out: [], in: [] };
+      const joinSql = buildJoinSql(c?.driver, tb.name, [...nodeAdj.out, ...nodeAdj.in]);
+      return `
+        <aside class="hologram-inspector" data-holo-inspector>
+          <div class="hologram-inspector-head">
+            ${icon("grid")}
+            <b title="${esc(tb.name)}">${esc(tb.name)}</b>
+            <button type="button" class="btn ghost icon-btn xs" data-holo="clear-focus" title="${esc(t("holo_clear_focus"))}">${icon("x")}</button>
+          </div>
+          <div class="hologram-inspector-body">
+            <div class="hologram-inspector-section">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <span class="chip">${(tb.columns || []).length} ${esc(t("db_columns"))}</span>
+                ${tb.rows !== null && tb.rows !== undefined ? `<span class="chip">${fmtNum(tb.rows)} ${esc(t("db_rows"))}</span>` : ""}
+                ${tb.size ? `<span class="chip">${fmtBytes(tb.size)}</span>` : ""}
+              </div>
+              ${tb.comment ? `<p class="muted" style="margin:6px 0 0;">${esc(tb.comment)}</p>` : ""}
+            </div>
+            <div class="hologram-inspector-section" style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn sm primary" data-holo-action="data" data-table="${esc(tb.name)}">${icon("eye")} ${esc(t("holo_open_table"))}</button>
+              <button type="button" class="btn sm" data-holo-sql-table="${esc(tb.name)}">${icon("terminal")} ${esc(t("holo_open_sql"))}</button>
+              <button type="button" class="btn sm" data-holo-copy-join="${esc(joinSql)}">${icon("copy")} ${esc(t("holo_copy_join"))}</button>
+            </div>
+            ${nodeAdj.out.length ? `
+            <div class="hologram-inspector-section">
+              <h5>${esc(t("holo_outgoing_fk"))} (${nodeAdj.out.length})</h5>
+              ${nodeAdj.out.map((r) => `
+                <button type="button" class="hologram-fk-pill" data-holo-jump-table="${esc(r.target_table)}" title="${esc(r.source_col)} → ${esc(r.target_table)}.${esc(r.target_col)}">
+                  <span class="mono">${esc(r.source_col)} → <b>${esc(r.target_table)}</b></span>
+                  ${r.inferred ? `<span class="chip">auto</span>` : ""}
+                </button>`).join("")}
+            </div>` : ""}
+            ${nodeAdj.in.length ? `
+            <div class="hologram-inspector-section">
+              <h5>${esc(t("holo_incoming_fk"))} (${nodeAdj.in.length})</h5>
+              ${nodeAdj.in.map((r) => `
+                <button type="button" class="hologram-fk-pill" data-holo-jump-table="${esc(r.source_table)}" title="${esc(r.source_table)}.${esc(r.source_col)} → ${esc(r.target_col)}">
+                  <span class="mono"><b>${esc(r.source_table)}</b>.${esc(r.source_col)}</span>
+                  ${r.inferred ? `<span class="chip">auto</span>` : ""}
+                </button>`).join("")}
+            </div>` : ""}
+            ${(!nodeAdj.out.length && !nodeAdj.in.length) ? `<p class="muted" style="margin:0;">${esc(t("holo_no_relations"))}</p>` : ""}
+          </div>
+        </aside>`;
+    }
+    return "";
+  }
+
+  function hologramTab(tabObj) {
+    const c = conn(tabObj.conn);
+    if (tabObj.loading && !tabObj.data) {
       return `
         <div class="hologram-wrap">
           <div class="hologram-bar">
-            <div class="hologram-title">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(t.db)}</b><span class="sep">›</span><span>Hologram</span></div>
+            <div class="hologram-title">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(tabObj.db)}</b><span class="sep">›</span><span>${esc(t("holo_title"))}</span></div>
           </div>
           <div class="hologram-empty">
             <span class="spin-dot" style="width:32px;height:32px;"></span>
-            <h3>Analyzing Schema & Relationships…</h3>
-            <p>Scanning tables, columns, primary keys, and foreign keys</p>
+            <h3>${esc(t("db_loading"))}</h3>
+            <p>${esc(t("holo_title"))}</p>
           </div>
         </div>`;
     }
 
-    if (t.error && !t.data) {
+    if (tabObj.error && !tabObj.data) {
       return `
         <div class="hologram-wrap">
           <div class="hologram-bar">
-            <div class="hologram-title">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(t.db)}</b><span class="sep">›</span><span>Hologram</span></div>
+            <div class="hologram-title">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(tabObj.db)}</b><span class="sep">›</span><span>${esc(t("holo_title"))}</span></div>
           </div>
           <div class="hologram-empty">
             ${icon("alert")}
-            <h3>Couldn't load Hologram</h3>
-            <p>${esc(t.error)}</p>
-            <button class="btn primary sm" data-holo="retry">${icon("refresh")} Retry</button>
+            <h3>${esc(tabObj.error)}</h3>
+            <button class="btn primary sm" data-holo="retry">${icon("refresh")} ${esc(t("db_refresh"))}</button>
           </div>
         </div>`;
     }
 
-    const tables = t.data?.tables || [];
-    const relations = t.data?.relations || [];
-    const filter = (t.filter || "").toLowerCase().trim();
+    const graph = buildHoloGraph(tabObj);
+    const { tables, visibleRelations, adj, isolatedSet } = graph;
+    const displayTables = tabObj.hideIsolated ? tables.filter((tb) => !isolatedSet.has(tb.name)) : tables;
+    if (!tables.length) {
+      return `
+        <div class="hologram-wrap">
+          <div class="hologram-bar">
+            <div class="hologram-title">${esc(c?.name || "")}<span class="sep">›</span><b>${esc(tabObj.db)}</b><span class="sep">›</span><span>${esc(t("holo_title"))}</span></div>
+          </div>
+          <div class="hologram-empty">
+            ${icon("database")}
+            <h3>${esc(t("holo_empty_title"))}</h3>
+            <p>${esc(t("holo_empty_desc"))}</p>
+          </div>
+        </div>`;
+    }
+
+    const filter = (tabObj.filter || "").toLowerCase().trim();
+    const selRelObj = tabObj.selectedRel ? graph.allRels.find((r) => r.id === tabObj.selectedRel) : null;
+    const focusSet = tabObj.selectedTable
+      ? new Set([tabObj.selectedTable, ...(adj[tabObj.selectedTable]?.neighbors || [])])
+      : selRelObj
+        ? new Set([selRelObj.source_table, selRelObj.target_table])
+        : null;
+    const matchCount = filter
+      ? displayTables.filter((tb) =>
+          tb.name.toLowerCase().includes(filter) ||
+          (tb.columns || []).some((col) => col.name.toLowerCase().includes(filter))
+        ).length
+      : displayTables.length;
 
     return `
-      <div class="hologram-wrap" id="hologram-wrap-${t.id}">
+      <div class="hologram-wrap" id="hologram-wrap-${tabObj.id}">
         <div class="hologram-bar">
           <div class="hologram-title">
-            ${esc(c?.name || "")}<span class="sep">›</span><b>${esc(t.db)}</b><span class="sep">›</span>
-            <span>${icon("layers")} Hologram (ERD)</span>
+            ${esc(c?.name || "")}<span class="sep">›</span><b>${esc(tabObj.db)}</b><span class="sep">›</span>
+            <span>${icon("layers")} ${esc(t("holo_title"))}</span>
           </div>
 
-          <div class="search sm" style="width:200px; margin-left:12px;">
+          <div class="search sm" style="width:205px;">
             ${icon("search")}
-            <input type="search" placeholder="Find table…" value="${esc(t.filter || "")}" data-holo-search autocomplete="off">
+            <input type="search" placeholder="${esc(t("holo_search_placeholder"))}" value="${esc(tabObj.filter || "")}" data-holo-search autocomplete="off">
           </div>
+          ${filter ? `<span class="chip" data-holo-match-count>${matchCount} ${esc(t("holo_matches"))}</span>` : ""}
 
-          <button class="btn sm ${t.compact ? "active" : ""}" data-holo="toggle-compact" title="Toggle compact columns">
-            ${icon("grid")} ${t.compact ? "Show All Columns" : "Compact (Keys Only)"}
+          <select class="sm" data-holo-layout title="${esc(t("holo_re_layout"))}">
+            <option value="hierarchical" ${(tabObj.layoutMode || "hierarchical") === "hierarchical" ? "selected" : ""}>${esc(t("holo_layout_hierarchical"))}</option>
+            <option value="grid" ${tabObj.layoutMode === "grid" ? "selected" : ""}>${esc(t("holo_layout_grid"))}</option>
+          </select>
+
+          <select class="sm" data-holo-edge-filter>
+            <option value="all" ${(tabObj.edgeFilter || "all") === "all" ? "selected" : ""}>${esc(t("holo_filter_all"))}</option>
+            <option value="explicit" ${tabObj.edgeFilter === "explicit" ? "selected" : ""}>${esc(t("holo_filter_explicit"))}</option>
+          </select>
+
+          <button type="button" class="btn sm ${tabObj.hideIsolated ? "active" : ""}" data-holo="toggle-isolated">
+            ${esc(t("holo_filter_hide_isolated"))}
           </button>
-          <button class="btn sm" data-holo="autolayout" title="Re-arrange tables neatly">
-            ${icon("sparkles")} Auto Layout
+
+          <button type="button" class="btn sm ${tabObj.compact ? "active" : ""}" data-holo="toggle-compact">
+            ${icon("grid")} ${esc(tabObj.compact ? t("holo_cols_all") : t("holo_cols_keys"))}
           </button>
-          <button class="btn sm" data-holo="reload" title="Reload schema">
+
+          <button type="button" class="btn sm" data-holo="autolayout" title="${esc(t("holo_re_layout"))}">
+            ${icon("sparkles")} ${esc(t("holo_re_layout"))}
+          </button>
+          <button type="button" class="btn icon-btn sm" data-holo="reload" title="${esc(t("db_refresh"))}">
             ${icon("refresh")}
           </button>
 
           <span class="spacer"></span>
 
           <div class="btn-group">
-            <button class="btn icon-btn sm" data-holo="zoom-out" title="Zoom Out (-)">${icon("back", "flip-down")}</button>
-            <button class="btn sm" data-holo="zoom-reset" title="Reset Zoom">${Math.round((t.zoom || 1) * 100)}%</button>
-            <button class="btn icon-btn sm" data-holo="zoom-in" title="Zoom In (+)">${icon("up")}</button>
-            <button class="btn sm" data-holo="fit" title="Fit All Tables">Fit</button>
+            <button type="button" class="btn sm" data-holo="export-svg" title="${esc(t("holo_export_svg"))}">${icon("download")} ${esc(t("holo_export_svg"))}</button>
+            <button type="button" class="btn sm" data-holo="export-png" title="${esc(t("holo_export_png"))}">${esc(t("holo_export_png"))}</button>
           </div>
-
-          <button class="btn icon-btn sm" data-holo="export-svg" title="Export as SVG">${icon("download")}</button>
         </div>
 
-        <div class="hologram-viewport" id="holo-vp-${t.id}">
-          <div class="hologram-canvas" id="holo-canvas-${t.id}" style="transform: translate(${t.panX || 60}px, ${t.panY || 60}px) scale(${t.zoom || 1});">
-            <svg class="hologram-svg-layer" id="holo-svg-${t.id}">
+        <div class="hologram-viewport" id="holo-vp-${tabObj.id}">
+          <div class="hologram-canvas" id="holo-canvas-${tabObj.id}" style="transform: translate(${tabObj.panX ?? 60}px, ${tabObj.panY ?? 60}px) scale(${tabObj.zoom || 1});">
+            <svg class="hologram-svg-layer" id="holo-svg-${tabObj.id}">
               <defs>
                 <marker id="holo-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="var(--accent)" />
@@ -1565,40 +2125,43 @@ const Database = (() => {
                   <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#0ea5e9" />
                 </marker>
               </defs>
-              <g class="hologram-edges-group" id="holo-edges-${t.id}"></g>
+              <g class="hologram-edges-group" id="holo-edges-${tabObj.id}"></g>
             </svg>
 
-            <div class="hologram-nodes-layer" id="holo-nodes-${t.id}">
-              ${tables.map((tb) => {
-                const pos = (t.positions && t.positions[tb.name]) || { x: 0, y: 0 };
-                const isMatch = !filter || tb.name.toLowerCase().includes(filter);
-                const cols = t.compact
-                  ? tb.columns.filter((col) => col.pk || relations.some((r) => (r.source_table === tb.name && r.source_col === col.name) || (r.target_table === tb.name && r.target_col === col.name)))
-                  : tb.columns;
-
+            <div class="hologram-nodes-layer" id="holo-nodes-${tabObj.id}">
+              ${displayTables.map((tb) => {
+                const pos = (tabObj.positions && tabObj.positions[tb.name]) || { x: 0, y: 0 };
+                const cols = holoVisibleCols(tabObj, tb, visibleRelations);
+                const tableTextMatch = !filter || tb.name.toLowerCase().includes(filter) || (tb.columns || []).some((col) => col.name.toLowerCase().includes(filter));
+                const isSelected = tabObj.selectedTable === tb.name;
+                const isNeighbor = !isSelected && focusSet && focusSet.has(tb.name);
+                const isDimmed = !tableTextMatch || (focusSet && !focusSet.has(tb.name));
                 return `
-                  <div class="hologram-card ${isMatch ? "" : "dimmed"}" id="holo-card-${t.id}-${esc(tb.name)}"
+                  <div class="hologram-card ${isSelected ? "selected" : ""} ${isNeighbor ? "neighbor" : ""} ${isDimmed ? "dimmed" : ""}" id="holo-card-${tabObj.id}-${esc(tb.name)}"
                     data-table="${esc(tb.name)}"
-                    style="transform: translate3d(${pos.x}px, ${pos.y}px, 0); width: 250px;">
+                    style="transform: translate3d(${pos.x}px, ${pos.y}px, 0);">
                     <div class="hologram-card-head" data-card-drag="${esc(tb.name)}">
                       ${icon("grid")}
                       <span class="hologram-card-name" title="${esc(tb.name)}">${esc(tb.name)}</span>
-                      ${tb.rows !== null ? `<span class="hologram-card-badge">${fmtNum(tb.rows)}</span>` : ""}
+                      ${tb.rows !== null && tb.rows !== undefined ? `<span class="hologram-card-badge">${fmtNum(tb.rows)}</span>` : ""}
                       <div class="hologram-card-actions">
-                        <button class="btn ghost icon-btn xs" data-holo-action="model" data-table="${esc(tb.name)}" title="Generate Eloquent Model">${icon("code")}</button>
-                        <button class="btn ghost icon-btn xs" data-holo-action="migration" data-table="${esc(tb.name)}" title="Generate Migration">${icon("file")}</button>
-                        <button class="btn ghost icon-btn xs" data-holo-action="seed" data-table="${esc(tb.name)}" title="Seed Dummy Data">${icon("zap")}</button>
-                        <button class="btn ghost icon-btn xs" data-holo-action="data" data-table="${esc(tb.name)}" title="View Data">${icon("eye")}</button>
-                        <button class="btn ghost icon-btn xs" data-holo-action="structure" data-table="${esc(tb.name)}" title="View Structure">${icon("wrench")}</button>
+                        <button type="button" class="btn ghost icon-btn xs" data-holo-action="model" data-table="${esc(tb.name)}" title="Model">${icon("code")}</button>
+                        <button type="button" class="btn ghost icon-btn xs" data-holo-action="migration" data-table="${esc(tb.name)}" title="Migration">${icon("file")}</button>
+                        <button type="button" class="btn ghost icon-btn xs" data-holo-action="seed" data-table="${esc(tb.name)}" title="Seed">${icon("zap")}</button>
+                        <button type="button" class="btn ghost icon-btn xs" data-holo-action="data" data-table="${esc(tb.name)}" title="${esc(t("holo_open_table"))}">${icon("eye")}</button>
                       </div>
                     </div>
                     <div class="hologram-card-body">
                       ${cols.map((col) => {
-                        const isFk = relations.some((r) => r.source_table === tb.name && r.source_col === col.name);
+                        const isFk = visibleRelations.some((r) => r.source_table === tb.name && r.source_col === col.name);
+                        const isColMatch = Boolean(filter && col.name.toLowerCase().includes(filter));
+                        const isRelHighlight = (selRelObj && ((selRelObj.source_table === tb.name && selRelObj.source_col === col.name) || (selRelObj.target_table === tb.name && selRelObj.target_col === col.name)));
                         return `
-                          <div class="hologram-col-row ${col.pk ? "pk" : ""}" data-col="${esc(col.name)}" data-table="${esc(tb.name)}">
+                          <div class="hologram-col-row ${col.pk ? "pk" : ""} ${isColMatch ? "col-match" : ""} ${isRelHighlight ? "highlighted" : ""}" data-col="${esc(col.name)}" data-table="${esc(tb.name)}">
                             <span class="hologram-port left" data-port="left" data-table="${esc(tb.name)}" data-col="${esc(col.name)}"></span>
-                            ${col.pk ? `<span class="hologram-tag pk">PK</span>` : isFk ? `<span class="hologram-tag fk">FK</span>` : ""}
+                            ${col.pk ? `<span class="hologram-tag pk">PK</span>` : ""}
+                            ${isFk ? `<span class="hologram-tag fk">FK</span>` : ""}
+                            ${!col.pk && col.unique ? `<span class="hologram-tag uq">UQ</span>` : ""}
                             <span class="hologram-col-name" title="${esc(col.name)}">${esc(col.name)}</span>
                             <span class="hologram-col-type" title="${esc(col.type)}">${esc((col.type || "").split("(")[0])}</span>
                             <span class="hologram-port right" data-port="right" data-table="${esc(tb.name)}" data-col="${esc(col.name)}"></span>
@@ -1610,89 +2173,197 @@ const Database = (() => {
             </div>
           </div>
 
+          ${hologramInspectorHtml(tabObj, graph)}
+
+          ${tabObj.showLegend ? `
+          <div class="hologram-legend-popover">
+            <div class="hologram-legend-row"><span class="hologram-legend-line"></span><span>${esc(t("holo_explicit_fk"))}</span></div>
+            <div class="hologram-legend-row"><span class="hologram-legend-line inferred"></span><span>${esc(t("holo_inferred_fk"))}</span></div>
+            <div class="hologram-legend-row"><span class="hologram-tag pk">PK</span><span>Primary Key</span></div>
+            <div class="hologram-legend-row"><span class="hologram-tag fk">FK</span><span>Foreign Key</span></div>
+            <div class="hologram-legend-row"><span class="hologram-tag uq">UQ</span><span>Unique Index</span></div>
+          </div>` : ""}
+
+          ${tabObj.showMinimap !== false ? `<div class="hologram-minimap" id="holo-minimap-${tabObj.id}"></div>` : ""}
+
           <div class="hologram-stats-floating">
-            <span><b>${tables.length}</b> tables</span>
+            <span><b>${displayTables.length}</b> ${esc(t("db_tables"))}</span>
             <span>·</span>
-            <span><b>${relations.length}</b> relationships</span>
-            ${relations.some((r) => r.inferred) ? `<span style="color:#0ea5e9;">(${relations.filter((r) => r.inferred).length} inferred)</span>` : ""}
+            <span><b>${visibleRelations.length}</b> links</span>
+            ${isolatedSet.size ? `<span>· <b>${isolatedSet.size}</b> ${esc(t("holo_isolated_tables"))}</span>` : ""}
+            ${(tabObj.selectedTable || tabObj.selectedRel) ? `<button type="button" class="btn ghost xs" data-holo="clear-focus">${icon("x")} ${esc(t("holo_clear_focus"))}</button>` : ""}
+          </div>
+
+          <div class="hologram-controls-floating">
+            <button type="button" class="btn ghost icon-btn sm" data-holo="zoom-out" title="${esc(t("holo_zoom_out"))}">${icon("minus")}</button>
+            <button type="button" class="btn ghost sm" data-holo="zoom-reset" data-holo-zoom-pct title="100%">${Math.round((tabObj.zoom || 1) * 100)}%</button>
+            <button type="button" class="btn ghost icon-btn sm" data-holo="zoom-in" title="${esc(t("holo_zoom_in"))}">${icon("plus")}</button>
+            <button type="button" class="btn ghost icon-btn sm" data-holo="fit" title="${esc(t("holo_fit"))}">${icon("maximize")}</button>
+            <button type="button" class="btn ghost icon-btn sm ${tabObj.showMinimap !== false ? "active" : ""}" data-holo="toggle-minimap" title="${esc(t("holo_minimap"))}">${icon("map")}</button>
+            <button type="button" class="btn ghost icon-btn sm ${tabObj.showLegend ? "active" : ""}" data-holo="toggle-legend" title="${esc(t("holo_legend"))}">${icon("info")}</button>
           </div>
         </div>
       </div>`;
   }
 
-  function drawHologramEdges(t, root) {
-    const svgGroup = $("#holo-edges-" + t.id, root);
-    if (!svgGroup || !t.data || !t.data.relations) return;
-    const relations = t.data.relations;
-    const filter = (t.filter || "").toLowerCase().trim();
+  function updateHoloMinimap(tabObj, root = document) {
+    const mm = $(`#holo-minimap-${tabObj.id}`, root);
+    const vp = $(`#holo-vp-${tabObj.id}`, root);
+    if (!mm || !vp || !tabObj.data?.tables?.length) return;
+    const { tables, isolatedSet } = buildHoloGraph(tabObj);
+    const shown = tabObj.hideIsolated ? tables.filter((tb) => !isolatedSet.has(tb.name)) : tables;
+    if (!shown.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    shown.forEach((tb) => {
+      const p = tabObj.positions[tb.name] || { x: 0, y: 0 };
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x + 256);
+      maxY = Math.max(maxY, p.y + 240);
+    });
+    const pad = 40;
+    const vx = minX - pad;
+    const vy = minY - pad;
+    const vw = Math.max(400, maxX - minX + pad * 2);
+    const vh = Math.max(300, maxY - minY + pad * 2);
+    const rect = vp.getBoundingClientRect();
+    const zoom = tabObj.zoom || 1;
+    const panX = tabObj.panX ?? 60;
+    const panY = tabObj.panY ?? 60;
+    const camX = -panX / zoom;
+    const camY = -panY / zoom;
+    const camW = rect.width / zoom;
+    const camH = rect.height / zoom;
+    mm.dataset.vx = vx;
+    mm.dataset.vy = vy;
+    mm.dataset.vw = vw;
+    mm.dataset.vh = vh;
+    mm.innerHTML = `<svg viewBox="${vx} ${vy} ${vw} ${vh}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">
+      ${shown.map((tb) => {
+        const p = tabObj.positions[tb.name] || { x: 0, y: 0 };
+        const active = tabObj.selectedTable === tb.name;
+        return `<rect x="${p.x}" y="${p.y}" width="256" height="140" rx="14" fill="${active ? "var(--accent)" : "var(--border-strong)"}" opacity="${active ? "0.9" : "0.5"}"/>`;
+      }).join("")}
+      <rect x="${camX}" y="${camY}" width="${camW}" height="${camH}" fill="var(--accent)" fill-opacity="0.1" stroke="var(--accent)" stroke-width="${Math.max(8, vw * 0.008)}"/>
+    </svg>`;
+  }
+
+  function holoAnchorY(tabObj, tableName, colName, cardEl) {
+    const pos = tabObj.positions[tableName] || { x: 0, y: 0 };
+    if (!cardEl) return pos.y + 38;
+    const head = $(".hologram-card-head", cardEl);
+    const body = $(".hologram-card-body", cardEl);
+    const row = $(`[data-col="${CSS.escape(colName)}"]`, cardEl);
+    if (!row || !body) return pos.y + (head ? head.offsetHeight / 2 : 20);
+    const headH = head ? head.offsetHeight : 34;
+    const rawRelY = row.offsetTop - body.scrollTop + (row.offsetHeight / 2 || 11);
+    const clampedRelY = Math.max(headH + 4, Math.min(headH + body.clientHeight - 4, rawRelY));
+    return pos.y + clampedRelY;
+  }
+
+  function drawHologramEdges(tabObj, root) {
+    const svgGroup = $("#holo-edges-" + tabObj.id, root);
+    if (!svgGroup || !tabObj.data || !tabObj.data.relations) return;
+    const { visibleRelations, isolatedSet } = buildHoloGraph(tabObj);
+    const filter = (tabObj.filter || "").toLowerCase().trim();
+    const cardWidth = 256;
 
     let pathsHtml = "";
-    relations.forEach((rel) => {
-      const sp = t.positions[rel.source_table];
-      const tp = t.positions[rel.target_table];
+    visibleRelations.forEach((rel) => {
+      if (tabObj.hideIsolated && (isolatedSet.has(rel.source_table) || isolatedSet.has(rel.target_table))) return;
+      const sp = tabObj.positions[rel.source_table];
+      const tp = tabObj.positions[rel.target_table];
       if (!sp || !tp) return;
 
-      const sourceCard = $(`#holo-card-${t.id}-${CSS.escape(rel.source_table)}`, root);
-      const targetCard = $(`#holo-card-${t.id}-${CSS.escape(rel.target_table)}`, root);
+      const sourceCard = $(`#holo-card-${tabObj.id}-${CSS.escape(rel.source_table)}`, root);
+      const targetCard = $(`#holo-card-${tabObj.id}-${CSS.escape(rel.target_table)}`, root);
 
-      let sy = sp.y + 35;
-      let ty = tp.y + 35;
+      const sy = holoAnchorY(tabObj, rel.source_table, rel.source_col, sourceCard);
+      const ty = holoAnchorY(tabObj, rel.target_table, rel.target_col, targetCard);
 
-      if (sourceCard) {
-        const row = $(`[data-col="${CSS.escape(rel.source_col)}"]`, sourceCard);
-        if (row) sy = sp.y + row.offsetTop + 11;
+      let sx, tx, c1x, c1y, c2x, c2y;
+      if (rel.source_table === rel.target_table) {
+        sx = sp.x + cardWidth;
+        tx = tp.x + cardWidth;
+        c1x = sx + 64;
+        c1y = sy - 24;
+        c2x = tx + 64;
+        c2y = ty + 24;
+      } else {
+        const isRight = tp.x >= sp.x;
+        sx = isRight ? sp.x + cardWidth : sp.x;
+        tx = isRight ? tp.x : tp.x + cardWidth;
+        const dx = Math.max(52, Math.abs(tx - sx) * 0.45);
+        c1x = sx + (isRight ? dx : -dx);
+        c1y = sy;
+        c2x = tx + (isRight ? -dx : dx);
+        c2y = ty;
       }
-      if (targetCard) {
-        const row = $(`[data-col="${CSS.escape(rel.target_col)}"]`, targetCard);
-        if (row) ty = tp.y + row.offsetTop + 11;
-      }
+      const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
 
-      const isRight = tp.x >= sp.x;
-      const sx = isRight ? sp.x + 250 : sp.x;
-      const tx = isRight ? tp.x : tp.x + 250;
-      const dx = Math.max(50, Math.abs(tx - sx) * 0.45);
-      const d = `M ${sx} ${sy} C ${sx + (isRight ? dx : -dx)} ${sy}, ${tx + (isRight ? -dx : dx)} ${ty}, ${tx} ${ty}`;
+      const matchFilter = !filter
+        || rel.source_table.toLowerCase().includes(filter)
+        || rel.target_table.toLowerCase().includes(filter)
+        || rel.source_col.toLowerCase().includes(filter)
+        || rel.target_col.toLowerCase().includes(filter);
+      const isSelectedEdge = tabObj.selectedRel === rel.id;
+      const isFocusedByTable = tabObj.selectedTable && (rel.source_table === tabObj.selectedTable || rel.target_table === tabObj.selectedTable);
+      const hasFocus = Boolean(tabObj.selectedTable || tabObj.selectedRel);
+      const isHover = tabObj.hoverRel === rel.id || (tabObj.hoverTable && (rel.source_table === tabObj.hoverTable || rel.target_table === tabObj.hoverTable));
 
-      const isDimmed = filter && (!rel.source_table.toLowerCase().includes(filter) && !rel.target_table.toLowerCase().includes(filter));
-      const isHighlighted = t.hoverTable && (rel.source_table === t.hoverTable || rel.target_table === t.hoverTable);
-      const isRelHover = t.hoverRel === rel.id;
-
+      const isDimmed = !matchFilter || (hasFocus && !isSelectedEdge && !isFocusedByTable && !isHover);
       const cls = ["hologram-edge"];
       if (rel.inferred) cls.push("inferred");
       if (isDimmed) cls.push("dimmed");
-      if (isHighlighted || isRelHover) cls.push("highlighted");
+      if (isSelectedEdge) cls.push("selected");
+      else if (isFocusedByTable || isHover) cls.push("highlighted");
 
       const marker = rel.inferred ? "url(#holo-arrow-inferred)" : "url(#holo-arrow)";
-      const title = `${esc(rel.source_table)}.${esc(rel.source_col)} ➔ ${esc(rel.target_table)}.${esc(rel.target_col)}${rel.on_delete ? ` (ON DELETE ${esc(rel.on_delete)})` : ""}${rel.inferred ? " [Inferred]" : ""}`;
+      const title = `${esc(rel.source_table)}.${esc(rel.source_col)} → ${esc(rel.target_table)}.${esc(rel.target_col)}${rel.on_delete ? ` (ON DELETE ${esc(rel.on_delete)})` : ""}${rel.inferred ? " [Auto]" : ""}`;
 
-      pathsHtml += `<path d="${d}" class="${cls.join(" ")}" data-rel="${esc(rel.id)}" data-source="${esc(rel.source_table)}" data-target="${esc(rel.target_table)}" marker-end="${marker}"><title>${title}</title></path>`;
+      pathsHtml += `<path d="${d}" class="hologram-edge-hit" data-rel-hit="${esc(rel.id)}"><title>${title}</title></path>`;
+      pathsHtml += `<path d="${d}" class="${cls.join(" ")}" data-rel="${esc(rel.id)}" marker-end="${marker}"><title>${title}</title></path>`;
+
+      if (isSelectedEdge || isFocusedByTable || isHover) {
+        const mx = 0.125 * sx + 0.375 * c1x + 0.375 * c2x + 0.125 * tx;
+        const my = 0.125 * sy + 0.375 * c1y + 0.375 * c2y + 0.125 * ty;
+        const lbl = `${rel.source_col} → ${rel.target_col}`;
+        const bw = Math.min(200, Math.max(66, lbl.length * 6.4 + 14));
+        pathsHtml += `<g style="pointer-events:none;">
+          <rect x="${mx - bw / 2}" y="${my - 10}" width="${bw}" height="18" class="hologram-edge-label-bg"/>
+          <text x="${mx}" y="${my + 3}" text-anchor="middle" class="hologram-edge-label-text">${esc(lbl)}</text>
+        </g>`;
+      }
     });
 
     svgGroup.innerHTML = pathsHtml;
+    updateHoloMinimap(tabObj, root);
   }
 
-  function updateHologramTransform(t) {
-    const canvas = $(`#holo-canvas-${t.id}`);
+  function updateHologramTransform(tabObj) {
+    const canvas = $(`#holo-canvas-${tabObj.id}`);
     if (canvas) {
-      canvas.style.transform = `translate(${t.panX || 60}px, ${t.panY || 60}px) scale(${t.zoom || 1})`;
+      canvas.style.transform = `translate(${tabObj.panX ?? 60}px, ${tabObj.panY ?? 60}px) scale(${tabObj.zoom || 1})`;
     }
-    const zoomBtn = $(`[data-holo="zoom-reset"]`);
-    if (zoomBtn) {
-      zoomBtn.textContent = `${Math.round((t.zoom || 1) * 100)}%`;
-    }
+    const zoomBtn = $(`[data-holo-zoom-pct]`);
+    if (zoomBtn) zoomBtn.textContent = `${Math.round((tabObj.zoom || 1) * 100)}%`;
+    updateHoloMinimap(tabObj);
   }
 
-  function fitHologram(t) {
-    if (!t.data || !t.data.tables || !t.data.tables.length) return;
-    const vp = $(`#holo-vp-${t.id}`);
+  function fitHologram(tabObj) {
+    if (!tabObj.data || !tabObj.data.tables || !tabObj.data.tables.length) return;
+    const vp = $(`#holo-vp-${tabObj.id}`);
     if (!vp) return;
+    const { tables, isolatedSet } = buildHoloGraph(tabObj);
+    const shown = tabObj.hideIsolated ? tables.filter((tb) => !isolatedSet.has(tb.name)) : tables;
+    if (!shown.length) return;
     const rect = vp.getBoundingClientRect();
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    t.data.tables.forEach((tb) => {
-      const p = t.positions[tb.name] || { x: 0, y: 0 };
+    shown.forEach((tb) => {
+      const p = tabObj.positions[tb.name] || { x: 0, y: 0 };
       minX = Math.min(minX, p.x);
       minY = Math.min(minY, p.y);
-      maxX = Math.max(maxX, p.x + 250);
+      maxX = Math.max(maxX, p.x + 256);
       maxY = Math.max(maxY, p.y + 240);
     });
     const padding = 60;
@@ -1700,47 +2371,50 @@ const Database = (() => {
     const h = (maxY - minY) + padding * 2;
     const scaleX = rect.width / w;
     const scaleY = rect.height / h;
-    t.zoom = Math.min(1.2, Math.max(0.3, Math.min(scaleX, scaleY)));
-    t.panX = (rect.width - (maxX - minX) * t.zoom) / 2 - minX * t.zoom;
-    t.panY = (rect.height - (maxY - minY) * t.zoom) / 2 - minY * t.zoom;
-    updateHologramTransform(t);
+    tabObj.zoom = Math.min(1.2, Math.max(0.25, Math.min(scaleX, scaleY)));
+    tabObj.panX = (rect.width - (maxX - minX) * tabObj.zoom) / 2 - minX * tabObj.zoom;
+    tabObj.panY = (rect.height - (maxY - minY) * tabObj.zoom) / 2 - minY * tabObj.zoom;
+    updateHologramTransform(tabObj);
   }
 
-  function bindHologramEvents(t, root) {
-    const vp = $(`#holo-vp-${t.id}`, root);
-    const canvas = $(`#holo-canvas-${t.id}`, root);
+  function bindHologramEvents(tabObj, root) {
+    const vp = $(`#holo-vp-${tabObj.id}`, root);
+    const canvas = $(`#holo-canvas-${tabObj.id}`, root);
     if (!vp || !canvas) return;
 
-    drawHologramEdges(t, root);
+    drawHologramEdges(tabObj, root);
 
-    // Card Dragging
+    // Card Dragging + click-to-focus selection (only if not dragged > 4px)
     $$("[data-card-drag]", root).forEach((head) => {
       head.addEventListener("mousedown", (e) => {
         if (e.target.closest("button")) return;
         e.stopPropagation();
         const tableName = head.dataset.cardDrag;
-        const card = $(`#holo-card-${t.id}-${CSS.escape(tableName)}`, root);
+        const card = $(`#holo-card-${tabObj.id}-${CSS.escape(tableName)}`, root);
         if (!card) return;
         const startX = e.clientX, startY = e.clientY;
-        const orig = { ...(t.positions[tableName] || { x: 0, y: 0 }) };
+        const orig = { ...(tabObj.positions[tableName] || { x: 0, y: 0 }) };
+        let moved = 0;
 
         function onMove(ev) {
-          const dx = (ev.clientX - startX) / (t.zoom || 1);
-          const dy = (ev.clientY - startY) / (t.zoom || 1);
-          t.positions[tableName] = {
-            x: Math.round(orig.x + dx),
-            y: Math.round(orig.y + dy)
-          };
-          card.style.transform = `translate3d(${t.positions[tableName].x}px, ${t.positions[tableName].y}px, 0)`;
-          drawHologramEdges(t, root);
+          moved = Math.max(moved, Math.abs(ev.clientX - startX), Math.abs(ev.clientY - startY));
+          const dx = (ev.clientX - startX) / (tabObj.zoom || 1);
+          const dy = (ev.clientY - startY) / (tabObj.zoom || 1);
+          tabObj.positions[tableName] = { x: Math.round(orig.x + dx), y: Math.round(orig.y + dy) };
+          card.style.transform = `translate3d(${tabObj.positions[tableName].x}px, ${tabObj.positions[tableName].y}px, 0)`;
+          drawHologramEdges(tabObj, root);
         }
 
         function onUp() {
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
-          try {
-            localStorage.setItem(`ld_holo_${t.conn}_${t.db}`, JSON.stringify(t.positions));
-          } catch {}
+          if (moved <= 4) {
+            tabObj.selectedTable = tabObj.selectedTable === tableName ? null : tableName;
+            tabObj.selectedRel = null;
+            renderMain();
+          } else {
+            try { localStorage.setItem(`ld_holo_${tabObj.conn}_${tabObj.db}`, JSON.stringify(tabObj.positions)); } catch {}
+          }
         }
 
         window.addEventListener("mousemove", onMove);
@@ -1748,23 +2422,80 @@ const Database = (() => {
       });
     });
 
-    // Canvas Panning
+    // Clicking inside card body selects card too (without interfering with scrolling or buttons)
+    $$(".hologram-card-body", root).forEach((body) => {
+      let rafId = null;
+      body.addEventListener("scroll", () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          drawHologramEdges(tabObj, root);
+        });
+      });
+      body.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const card = body.closest(".hologram-card");
+        if (!card) return;
+        tabObj.selectedTable = card.dataset.table;
+        tabObj.selectedRel = null;
+        renderMain();
+      });
+    });
+
+    // Edge click & hover delegation inside SVG layer
+    const svgLayer = $(`#holo-svg-${tabObj.id}`, root);
+    if (svgLayer) {
+      svgLayer.addEventListener("click", (e) => {
+        const hit = e.target.closest("[data-rel-hit], [data-rel]");
+        if (!hit) return;
+        e.stopPropagation();
+        const relId = hit.dataset.relHit || hit.dataset.rel;
+        tabObj.selectedRel = tabObj.selectedRel === relId ? null : relId;
+        tabObj.selectedTable = null;
+        renderMain();
+      });
+      svgLayer.addEventListener("mouseover", (e) => {
+        const hit = e.target.closest("[data-rel-hit], [data-rel]");
+        const nextHover = hit ? (hit.dataset.relHit || hit.dataset.rel) : null;
+        if (nextHover !== tabObj.hoverRel) {
+          tabObj.hoverRel = nextHover;
+          drawHologramEdges(tabObj, root);
+        }
+      });
+      svgLayer.addEventListener("mouseout", (e) => {
+        if (!e.relatedTarget || !svgLayer.contains(e.relatedTarget)) {
+          if (tabObj.hoverRel) {
+            tabObj.hoverRel = null;
+            drawHologramEdges(tabObj, root);
+          }
+        }
+      });
+    }
+
+    // Canvas Panning + click-empty to clear selection
     vp.addEventListener("mousedown", (e) => {
-      if (e.target.closest(".hologram-card") || e.target.closest("button") || e.target.closest("input")) return;
+      if (e.target.closest(".hologram-card, .hologram-inspector, .hologram-minimap, .hologram-controls-floating, .hologram-stats-floating, .hologram-legend-popover, button, input, select, [data-rel-hit], [data-rel]")) return;
       vp.classList.add("panning");
       const startX = e.clientX, startY = e.clientY;
-      const startPanX = t.panX || 60, startPanY = t.panY || 60;
+      const startPanX = tabObj.panX ?? 60, startPanY = tabObj.panY ?? 60;
+      let moved = 0;
 
       function onMove(ev) {
-        t.panX = startPanX + (ev.clientX - startX);
-        t.panY = startPanY + (ev.clientY - startY);
-        updateHologramTransform(t);
+        moved = Math.max(moved, Math.abs(ev.clientX - startX), Math.abs(ev.clientY - startY));
+        tabObj.panX = startPanX + (ev.clientX - startX);
+        tabObj.panY = startPanY + (ev.clientY - startY);
+        updateHologramTransform(tabObj);
       }
 
       function onUp() {
         vp.classList.remove("panning");
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        if (moved <= 3 && (tabObj.selectedTable || tabObj.selectedRel)) {
+          tabObj.selectedTable = null;
+          tabObj.selectedRel = null;
+          renderMain();
+        }
       }
 
       window.addEventListener("mousemove", onMove);
@@ -1775,55 +2506,121 @@ const Database = (() => {
     vp.addEventListener("wheel", (e) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      const newZoom = Math.min(Math.max((t.zoom || 1) * factor, 0.25), 2.5);
+      const newZoom = Math.min(Math.max((tabObj.zoom || 1) * factor, 0.25), 2.5);
       const rect = vp.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
-      t.panX = mouseX - (mouseX - (t.panX || 60)) * (newZoom / (t.zoom || 1));
-      t.panY = mouseY - (mouseY - (t.panY || 60)) * (newZoom / (t.zoom || 1));
-      t.zoom = newZoom;
-      updateHologramTransform(t);
+      tabObj.panX = mouseX - (mouseX - (tabObj.panX ?? 60)) * (newZoom / (tabObj.zoom || 1));
+      tabObj.panY = mouseY - (mouseY - (tabObj.panY ?? 60)) * (newZoom / (tabObj.zoom || 1));
+      tabObj.zoom = newZoom;
+      updateHologramTransform(tabObj);
     }, { passive: false });
+
+    // Minimap click-to-pan
+    const mm = $(`#holo-minimap-${tabObj.id}`, root);
+    if (mm) {
+      const panToMinimapEvent = (ev) => {
+        const box = mm.getBoundingClientRect();
+        const vx = Number(mm.dataset.vx || 0);
+        const vy = Number(mm.dataset.vy || 0);
+        const vw = Number(mm.dataset.vw || 1000);
+        const vh = Number(mm.dataset.vh || 600);
+        const rx = Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width));
+        const ry = Math.max(0, Math.min(1, (ev.clientY - box.top) / box.height));
+        const worldX = vx + rx * vw;
+        const worldY = vy + ry * vh;
+        const vpRect = vp.getBoundingClientRect();
+        const z = tabObj.zoom || 1;
+        tabObj.panX = vpRect.width / 2 - worldX * z;
+        tabObj.panY = vpRect.height / 2 - worldY * z;
+        updateHologramTransform(tabObj);
+      };
+      mm.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        panToMinimapEvent(e);
+        const onMmMove = (ev) => panToMinimapEvent(ev);
+        const onMmUp = () => {
+          window.removeEventListener("mousemove", onMmMove);
+          window.removeEventListener("mouseup", onMmUp);
+        };
+        window.addEventListener("mousemove", onMmMove);
+        window.addEventListener("mouseup", onMmUp);
+      });
+    }
 
     // Table Hover Highlighting
     $$(".hologram-card", root).forEach((card) => {
       card.addEventListener("mouseenter", () => {
-        t.hoverTable = card.dataset.table;
+        tabObj.hoverTable = card.dataset.table;
         card.classList.add("highlighted");
-        drawHologramEdges(t, root);
+        drawHologramEdges(tabObj, root);
       });
       card.addEventListener("mouseleave", () => {
-        t.hoverTable = null;
+        tabObj.hoverTable = null;
         card.classList.remove("highlighted");
-        drawHologramEdges(t, root);
+        drawHologramEdges(tabObj, root);
       });
     });
 
-    // Search filter input
+    // Live Search across table names & column names
     const searchInput = $("[data-holo-search]", root);
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
-        t.filter = e.target.value;
-        const val = t.filter.toLowerCase().trim();
-        $$(".hologram-card", root).forEach((c) => {
-          c.classList.toggle("dimmed", Boolean(val && !c.dataset.table.toLowerCase().includes(val)));
+        tabObj.filter = e.target.value;
+        const val = tabObj.filter.toLowerCase().trim();
+        let matched = 0;
+        $$(".hologram-card", root).forEach((card) => {
+          const tableMatch = card.dataset.table.toLowerCase().includes(val);
+          let anyColMatch = false;
+          $$(".hologram-col-row", card).forEach((row) => {
+            const colMatch = Boolean(val && row.dataset.col.toLowerCase().includes(val));
+            row.classList.toggle("col-match", colMatch);
+            if (colMatch) anyColMatch = true;
+          });
+          const hit = !val || tableMatch || anyColMatch;
+          if (hit) matched++;
+          card.classList.toggle("dimmed", !hit);
         });
-        drawHologramEdges(t, root);
+        const badge = $("[data-holo-match-count]", root);
+        if (badge) badge.textContent = `${matched} ${t("holo_matches")}`;
+        drawHologramEdges(tabObj, root);
       });
     }
+
+    // Toolbar dropdowns (layout & edge filter)
+    $("[data-holo-layout]", root)?.addEventListener("change", (e) => {
+      tabObj.layoutMode = e.target.value;
+      autoLayout(tabObj, true);
+      renderMain();
+    });
+    $("[data-holo-edge-filter]", root)?.addEventListener("change", (e) => {
+      tabObj.edgeFilter = e.target.value;
+      renderMain();
+    });
   }
 
-  function exportHologramSvg(t) {
-    if (!t.data || !t.data.tables) return;
-    const tables = t.data.tables;
-    const relations = t.data.relations || [];
+  function exportHologramSvg(tabObj, { asPng = false } = {}) {
+    if (!tabObj.data || !tabObj.data.tables) return;
+    const { tables, visibleRelations, isolatedSet } = buildHoloGraph(tabObj);
+    const exportTables = tabObj.hideIsolated ? tables.filter((tb) => !isolatedSet.has(tb.name)) : tables;
+    if (!exportTables.length) return;
+    const cardW = 256;
+    const headerH = 34;
+    const rowH = 22;
+
+    const cardMetrics = {};
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    tables.forEach((tb) => {
-      const p = t.positions[tb.name] || { x: 0, y: 0 };
+    exportTables.forEach((tb) => {
+      const p = tabObj.positions[tb.name] || { x: 0, y: 0 };
+      const cols = holoVisibleCols(tabObj, tb, visibleRelations);
+      const h = headerH + Math.max(1, cols.length) * rowH + 10;
+      const colY = {};
+      cols.forEach((col, i) => { colY[col.name] = p.y + headerH + 6 + i * rowH + rowH / 2; });
+      cardMetrics[tb.name] = { x: p.x, y: p.y, h, cols, colY };
       minX = Math.min(minX, p.x);
       minY = Math.min(minY, p.y);
-      maxX = Math.max(maxX, p.x + 260);
-      maxY = Math.max(maxY, p.y + 300);
+      maxX = Math.max(maxX, p.x + cardW);
+      maxY = Math.max(maxY, p.y + h);
     });
     const padding = 50;
     const width = Math.max(600, (maxX - minX) + padding * 2);
@@ -1835,51 +2632,90 @@ const Database = (() => {
     svg += `<style>
       .bg { fill: #18181b; }
       .card { fill: #27272a; stroke: #3f3f46; stroke-width: 1; rx: 8; }
+      .card-hd { fill: #202024; }
       .head { font-family: sans-serif; font-weight: bold; font-size: 13px; fill: #f4f4f5; }
-      .col { font-family: sans-serif; font-size: 11px; fill: #a1a1aa; }
+      .col { font-family: monospace; font-size: 11px; fill: #d4d4d8; }
       .col-pk { font-weight: bold; fill: #fbbf24; }
-      .edge { fill: none; stroke: var(--accent); stroke-width: 2; opacity: 0.8; }
-      .edge-inf { fill: none; stroke: #0ea5e9; stroke-width: 2; stroke-dasharray: 4 3; opacity: 0.8; }
+      .col-fk { fill: #60a5fa; }
+      .edge { fill: none; stroke: #3b82f6; stroke-width: 2; opacity: 0.85; }
+      .edge-inf { fill: none; stroke: #0ea5e9; stroke-width: 2; stroke-dasharray: 5 4; opacity: 0.85; }
     </style>\n`;
     svg += `<rect width="100%" height="100%" class="bg"/>\n`;
 
-    relations.forEach((r) => {
-      const sp = t.positions[r.source_table];
-      const tp = t.positions[r.target_table];
-      if (!sp || !tp) return;
-      const x1 = sp.x + offsetX + (tp.x > sp.x ? 250 : 0);
-      const y1 = sp.y + offsetY + 60;
-      const x2 = tp.x + offsetX + (tp.x > sp.x ? 0 : 250);
-      const y2 = tp.y + offsetY + 60;
-      const dx = Math.abs(x2 - x1) * 0.5;
+    visibleRelations.forEach((r) => {
+      const sm = cardMetrics[r.source_table];
+      const tm = cardMetrics[r.target_table];
+      if (!sm || !tm) return;
+      const sy = (sm.colY[r.source_col] ?? (sm.y + headerH / 2)) + offsetY;
+      const ty = (tm.colY[r.target_col] ?? (tm.y + headerH / 2)) + offsetY;
+      const isRight = tm.x >= sm.x;
+      const x1 = sm.x + offsetX + (isRight ? cardW : 0);
+      const x2 = tm.x + offsetX + (isRight ? 0 : cardW);
+      const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
       const cls = r.inferred ? "edge-inf" : "edge";
-      svg += `<path d="M ${x1} ${y1} C ${x1 + (x2 > x1 ? dx : -dx)} ${y1}, ${x2 + (x2 > x1 ? -dx : dx)} ${y2}, ${x2} ${y2}" class="${cls}"/>\n`;
+      svg += `<path d="M ${x1} ${sy} C ${x1 + (isRight ? dx : -dx)} ${sy}, ${x2 + (isRight ? -dx : dx)} ${ty}, ${x2} ${ty}" class="${cls}"/>\n`;
     });
 
-    tables.forEach((tb) => {
-      const p = t.positions[tb.name] || { x: 0, y: 0 };
-      const x = p.x + offsetX;
-      const y = p.y + offsetY;
-      const visibleCols = tb.columns.slice(0, 10);
-      const h = 36 + visibleCols.length * 20 + 10;
-      svg += `<rect x="${x}" y="${y}" width="250" height="${h}" class="card"/>\n`;
-      svg += `<text x="${x + 12}" y="${y + 24}" class="head">${esc(tb.name)}</text>\n`;
-      visibleCols.forEach((col, i) => {
-        const cy = y + 46 + i * 20;
-        const cls = col.pk ? "col col-pk" : "col";
-        svg += `<text x="${x + 14}" y="${cy}" class="${cls}">${col.pk ? "🔑 " : ""}${esc(col.name)} (${esc((col.type || "").split("(")[0])})</text>\n`;
+    exportTables.forEach((tb) => {
+      const m = cardMetrics[tb.name];
+      const x = m.x + offsetX;
+      const y = m.y + offsetY;
+      svg += `<rect x="${x}" y="${y}" width="${cardW}" height="${m.h}" class="card"/>\n`;
+      svg += `<text x="${x + 12}" y="${y + 22}" class="head">${esc(tb.name)}</text>\n`;
+      m.cols.forEach((col, i) => {
+        const cy = y + headerH + 6 + i * rowH + 14;
+        const isFk = visibleRelations.some((r) => r.source_table === tb.name && r.source_col === col.name);
+        const cls = col.pk ? "col col-pk" : isFk ? "col col-fk" : "col";
+        const prefix = col.pk ? "[PK] " : isFk ? "[FK] " : col.unique ? "[UQ] " : "     ";
+        svg += `<text x="${x + 10}" y="${cy}" class="${cls}">${prefix}${esc(col.name)} (${esc((col.type || "").split("(")[0])})</text>\n`;
       });
     });
 
     svg += `</svg>`;
-    const blob = new Blob([svg], { type: "image/svg+xml" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `hologram_${t.db}_schema.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast("success", "Schema Exported", `Saved hologram_${t.db}_schema.svg`);
+    if (!asPng) {
+      const blob = new Blob([svg], { type: "image/svg+xml" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `hologram_${tabObj.db}_schema.svg`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("success", "Schema Exported", `Saved hologram_${tabObj.db}_schema.svg`);
+      return;
+    }
+
+    const svgBlob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(2, 4096 / Math.max(width, height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(width * scale);
+      c.height = Math.round(height * scale);
+      const ctx = c.getContext("2d");
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0);
+      URL.revokeObjectURL(url);
+      c.toBlob((pngBlob) => {
+        if (!pngBlob) return toast("error", "PNG export failed");
+        const pngUrl = URL.createObjectURL(pngBlob);
+        const a = document.createElement("a");
+        a.href = pngUrl;
+        a.download = `hologram_${tabObj.db}_schema.png`;
+        a.click();
+        URL.revokeObjectURL(pngUrl);
+        toast("success", "Schema Exported", `Saved hologram_${tabObj.db}_schema.png`);
+      }, "image/png");
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      toast("error", "PNG export failed");
+    };
+    img.src = url;
+  }
+
+  function exportHologramPng(tabObj) {
+    exportHologramSvg(tabObj, { asPng: true });
   }
 
   async function testConnAction(c) {
@@ -2906,14 +3742,14 @@ const Database = (() => {
 
   document.addEventListener("click", async (e) => {
     if (menuEl && !menuEl.contains(e.target)) hideMenu();
-    const t = e.target;
-    if (!inDb(t)) return;
+    const target = e.target;
+    if (!inDb(target)) return;
     let el;
 
-    if ((el = t.closest("[data-close-tab]"))) { e.stopPropagation(); return closeTab(el.dataset.closeTab); }
-    if ((el = t.closest("[data-tab-id]"))) return activate(el.dataset.tabId);
-    if ((el = t.closest("[data-open-conn]"))) return openConn(el.dataset.openConn);
-    if ((el = t.closest("[data-menu]"))) {
+    if ((el = target.closest("[data-close-tab]"))) { e.stopPropagation(); return closeTab(el.dataset.closeTab); }
+    if ((el = target.closest("[data-tab-id]"))) return activate(el.dataset.tabId);
+    if ((el = target.closest("[data-open-conn]")) && !target.closest("[data-db]")) return openConn(el.dataset.openConn);
+    if ((el = target.closest("[data-menu]"))) {
       e.stopPropagation();
       const node = el.closest("[data-conn]");
       const c = conn(node.dataset.conn);
@@ -2922,17 +3758,18 @@ const Database = (() => {
       return showMenu(r.left, r.bottom + 4, items);
     }
 
-    const action = t.closest("[data-db]")?.dataset.db;
+    const action = target.closest("[data-db]")?.dataset.db;
     const current = tab();
     switch (action) {
+      case "toggle-side": S.sideCollapsed = !S.sideCollapsed; return render();
       case "new-conn": return connModal();
       case "refresh-conns": await loadConns(true); for (const id of Object.keys(S.tree)) if (S.tree[id].open && conn(id)) openConn(id, { quiet: true }); return render();
       case "show-system": S.showSystem = true; return renderTree();
-      case "show-all": S.tree[t.closest("[data-conn]").dataset.conn].showAll = true; return renderTree();
+      case "show-all": S.tree[target.closest("[data-conn]").dataset.conn].showAll = true; return renderTree();
       case "query-here": {
         e.stopPropagation();
-        const node = t.closest("[data-conn]");
-        return openTab({ kind: "query", conn: node.dataset.conn, db: node.dataset.dbname });
+        const node = target.closest("[data-conn]");
+        return openTab({ kind: "query", conn: node.dataset.conn, db: node.dataset.dbname || "" });
       }
       case "new-query": {
         const base = current || { conn: S.conns[0]?.id, db: S.conns[0]?.database || "" };
@@ -2956,16 +3793,18 @@ const Database = (() => {
       case "add-row": current.inserts.unshift({}); renderTabs(); renderMain(); {
         const first = $("#dbm-content tr.new td[data-new-cell]");
         const visible = current.data.columns.filter((c) => !c.hidden);
-        const target = visible.find((c) => !c.auto);
-        const cell = target ? $(`#dbm-content tr[data-new="0"] td[data-new-cell="${CSS.escape(target.name)}"]`) : first;
+        const firstCol = visible.find((c) => !c.auto);
+        const cell = firstCol ? $(`#dbm-content tr[data-new="0"] td[data-new-cell="${CSS.escape(firstCol.name)}"]`) : first;
         if (cell) startEdit(cell);
       }
         return;
-      case "drop-new": current.inserts.splice(+t.closest("[data-new]").dataset.new, 1); renderTabs(); return renderMain();
+      case "drop-new": current.inserts.splice(+target.closest("[data-new]").dataset.new, 1); renderTabs(); return renderMain();
       case "delete-rows": current.selected.forEach((ri) => current.deletes.add(ri)); current.selected = new Set(); renderTabs(); return renderMain();
       case "discard": current.edits = new Map(); current.inserts = []; current.deletes = new Set(); renderTabs(); return renderMain();
       case "save": return saveChanges(current);
       case "export-table": return showMenu(e.clientX, e.clientY, ["sql", "csv", "json"].map((f) => ({ label: `Export as ${f.toUpperCase()}…`, icon: "download", run: () => exportData(current.conn, current.db, [current.table], f) })));
+      case "export-query-csv": return exportQueryResult(current?.results?.[current.resultIndex], "csv");
+      case "export-query-json": return exportQueryResult(current?.results?.[current.resultIndex], "json");
       case "run-query": return runQuery(current);
       case "toggle-filters": {
         current.showFilters = !current.showFilters;
@@ -3004,10 +3843,10 @@ const Database = (() => {
       }
       case "open-hologram": {
         e.stopPropagation();
-        const node = t.closest("[data-conn]") || t.closest("[data-dbname]");
-        const c = node?.dataset.conn || current?.conn;
-        const d = node?.dataset.dbname || current?.db;
-        if (c && d) return openHologram(c, d);
+        const node = target.closest("[data-conn]") || target.closest("[data-dbname]");
+        const cId = node?.dataset.conn || current?.conn;
+        const dbName = node?.dataset.dbname || current?.db;
+        if (cId && dbName) return openHologram(cId, dbName);
         break;
       }
       case "open-diff": return openDiffTab();
@@ -3015,7 +3854,68 @@ const Database = (() => {
       case "close-explain": current.showExplain = false; return renderMain();
     }
 
-    const quickTable = t.closest("[data-db-quick-query]")?.dataset.dbQuickQuery;
+    const dbSortCol = target.closest("[data-db-sort]")?.dataset.dbSort;
+    if (dbSortCol && current?.kind === "db") {
+      current.tableDir = current.tableSort === dbSortCol && current.tableDir === "ASC" ? "DESC" : "ASC";
+      current.tableSort = dbSortCol;
+      return renderMain();
+    }
+
+    const fkJump = target.closest("[data-fk-table]");
+    if (fkJump && current?.kind === "table") {
+      e.stopPropagation();
+      return openTab({
+        kind: "table",
+        conn: current.conn,
+        db: current.db,
+        table: fkJump.dataset.fkTable,
+        filters: [{ column: fkJump.dataset.fkCol, op: "=", value: fkJump.dataset.fkVal }],
+        showFilters: true,
+      });
+    }
+
+    const inspectCellBtn = target.closest("[data-inspect-row]");
+    if (inspectCellBtn && current?.kind === "table") {
+      e.stopPropagation();
+      return inspectCellModal(current, +inspectCellBtn.dataset.inspectRow, +inspectCellBtn.dataset.inspectCol);
+    }
+
+    const structJump = target.closest("[data-struct-jump-table]");
+    if (structJump && current?.kind === "table") {
+      return openTab({ kind: "table", conn: current.conn, db: current.db, table: structJump.dataset.structJumpTable, sub: "data" });
+    }
+
+    const holoJump = target.closest("[data-holo-jump-table]");
+    if (holoJump && current?.kind === "hologram") {
+      current.selectedTable = holoJump.dataset.holoJumpTable;
+      current.selectedRel = null;
+      return renderMain();
+    }
+
+    const holoSql = target.closest("[data-holo-sql-table]");
+    if (holoSql && current?.kind === "hologram") {
+      const c = conn(current.conn);
+      return openTab({
+        kind: "query",
+        conn: current.conn,
+        db: current.db,
+        sql: `SELECT * FROM ${q(c?.driver, holoSql.dataset.holoSqlTable)} LIMIT 100;`,
+      });
+    }
+
+    const holoCopyJoin = target.closest("[data-holo-copy-join]");
+    if (holoCopyJoin && current?.kind === "hologram") {
+      copyText(holoCopyJoin.dataset.holoCopyJoin);
+      toast("success", t("db_copied"));
+      return;
+    }
+
+    const holoRunJoin = target.closest("[data-holo-run-join]");
+    if (holoRunJoin && current?.kind === "hologram") {
+      return openTab({ kind: "query", conn: current.conn, db: current.db, sql: holoRunJoin.dataset.holoRunJoin });
+    }
+
+    const quickTable = target.closest("[data-db-quick-query]")?.dataset.dbQuickQuery;
     if (quickTable) {
       e.stopPropagation();
       const c = conn(current?.conn);
@@ -3027,7 +3927,7 @@ const Database = (() => {
       });
     }
 
-    const filterTable = t.closest("[data-db-open-filtered]")?.dataset.dbOpenFiltered;
+    const filterTable = target.closest("[data-db-open-filtered]")?.dataset.dbOpenFiltered;
     if (filterTable) {
       e.stopPropagation();
       return openTab({
@@ -3039,7 +3939,7 @@ const Database = (() => {
       });
     }
 
-    const rmFilter = t.closest("[data-remove-filter]");
+    const rmFilter = target.closest("[data-remove-filter]");
     if (rmFilter && current?.kind === "table") {
       const idx = +rmFilter.dataset.removeFilter;
       if (current.filters && current.filters[idx] !== undefined) {
@@ -3048,17 +3948,17 @@ const Database = (() => {
       }
     }
 
-    if (t.closest("[data-db-clear-row-search]") && current?.kind === "table") {
+    if (target.closest("[data-db-clear-row-search]") && current?.kind === "table") {
       current.search = "";
       return loadRows(current, { keepPage: false });
     }
 
-    if (t.closest("[data-db-clear-table-search]") && current?.kind === "db") {
+    if (target.closest("[data-db-clear-table-search]") && current?.kind === "db") {
       current.tableSearch = "";
       return renderMain();
     }
 
-    const qAction = t.closest("[data-query-action]")?.dataset.queryAction;
+    const qAction = target.closest("[data-query-action]")?.dataset.queryAction;
     if (qAction && current?.kind === "query") {
       switch (qAction) {
         case "select-table": {
@@ -3082,7 +3982,7 @@ const Database = (() => {
           return toast("success", "SQL formatted");
         }
         case "history": {
-          const r = t.getBoundingClientRect();
+          const r = target.getBoundingClientRect();
           return showQueryHistoryMenu(r.left, r.bottom + 4);
         }
         case "clear": {
@@ -3097,14 +3997,14 @@ const Database = (() => {
       }
     }
 
-    const snippetBtn = t.closest("[data-sql-snippet]");
+    const snippetBtn = target.closest("[data-sql-snippet]");
     if (snippetBtn && current?.kind === "query") {
       const snippet = snippetBtn.dataset.sqlSnippet;
       if (snippet) insertSqlSnippet(snippet);
       return;
     }
 
-    const diffAction = t.closest("[data-diff]")?.dataset.diff;
+    const diffAction = target.closest("[data-diff]")?.dataset.diff;
     if (diffAction && current?.kind === "diff") {
       switch (diffAction) {
         case "run-compare": return loadDiff(current);
@@ -3192,8 +4092,8 @@ const Database = (() => {
       }
     }
 
-    if (t.closest("[data-copy-sql]")) {
-      const sql = t.closest("[data-copy-sql]").dataset.copySql;
+    if (target.closest("[data-copy-sql]")) {
+      const sql = target.closest("[data-copy-sql]").dataset.copySql;
       try {
         await navigator.clipboard.writeText(sql);
         toast("success", "Index SQL copied to clipboard");
@@ -3203,32 +4103,37 @@ const Database = (() => {
       return;
     }
 
-    const holo = t.closest("[data-holo]")?.dataset.holo;
+    const holo = target.closest("[data-holo]")?.dataset.holo;
     if (holo && current?.kind === "hologram") {
       switch (holo) {
         case "retry":
         case "reload": return loadHologram(current, true);
         case "autolayout": autoLayout(current, true); return renderMain();
         case "toggle-compact": current.compact = !current.compact; return renderMain();
+        case "toggle-isolated": current.hideIsolated = !current.hideIsolated; return renderMain();
+        case "toggle-minimap": current.showMinimap = current.showMinimap === false; return renderMain();
+        case "toggle-legend": current.showLegend = !current.showLegend; return renderMain();
+        case "clear-focus": current.selectedTable = null; current.selectedRel = null; return renderMain();
         case "zoom-in": current.zoom = Math.min(2.5, (current.zoom || 1) * 1.2); return updateHologramTransform(current);
         case "zoom-out": current.zoom = Math.max(0.25, (current.zoom || 1) / 1.2); return updateHologramTransform(current);
         case "zoom-reset": current.zoom = 1; current.panX = 60; current.panY = 60; return updateHologramTransform(current);
         case "fit": return fitHologram(current);
         case "export-svg": return exportHologramSvg(current);
+        case "export-png": return exportHologramPng(current);
       }
     }
 
-    const holoAction = t.closest("[data-holo-action]")?.dataset.holoAction;
+    const holoAction = target.closest("[data-holo-action]")?.dataset.holoAction;
     if (holoAction && current?.kind === "hologram") {
       e.stopPropagation();
-      const tb = t.closest("[data-holo-action]").dataset.table;
+      const tb = target.closest("[data-holo-action]").dataset.table;
       if (holoAction === "model") return openModelModal(current.conn, current.db, tb);
       if (holoAction === "migration") return openMigrationModal(current.conn, current.db, tb);
       if (holoAction === "seed") return openSeedModal(current.conn, current.db, tb);
       return openTab({ kind: "table", conn: current.conn, db: current.db, table: tb, sub: holoAction });
     }
 
-    if ((el = t.closest("[data-node]")) && !t.closest("button")) {
+    if ((el = target.closest("[data-node]")) && !target.closest("button")) {
       const kind = el.dataset.node;
       const id = el.dataset.conn;
       if (kind === "conn") {
@@ -3244,25 +4149,25 @@ const Database = (() => {
       if (kind === "table") return openTab({ kind: "table", conn: id, db: el.dataset.dbname, table: el.dataset.table });
     }
 
-    if ((el = t.closest("[data-sub]"))) { current.sub = el.dataset.sub; return renderMain(); }
-    if ((el = t.closest("[data-result]"))) { current.resultIndex = +el.dataset.result; return renderMain(); }
-    if ((el = t.closest("[data-sort]"))) {
+    if ((el = target.closest("[data-sub]"))) { current.sub = el.dataset.sub; return renderMain(); }
+    if ((el = target.closest("[data-result]"))) { current.resultIndex = +el.dataset.result; return renderMain(); }
+    if ((el = target.closest("[data-sort]"))) {
       const col = el.dataset.sort;
       current.dir = current.sort === col && current.dir === "ASC" ? "DESC" : "ASC";
       current.sort = col;
       return loadRows(current);
     }
-    if ((el = t.closest("[data-page]"))) {
+    if ((el = target.closest("[data-page]"))) {
       const d = current.data;
       current.page = { first: 1, prev: d.page - 1, next: d.page + 1, last: d.pages }[el.dataset.page];
       return loadRows(current);
     }
-    if (t.closest("[data-select-all]")) {
+    if (target.closest("[data-select-all]")) {
       const all = current.data.rows.map((_, i) => i);
       current.selected = current.selected.size === all.length ? new Set() : new Set(all);
       return renderMain();
     }
-    if ((el = t.closest("[data-select-row]"))) {
+    if ((el = target.closest("[data-select-row]"))) {
       const ri = +el.closest("tr").dataset.row;
       if (e.shiftKey && current.lastSelected !== undefined) {
         const [a, b] = [current.lastSelected, ri].sort((x, y) => x - y);
@@ -3289,15 +4194,15 @@ const Database = (() => {
   });
 
   document.addEventListener("contextmenu", (e) => {
-    const t = e.target;
-    if (!inDb(t)) return;
+    const target = e.target;
+    if (!inDb(target)) return;
     const current = tab();
-    const td = t.closest("td[data-cell]");
+    const td = target.closest("td[data-cell]");
     if (td && current?.kind === "table") {
       e.preventDefault();
       return showMenu(e.clientX, e.clientY, cellMenu(current, +td.closest("tr").dataset.row, +td.dataset.cell));
     }
-    const holoCard = t.closest("#view-database .hologram-card");
+    const holoCard = target.closest("#view-database .hologram-card");
     if (holoCard && current?.kind === "hologram") {
       e.preventDefault();
       const tb = holoCard.dataset.table;
@@ -3310,7 +4215,7 @@ const Database = (() => {
         { label: "Seed Dummy Data…", icon: "zap", run: () => openSeedModal(current.conn, current.db, tb) },
       ]);
     }
-    const node = t.closest("[data-node]");
+    const node = target.closest("[data-node]");
     if (node) {
       e.preventDefault();
       const c = conn(node.dataset.conn);
@@ -3322,75 +4227,75 @@ const Database = (() => {
   document.addEventListener("submit", (e) => {
     if (!e.target.matches("#view-database [data-where-form]")) return;
     e.preventDefault();
-    const t = tab();
-    t.where = e.target.elements.where.value.trim();
-    loadRows(t, { keepPage: false });
+    const curTab = tab();
+    curTab.where = e.target.elements.where.value.trim();
+    loadRows(curTab, { keepPage: false });
   });
 
   let searchTimer = null;
   document.addEventListener("input", (e) => {
-    const t = e.target;
-    if (t.matches("#view-database [data-db-filter]")) {
-      S.filter = t.value;
+    const target = e.target;
+    if (target.matches("#view-database [data-db-filter]")) {
+      S.filter = target.value;
       return renderTree();
     }
-    if (t.matches("#view-database [data-db-table-search]")) {
+    if (target.matches("#view-database [data-db-table-search]")) {
       const current = tab();
       if (current?.kind === "db") {
-        current.tableSearch = t.value;
+        current.tableSearch = target.value;
         renderMain();
         const box = $("#view-database [data-db-table-search]");
         if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
       }
       return;
     }
-    if (t.matches("#view-database [data-row-search]")) {
+    if (target.matches("#view-database [data-row-search]")) {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
         const current = tab();
-        current.search = t.value;
+        current.search = target.value;
         loadRows(current, { keepPage: false }).then(() => {
           const box = $("#view-database [data-row-search]");
           if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
         });
       }, 350);
     }
-    if (t.matches("#view-database .sql-editor")) {
+    if (target.matches("#view-database .sql-editor")) {
       const current = tab();
-      if (current?.kind === "query") current.sql = t.value;
+      if (current?.kind === "query") current.sql = target.value;
     }
   });
 
   document.addEventListener("change", async (e) => {
-    const t = e.target;
-    if (!inDb(t)) return;
+    const target = e.target;
+    if (!inDb(target)) return;
     const current = tab();
-    if (t.matches("[data-page-size]")) { current.limit = +t.value; return loadRows(current, { keepPage: false }); }
-    if (t.matches("[data-page-input]")) {
-      current.page = Math.min(Math.max(1, +t.value || 1), current.data.pages);
+    if (target.matches("[data-page-size]")) { current.limit = +target.value; return loadRows(current, { keepPage: false }); }
+    if (target.matches("[data-page-input]")) {
+      current.page = Math.min(Math.max(1, +target.value || 1), current.data.pages);
       return loadRows(current);
     }
-    if (t.matches("[data-query-conn]")) {
-      current.conn = t.value;
-      current.db = conn(t.value)?.database || (conn(t.value)?.driver === "sqlite" ? "main" : "");
-      if (!S.tree[t.value]?.databases) await openConn(t.value, { quiet: true });
+    if (target.matches("[data-query-conn]")) {
+      current.conn = target.value;
+      current.db = conn(target.value)?.database || (conn(target.value)?.driver === "sqlite" ? "main" : "");
+      if (!S.tree[target.value]?.databases) await openConn(target.value, { quiet: true });
       $("#dbm-content").innerHTML = queryTab(current);
       $(".sql-editor").value = current.sql;
       return;
     }
-    if (t.matches("[data-query-db]")) current.db = t.value;
-    if (t.matches("[data-query-template]") && current?.kind === "query") {
-      if (t.value) {
-        applyQueryTemplate(t.value);
-        t.value = "";
+    if (target.matches("[data-query-db]")) current.db = target.value;
+    if (target.matches("[data-query-template]") && current?.kind === "query") {
+      if (target.value) {
+        applyQueryTemplate(target.value);
+        target.value = "";
       }
       return;
     }
-    if (t.matches("[data-flt-op]")) {
+    if (target.matches("[data-flt-op]")) {
       const valInp = $("[data-flt-value]");
       if (valInp) {
-        valInp.disabled = t.value.includes("NULL");
-        if (t.value.includes("NULL")) valInp.value = "";
+        valInp.disabled = target.value.includes("NULL");
+        if (target.value.includes("NULL")) valInp.value = "";
       }
       return;
     }
@@ -3427,7 +4332,14 @@ const Database = (() => {
       renderTabs();
       return renderMain();
     }
-    if (e.key === "Escape") hideMenu();
+    if (e.key === "Escape") {
+      hideMenu();
+      if (current?.kind === "hologram" && (current.selectedTable || current.selectedRel)) {
+        current.selectedTable = null;
+        current.selectedRel = null;
+        renderMain();
+      }
+    }
   });
 
   window.addEventListener("blur", hideMenu);

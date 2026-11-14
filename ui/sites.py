@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -272,10 +273,31 @@ def _is_php_script(path):
         return False
 
 
+def _php_debug_pool_enabled(version: str) -> bool:
+    nodot = version.replace(".", "")
+    for pdir in (
+        f"/etc/php/{version}/fpm/pool.d",
+        "/etc/php-fpm.d",
+        "/etc/php/php-fpm.d",
+        f"/var/opt/remi/php{nodot}/etc/php-fpm.d",
+    ):
+        if Path(pdir, f"laravel-dev-debug-{version}.conf").is_file():
+            return True
+        legacy = Path(pdir, "laravel-dev-debug.conf")
+        if legacy.is_file():
+            try:
+                if f"[laravel-dev-debug-{version}]" in legacy.read_text(errors="replace"):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 def php_config_info(version: str) -> dict:
     """Read xdebug status and key php.ini directives for a given PHP version."""
     bin_name = f"php{version}"
     php_path = shutil.which(bin_name) or shutil.which("php") or "php"
+    debug_pool = _php_debug_pool_enabled(version)
 
     script = """
     $xdebug = extension_loaded('xdebug');
@@ -295,12 +317,14 @@ def php_config_info(version: str) -> dict:
         if proc.returncode == 0 and proc.stdout:
             data = json.loads(proc.stdout)
             data["version"] = version
+            data["debug_pool"] = debug_pool
             return data
     except Exception:
         pass
     return {
         "version": version,
         "xdebug": False,
+        "debug_pool": debug_pool,
         "memory_limit": "128M",
         "upload_max_filesize": "2M",
         "max_execution_time": "30",
@@ -328,11 +352,13 @@ def nginx_sites():
             except OSError:
                 continue
             php = re.search(r"php(\d+\.\d+)-fpm\.sock", text)
+            php_var = re.search(r"\$laravel_dev_fpm_(\d+)_(\d+)", text)
             names = re.search(r"^\s*server_name\s+([^;]+);", text, re.M)
             root = re.search(r"^\s*root\s+([^;]+);", text, re.M)
             ssl = bool(re.search(r"^\s*listen\s+[^;]*443\s+ssl", text, re.M))
+            php_detected = php.group(1) if php else (f"{php_var.group(1)}.{php_var.group(2)}" if php_var else "")
             info = {
-                "php": php.group(1) if php else "",
+                "php": php_detected,
                 "domain": names.group(1).split()[0].lower() if names else "",
                 "root": root.group(1).strip() if root else "",
                 "ssl": ssl,
@@ -1297,7 +1323,7 @@ def check_for_updates(config_dir: Path, current_version: str, force: bool = Fals
         "error": None,
     }
 
-    repo = "dynamite/laravel-dev-tool"
+    repo = "X-Dynamite-X/laravel-dev-tool"
     for env_path in (config_dir / "config.env", BASE_DIR / "config" / "config.env"):
         if env_path.is_file():
             try:
@@ -2312,6 +2338,62 @@ def get_sites_uptime():
         return dict(_uptime_status)
 
 
+def _probe_http_status(url: str, timeout: float = 3.0) -> tuple[int, bool]:
+    req = urllib.request.Request(url, headers={"User-Agent": "LaravelDev-Uptime/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        code = resp.status
+        return code, 200 <= code < 400
+
+
+def check_site_uptime(site: dict) -> dict:
+    """Check HTTP reachability for one linked site without hitting /up on non-Laravel apps."""
+    now_iso = datetime.datetime.now().isoformat()
+    if site.get("process") and not site.get("running"):
+        entry = {"up": False, "status": 0, "latency_ms": 0.0, "checked_at": now_iso, "stopped": True}
+        with _uptime_lock:
+            _uptime_status[site["name"]] = entry
+        return entry
+
+    dom = site.get("domain") or f"{site['name']}.test"
+    is_laravel = (site.get("type") or "laravel") == "laravel"
+    url = f"http://{dom}/up" if is_laravel else f"http://{dom}/"
+    t0 = time.perf_counter()
+    code = 0
+    up = False
+    try:
+        code, up = _probe_http_status(url)
+    except urllib.error.HTTPError as he:
+        try:
+            code = he.code
+            if is_laravel and code == 404:
+                try:
+                    code, up = _probe_http_status(f"http://{dom}/")
+                except urllib.error.HTTPError as he2:
+                    try:
+                        code = he2.code
+                        up = code < 500
+                    finally:
+                        he2.close()
+                except Exception:
+                    up = False
+            else:
+                up = code < 500
+        finally:
+            he.close()
+    except Exception:
+        code = 0
+        up = False
+    lat = round((time.perf_counter() - t0) * 1000, 1)
+
+    entry = {"up": up, "status": code, "latency_ms": lat, "checked_at": now_iso}
+    with _uptime_lock:
+        prev = _uptime_status.get(site["name"])
+        _uptime_status[site["name"]] = entry
+    if prev and prev.get("up") and not prev.get("stopped") and not up:
+        osutil.send_desktop_notification(f"Site Down: {site['name']}", f"{dom} is unreachable (HTTP {code})")
+    return entry
+
+
 def start_uptime_monitor():
     global _uptime_thread
     if _uptime_thread and _uptime_thread.is_alive():
@@ -2320,50 +2402,10 @@ def start_uptime_monitor():
     def _loop():
         while True:
             try:
-                all_s = list_sites()
-                for s in all_s:
-                    if not s.get("linked"):
+                for site in list_sites():
+                    if not site.get("linked"):
                         continue
-                    dom = s.get("domain") or f"{s['name']}.test"
-                    url = f"http://{dom}/up"
-                    t0 = time.perf_counter()
-                    code = 0
-                    up = False
-                    try:
-                        req = urllib.request.Request(url, headers={"User-Agent": "LaravelDev-Uptime/1.0"})
-                        with urllib.request.urlopen(req, timeout=3.0) as resp:
-                            code = resp.status
-                            up = 200 <= code < 400
-                    except urllib.error.HTTPError as he:
-                        code = he.code
-                        if code == 404:
-                            try:
-                                req2 = urllib.request.Request(f"http://{dom}/", headers={"User-Agent": "LaravelDev-Uptime/1.0"})
-                                with urllib.request.urlopen(req2, timeout=3.0) as resp2:
-                                    code = resp2.status
-                                    up = 200 <= code < 400
-                            except urllib.error.HTTPError as he2:
-                                code = he2.code
-                                up = code < 500
-                            except Exception:
-                                up = False
-                        else:
-                            up = code < 500
-                    except Exception:
-                        code = 0
-                        up = False
-                    lat = round((time.perf_counter() - t0) * 1000, 1)
-
-                    with _uptime_lock:
-                        prev = _uptime_status.get(s["name"])
-                        _uptime_status[s["name"]] = {
-                            "up": up,
-                            "status": code,
-                            "latency_ms": lat,
-                            "checked_at": datetime.datetime.now().isoformat(),
-                        }
-                    if prev and prev.get("up") and not up:
-                        osutil.notify_desktop(f"Site Down: {s['name']}", f"{dom} is unreachable (HTTP {code})")
+                    check_site_uptime(site)
             except Exception:
                 pass
             time.sleep(60)

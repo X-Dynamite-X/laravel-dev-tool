@@ -146,6 +146,26 @@ class TestLaravelCloud(unittest.TestCase):
             st = cloud.get_project_cloud_status(str(self.project_path))
             self.assertEqual(st["app_name"], "custom-app")
 
+    def test_link_project_cloud_uses_cli_when_present(self):
+        mock_proc = MagicMock(returncode=0, stdout="Linked https://real-app.laravel.cloud\n", stderr="")
+        with patch("ui.laravel_cloud.find_cloud_cli", return_value="/usr/local/bin/cloud"):
+            with patch("ui.laravel_cloud.subprocess.run", return_value=mock_proc) as run_mock:
+                res = cloud.link_project_cloud(str(self.project_path), "real-app", "staging")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["cli_linked"])
+        self.assertEqual(res["url"], "https://real-app.laravel.cloud")
+        run_mock.assert_called_once()
+        self.assertEqual(run_mock.call_args.args[0], ["/usr/local/bin/cloud", "link", "real-app", "--no-interaction"])
+
+    def test_link_project_cloud_reports_cli_failure(self):
+        mock_proc = MagicMock(returncode=1, stdout="", stderr="Authentication required")
+        with patch("ui.laravel_cloud.find_cloud_cli", return_value="/usr/local/bin/cloud"):
+            with patch("ui.laravel_cloud.subprocess.run", return_value=mock_proc):
+                res = cloud.link_project_cloud(str(self.project_path), "fail-app")
+        self.assertFalse(res["ok"])
+        self.assertIn("Authentication required", res["error"])
+        self.assertFalse((self.project_path / ".cloud" / "config.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

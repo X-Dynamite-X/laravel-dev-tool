@@ -382,7 +382,10 @@ class TestModels(StoreFixture):
         self.assertIn("Invalid model", res["error"])
 
     def test_ollama_uses_the_chosen_model(self):
-        with mock.patch.object(studio_agent.ai_assistant, "ask_llm", return_value=("ok", "")) as ask, \
+        fake_agents = [{"id": "cloud_llm", "name": "Ollama (AI settings)", "kind": "cloud_llm", "installed": True,
+                        "path": "ollama", "source": "settings", "mcp": False, "model": "qwen3:8b"}]
+        with mock.patch.object(studio_agent, "detect_installed_agents", return_value=fake_agents), \
+             mock.patch.object(studio_agent.ai_assistant, "ask_llm", return_value=("ok", "")) as ask, \
              mock.patch.object(studio_agent, "notify_agent_completion"):
             s = settings_mock(provider="ollama", call={"provider": "ollama", "model": "qwen3:8b", "api_key": ""})
             res = studio_agent.run_studio_agent_task(str(self.project), "hi", agent_id="cloud_llm", ai_settings=s,

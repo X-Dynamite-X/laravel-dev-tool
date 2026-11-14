@@ -9,6 +9,7 @@ ui/ssh-askpass.sh. Windows' OpenSSH has no ControlMaster, so there every
 command opens its own connection and logins must use a key or ssh-agent.
 """
 
+import getpass
 import json
 import os
 import re
@@ -27,6 +28,7 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*$")
 MAX_EDIT_BYTES = 10 * 1024 * 1024
+AUTH_MODES = ("auto", "key", "password")
 
 INFO_SCRIPT = r"""
 echo "hostname=$(hostname 2>/dev/null)"
@@ -177,6 +179,7 @@ class Remote:
         user = (p.get("user") or "").strip()
         port = str(p.get("port") or "").strip()
         key = os.path.expanduser((p.get("key") or "").strip())
+        auth_mode = (p.get("auth_mode") or "auto").strip().lower()
         if not name or len(name) > 60:
             raise RemoteError("Give the server a name")
         if not HOST_RE.fullmatch(host):
@@ -187,9 +190,11 @@ class Remote:
             raise RemoteError("Port must be between 1 and 65535")
         if key and not Path(key).is_file():
             raise RemoteError("Identity file not found")
+        if auth_mode not in AUTH_MODES:
+            raise RemoteError("Invalid authentication mode")
         servers = self.servers()
         entry = {"id": p.get("id") or uuid.uuid4().hex[:10], "name": name, "host": host,
-                 "user": user, "port": port, "key": key}
+                 "user": user, "port": port, "key": key, "auth_mode": auth_mode}
         servers = [s for s in servers if s["id"] != entry["id"]] + [entry]
         servers.sort(key=lambda s: s["name"].lower())
         self._save(servers)
@@ -201,33 +206,196 @@ class Remote:
         self._save([s for s in self.servers() if s["id"] != server["id"]])
         return True
 
-    def ssh_config_hosts(self):
-        hosts = []
+    def ssh_config_details(self):
+        """Parse non-wildcard Host blocks from ~/.ssh/config safely without network calls."""
+        config_path = Path.home() / ".ssh" / "config"
+        entries = {}
+        order = []
+        current_aliases = []
         try:
-            for line in (Path.home() / ".ssh" / "config").read_text().splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and parts[0].lower() == "host":
-                    hosts += [h for h in parts[1:] if not any(c in h for c in "*?!")]
+            lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
-            pass
+            return []
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            directive = parts[0].lower().rstrip("=")
+            value = parts[1].strip()
+            if directive == "match":
+                current_aliases = []
+                continue
+            if directive == "host":
+                current_aliases = []
+                for alias in value.split():
+                    if any(ch in alias for ch in "*?!"):
+                        continue
+                    current_aliases.append(alias)
+                    if alias not in entries:
+                        entries[alias] = {"alias": alias, "hostname": "", "user": "", "port": "", "identityfile": ""}
+                        order.append(alias)
+                continue
+            if not current_aliases:
+                continue
+            clean_val = value.strip().strip('"').strip("'")
+            if directive == "hostname":
+                for alias in current_aliases:
+                    entries[alias].setdefault("_seen_hn", False)
+                    if not entries[alias]["hostname"]:
+                        entries[alias]["hostname"] = clean_val
+            elif directive == "user":
+                for alias in current_aliases:
+                    if not entries[alias]["user"]:
+                        entries[alias]["user"] = clean_val
+            elif directive == "port":
+                for alias in current_aliases:
+                    if not entries[alias]["port"]:
+                        entries[alias]["port"] = clean_val
+            elif directive == "identityfile":
+                expanded = os.path.expanduser(clean_val)
+                for alias in current_aliases:
+                    if not entries[alias]["identityfile"]:
+                        entries[alias]["identityfile"] = expanded
         known = {s["host"] for s in self.servers()}
-        return [h for h in hosts if h not in known]
+        result = []
+        for alias in order:
+            item = dict(entries[alias])
+            item.pop("_seen_hn", None)
+            item["saved"] = alias in known
+            result.append(item)
+        return result
+
+    def ssh_config_hosts(self):
+        return [item["alias"] for item in self.ssh_config_details() if not item.get("saved")]
+
+    def discover_ssh_environment(self):
+        """Inspect local SSH user, ~/.ssh private keys, ~/.ssh/config hosts and ssh-agent state."""
+        try:
+            local_user = getpass.getuser() or os.environ.get("USER") or ""
+        except Exception:
+            local_user = os.environ.get("USER") or ""
+        ssh_dir = Path.home() / ".ssh"
+        keys = []
+        skip_names = {"config", "authorized_keys", "authorized_keys2", "environment", "rc"}
+        if ssh_dir.is_dir():
+            try:
+                children = sorted(ssh_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                children = []
+            for item in children:
+                if not item.is_file():
+                    continue
+                name = item.name
+                low = name.lower()
+                if (low.endswith(".pub") or low in skip_names or low.startswith("known_hosts")
+                        or low.startswith("agent") or low.startswith(".")):
+                    continue
+                try:
+                    head = item.read_bytes()[:256]
+                except OSError:
+                    continue
+                is_key = b"PRIVATE KEY" in head or low.startswith("id_") or low.endswith((".pem", ".key"))
+                if not is_key:
+                    continue
+                key_type = "key"
+                for candidate in ("ed25519", "rsa", "ecdsa", "dsa", "pem"):
+                    if candidate in low:
+                        key_type = candidate
+                        break
+                keys.append({
+                    "path": str(item),
+                    "name": name,
+                    "type": key_type,
+                    "has_pub": (item.parent / f"{name}.pub").is_file(),
+                })
+        agent_active = False
+        agent_keys = []
+        if os.environ.get("SSH_AUTH_SOCK") or IS_WINDOWS:
+            try:
+                res = subprocess.run(
+                    ["ssh-add", "-l"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    creationflags=NO_WINDOW,
+                )
+                if res.returncode == 0:
+                    agent_active = True
+                    agent_keys = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                elif res.returncode == 1:
+                    agent_active = True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return {
+            "local_user": local_user,
+            "keys": keys,
+            "config_hosts": self.ssh_config_details(),
+            "agent_active": agent_active,
+            "agent_keys": agent_keys,
+        }
 
     # ── ssh plumbing ────────────────────────────────────────
-    def env(self, extra=None):
+    def _secret_env(self, server):
+        extra = {}
+        if server.get("password"):
+            extra["SSH_PASSWORD"] = server["password"]
+        if server.get("passphrase"):
+            extra["SSH_PASSPHRASE"] = server["passphrase"]
+        return extra
+
+    def _ssh_auth_opts(self, server):
+        mode = (server.get("auth_mode") or "auto").strip().lower()
+        if mode not in AUTH_MODES:
+            mode = "auto"
+        has_password = bool(server.get("password"))
+        has_passphrase = bool(server.get("passphrase"))
+        if mode == "key":
+            opts = [
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "PubkeyAuthentication=yes",
+                "-o", "PasswordAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no",
+            ]
+            allow_prompt = has_passphrase
+            if not allow_prompt:
+                opts += ["-o", "BatchMode=yes"]
+            return mode, opts, allow_prompt
+        if mode == "password":
+            opts = ["-o", "PreferredAuthentications=password,keyboard-interactive,publickey"]
+            allow_prompt = not IS_WINDOWS
+            return mode, opts, allow_prompt
+        # auto: try keys/agent first; avoid forcing askpass or hanging unless a secret was supplied
+        allow_prompt = has_password or has_passphrase
+        opts = ["-o", "PreferredAuthentications=publickey,keyboard-interactive,password"]
+        if not allow_prompt:
+            opts += ["-o", "BatchMode=yes"]
+        return mode, opts, allow_prompt
+
+    def env(self, extra=None, use_askpass=True):
         env = dict(os.environ)
         if not IS_WINDOWS:
-            env.update({"SSH_ASKPASS": self.askpass, "SSH_ASKPASS_REQUIRE": "force"})
+            if use_askpass:
+                env.update({"SSH_ASKPASS": self.askpass, "SSH_ASKPASS_REQUIRE": "force"})
+            else:
+                env.pop("SSH_ASKPASS_REQUIRE", None)
+                env.pop("SSH_ASKPASS", None)
         if extra:
             env.update(extra)
         return env
 
     def ssh_argv(self, server, tty=False, master=False):
-        argv = ["ssh", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=15"]
+        argv = ["ssh", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=15",
+                "-o", "StrictHostKeyChecking=accept-new"]
+        _mode, auth_opts, _allow = self._ssh_auth_opts(server)
         if not self.mux:
-            # No GUI prompts on Windows: fail fast instead of hanging on a password
-            # prompt, and trust a server's key the first time it is seen.
-            argv += ["-o", "StrictHostKeyChecking=accept-new", *([] if tty else ["-o", "BatchMode=yes"])]
+            # No GUI prompts on Windows: fail fast instead of hanging on a password prompt.
+            argv += auth_opts if not tty else []
+            if not tty and "BatchMode=yes" not in auth_opts:
+                argv += ["-o", "BatchMode=yes"]
             argv += ["-t" if tty else "-T"]
         else:
             # Only connect() creates the shared master. Clients never become one:
@@ -235,11 +403,13 @@ class Remote:
             private_dir(self.control_dir)
             argv += ["-o", f"ControlPath={self.control_dir}/%C"]
             if master:
-                argv += ["-o", "ControlMaster=yes", "-o", "ControlPersist=15m", "-f", "-N"]
+                argv += auth_opts + ["-o", "ControlMaster=yes", "-o", "ControlPersist=15m", "-f", "-N"]
             else:
+                if not tty:
+                    argv += auth_opts
                 argv += ["-o", "ControlMaster=no", "-t" if tty else "-T"]
         if server.get("port"):
-            argv += ["-p", server["port"]]
+            argv += ["-p", str(server["port"])]
         if server.get("user"):
             argv += ["-l", server["user"]]
         if server.get("key"):
@@ -252,20 +422,18 @@ class Remote:
         return self.ssh_argv(server) + [remote]
 
     def connect(self, server_id):
-        """Open the shared connection; ssh-askpass shows any password or host-key prompt."""
+        """Open the shared connection; ssh-askpass supplies saved secrets when needed."""
         server = self.get(server_id)
         if self.check(server_id):
             return True
-        extra = {}
-        if server.get("password"):
-            extra["SSH_PASSWORD"] = server["password"]
-        if server.get("passphrase"):
-            extra["SSH_PASSPHRASE"] = server["passphrase"]
+        extra = self._secret_env(server)
+        _mode, _opts, allow_prompt = self._ssh_auth_opts(server)
         argv = self.ssh_argv(server, master=True) if self.mux else self.ssh_argv(server) + ["true"]
         with open(os.devnull, "wb") as devnull, tempfile.TemporaryFile() as err:
             try:
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=devnull, stderr=err,
-                                     timeout=30, env=self.env(extra), creationflags=NO_WINDOW)
+                                     timeout=30, env=self.env(extra, use_askpass=allow_prompt),
+                                     creationflags=NO_WINDOW)
             except subprocess.TimeoutExpired as exc:
                 raise RemoteError("Timed out while connecting.") from exc
             err.seek(0)
@@ -273,6 +441,8 @@ class Remote:
         if res.returncode != 0:
             if not self.mux and "Permission denied" in message:
                 message += "\nOn Windows, log in with an SSH key (ssh-agent or the key file in the server settings)."
+            elif "Permission denied (publickey" in message:
+                message += "\nServer requires an SSH key — select a key, load it in ssh-agent, or configure ~/.ssh/config."
             raise RemoteError(fmt_err(255, message))
         self.connected[server_id] = time.time()
         return True
@@ -356,13 +526,12 @@ class Remote:
         else:
             argv = self.ssh_argv(server)
             argv[-2:-2] = ["-N", "-L", spec, "-o", "ExitOnForwardFailure=yes"]
-            extra = {}
-            if server.get("password"):
-                extra["SSH_PASSWORD"] = server["password"]
-            if server.get("passphrase"):
-                extra["SSH_PASSPHRASE"] = server["passphrase"]
+            extra = self._secret_env(server)
+            _mode, _opts, allow_prompt = self._ssh_auth_opts(server)
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, env=self.env(extra), creationflags=NO_WINDOW)
+                                    stderr=subprocess.DEVNULL,
+                                    env=self.env(extra, use_askpass=allow_prompt),
+                                    creationflags=NO_WINDOW)
             with self.lock:
                 self.tunnels[key] = proc
         deadline = time.time() + 15
@@ -375,16 +544,15 @@ class Remote:
         return local
 
     def test_connection(self, server):
-        """Test SSH connection and authentication. Returns latency in ms or raises RemoteError."""
+        """Test SSH connection and authentication. Returns latency/details or raises RemoteError."""
         server_obj = server if isinstance(server, dict) else self.get(server)
         started = time.time()
-        extra = {}
-        if server_obj.get("password"):
-            extra["SSH_PASSWORD"] = server_obj["password"]
-        if server_obj.get("passphrase"):
-            extra["SSH_PASSPHRASE"] = server_obj["passphrase"]
-        argv = ["ssh", "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "ServerAliveInterval=15", "-o", "BatchMode=no"]
+        extra = self._secret_env(server_obj)
+        mode, auth_opts, allow_prompt = self._ssh_auth_opts(server_obj)
+        argv = [
+            "ssh", "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=15", *auth_opts,
+        ]
         if server_obj.get("port"):
             argv += ["-p", str(server_obj["port"])]
         if server_obj.get("user"):
@@ -395,15 +563,29 @@ class Remote:
         with tempfile.TemporaryFile() as err:
             try:
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
-                                     timeout=15, env=self.env(extra), creationflags=NO_WINDOW)
+                                     timeout=15, env=self.env(extra, use_askpass=allow_prompt),
+                                     creationflags=NO_WINDOW)
             except subprocess.TimeoutExpired as exc:
                 raise RemoteError(f"Connection to SSH host '{server_obj['host']}' timed out.") from exc
             err.seek(0)
             message = err.read().decode("utf-8", "replace").strip()
         if res.returncode != 0:
-            clean_msg = message.split("\n")[-1] if message else "Authentication failed"
-            raise RemoteError(f"SSH authentication failed: {clean_msg}")
-        return {"ok": True, "ms": round((time.time() - started) * 1000)}
+            clean_msg = message.splitlines()[-1] if message else "Authentication failed"
+            if "Permission denied (publickey" in message:
+                raise RemoteError(
+                    "SSH key authentication failed (Permission denied: publickey). "
+                    "Ensure your public key is authorized on the server, loaded in ssh-agent, "
+                    f"or configured in ~/.ssh/config. ({clean_msg})"
+                )
+            if "Permission denied" in message:
+                raise RemoteError(f"SSH authentication failed: {clean_msg}")
+            raise RemoteError(f"SSH connection failed: {clean_msg}")
+        return {
+            "ok": True,
+            "ms": round((time.time() - started) * 1000),
+            "auth_mode": mode,
+            "resolved_user": server_obj.get("user") or "",
+        }
 
     # ── queries ─────────────────────────────────────────────
     def list(self):

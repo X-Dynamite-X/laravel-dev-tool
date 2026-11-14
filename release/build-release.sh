@@ -40,7 +40,7 @@ if [[ -d "$ROOT_DIR/php" ]]; then
 fi
 
 ( cd "$WORK_DIR" && tar -czf "$TARBALL" "$PKG_DIR_NAME" )
-sha256sum "$TARBALL" > "$SHA_FILE"
+( cd "$DIST_DIR" && sha256sum "$(basename "$TARBALL")" ) > "$SHA_FILE"
 
 CHECKSUM="$(awk '{print $1}' "$SHA_FILE")"
 

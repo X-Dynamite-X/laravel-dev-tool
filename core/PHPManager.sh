@@ -98,7 +98,7 @@ default_php_version() {
 }
 
 get_php_socket() {
-  local version="$1"
+  local version="${1:-$(default_php_version)}"
   local nodot="${version//./}"
   local candidates=(
     "/run/php/php${version}-fpm.sock"
@@ -116,22 +116,70 @@ get_php_socket() {
     fi
   done
 
-  echo "/run/php/php${version}-fpm.sock"
+  if [[ ! -d /run/php && -d /run/php-fpm ]]; then
+    echo "/run/php-fpm/php${version}-fpm.sock"
+  else
+    echo "/run/php/php${version}-fpm.sock"
+  fi
+}
+
+php_fpm_pool_dir() {
+  local version="$1"
+  local nodot="${version//./}"
+  local candidates=(
+    "/etc/php/${version}/fpm/pool.d"
+    "/etc/php-fpm.d"
+    "/etc/php/php-fpm.d"
+    "/var/opt/remi/php${nodot}/etc/php-fpm.d"
+  )
+  local c
+  for c in "${candidates[@]}"; do
+    if [[ -d "$c" ]]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  return 1
 }
 
 get_php_debug_socket() {
-  local version="$1"
+  local version="${1:-$(default_php_version)}"
+  local nodot="${version//./}"
   local candidates=(
     "/run/php/php${version}-fpm-debug.sock"
     "/run/php-fpm/php${version}-fpm-debug.sock"
+    "/var/opt/remi/php${nodot}/run/php-fpm/php${version}-fpm-debug.sock"
   )
+  local s
   for s in "${candidates[@]}"; do
     if [[ -S "$s" ]]; then
       echo "$s"
       return 0
     fi
   done
-  echo "/run/php/php${version}-fpm-debug.sock"
+  local pool_dir
+  pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
+  if [[ "$pool_dir" == /var/opt/remi/* ]]; then
+    echo "/var/opt/remi/php${nodot}/run/php-fpm/php${version}-fpm-debug.sock"
+  elif [[ ! -d /run/php && -d /run/php-fpm ]]; then
+    echo "/run/php-fpm/php${version}-fpm-debug.sock"
+  else
+    echo "/run/php/php${version}-fpm-debug.sock"
+  fi
+}
+
+php_fpm_debug_pool_enabled() {
+  local version="$1"
+  local pool_dir
+  pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
+  [[ -n "$pool_dir" ]] || return 1
+  if [[ -f "${pool_dir}/laravel-dev-debug-${version}.conf" ]]; then
+    return 0
+  fi
+  if [[ -f "${pool_dir}/laravel-dev-debug.conf" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "${pool_dir}/laravel-dev-debug.conf" 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 php_fpm_unit() {
@@ -267,27 +315,33 @@ php_xdebug_configure_jit() {
 php_fpm_manage_debug_pool() {
   local version="$1"
   local action="${2:-enable}" # enable | disable | status
-  local nodot="${version//./}"
 
   local pool_dir=""
-  local candidates=(
-    "/etc/php/${version}/fpm/pool.d"
-    "/etc/php-fpm.d"
-    "/etc/php/php-fpm.d"
-    "/var/opt/remi/php${nodot}/etc/php-fpm.d"
-  )
-  for c in "${candidates[@]}"; do
-    if [[ -d "$c" ]]; then
-      pool_dir="$c"
-      break
-    fi
-  done
+  pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
+  local conf_file=""
+  local legacy_file=""
+  if [[ -n "$pool_dir" ]]; then
+    conf_file="${pool_dir}/laravel-dev-debug-${version}.conf"
+    legacy_file="${pool_dir}/laravel-dev-debug.conf"
+  fi
+  local sock
+  sock="$(get_php_debug_socket "$version")"
 
-  local conf_file="${pool_dir}/laravel-dev-debug.conf"
-  local sock="/run/php/php${version}-fpm-debug.sock"
+  _sync_nginx_debug_routing() {
+    if ! declare -F ensure_nginx_perf_logging >/dev/null 2>&1 && [[ -f "${BASE_DIR:-}/core/NginxManager.sh" ]]; then
+      # shellcheck disable=SC1091
+      source "${BASE_DIR}/core/NginxManager.sh"
+    fi
+    if declare -F ensure_nginx_perf_logging >/dev/null 2>&1; then
+      ensure_nginx_perf_logging || true
+      if command -v nginx >/dev/null 2>&1 && sudo_cmd nginx -t >/dev/null 2>&1; then
+        sudo_cmd systemctl reload nginx >/dev/null 2>&1 || sudo_cmd nginx -s reload >/dev/null 2>&1 || true
+      fi
+    fi
+  }
 
   if [[ "$action" == "status" ]]; then
-    if [[ -f "$conf_file" ]]; then
+    if php_fpm_debug_pool_enabled "$version"; then
       echo "Debug pool for PHP $version: enabled ($sock)"
       return 0
     else
@@ -296,10 +350,19 @@ php_fpm_manage_debug_pool() {
     fi
   elif [[ "$action" == "disable" ]]; then
     require_system_access
-    if [[ -f "$conf_file" ]]; then
+    local changed=0
+    if [[ -n "$conf_file" && -f "$conf_file" ]]; then
       sudo_cmd rm -f "$conf_file"
+      changed=1
+    fi
+    if [[ -n "$legacy_file" && -f "$legacy_file" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "$legacy_file" 2>/dev/null; then
+      sudo_cmd rm -f "$legacy_file"
+      changed=1
+    fi
+    if [[ "$changed" == "1" ]]; then
       restart_php_fpm "$version"
     fi
+    _sync_nginx_debug_routing
     echo "Debug pool for PHP $version disabled."
     return 0
   fi
@@ -310,10 +373,21 @@ php_fpm_manage_debug_pool() {
     return 1
   fi
 
+  # Ensure Xdebug extension is enabled for FPM if installed, while keeping normal requests fast if not yet configured.
+  if [[ "$(php_xdebug_status "$version")" != "on" ]]; then
+    php_xdebug_toggle "$version" "on" >/dev/null 2>&1 || true
+  fi
+
+  # Remove legacy unversioned file if it belonged to this version so shared pool.d dirs stay clean.
+  if [[ -n "$legacy_file" && -f "$legacy_file" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "$legacy_file" 2>/dev/null; then
+    sudo_cmd rm -f "$legacy_file"
+  fi
+
   local user="www-data" group="www-data"
   id -u www-data >/dev/null 2>&1 || user="nginx"
   id -g www-data >/dev/null 2>&1 || group="nginx"
 
+  sudo_cmd mkdir -p "$(dirname "$sock")"
   cat <<EOF | sudo_cmd tee "$conf_file" >/dev/null
 [laravel-dev-debug-${version}]
 user = $user
@@ -332,7 +406,8 @@ php_admin_value[xdebug.client_port] = 9003
 EOF
 
   restart_php_fpm "$version"
-  echo "PHP-FPM debug pool configured for PHP $version at $sock"
+  _sync_nginx_debug_routing
+  echo "PHP-FPM debug pool configured for PHP $version at $sock (Nginx \$laravel_dev_xdebug routed automatically)"
 }
 
 php_coverage_command() {

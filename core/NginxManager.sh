@@ -413,7 +413,10 @@ create_nginx() {
 
   # Replace longer placeholders first to avoid partial replacement bugs
   # like PROJECT_ROOT -> test2_ROOT when PROJECT is replaced first.
+  local php_fpm_target
+  php_fpm_target="$(nginx_php_fpm_target "$php_version" "$socket")"
   sudo_cmd sed -i "s#PROJECT_ROOT#$project_root#g" "$config"
+  sudo_cmd sed -i "s#PHP_FPM_TARGET#$php_fpm_target#g" "$config"
   sudo_cmd sed -i "s#PHP_SOCKET#$socket#g" "$config"
   sudo_cmd sed -i "s#LARAVEL_DEV_DEBUG_PREPEND#$BASE_DIR/php/debug_prepend.php#g" "$config"
   sudo_cmd sed -i "s/server_name PROJECT_DOMAIN \*\.PROJECT_DOMAIN;/server_name $server_names;/g" "$config"
@@ -434,7 +437,7 @@ create_nginx() {
     sudo_cmd sed -i '/location ~ \\.php\$ {/i \    location ~* /(?:uploads|files)/.*\\.php$ { deny all; }' "$config"
   fi
 
-  if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT_DOMAIN|PROJECT|PHP_SOCKET|HOME_PATH' "$config"; then
+  if sudo_cmd grep -qE 'PROJECT_ROOT|PROJECT_DOMAIN|PROJECT|PHP_SOCKET|PHP_FPM_TARGET|HOME_PATH' "$config"; then
     echo "Error: unresolved placeholders detected in nginx config: $config"
     exit 1
   fi
@@ -445,6 +448,22 @@ create_nginx() {
   fi
 
   activate_nginx_site "$name" "$config" "$domain"
+}
+
+nginx_php_fpm_target() {
+  local php_version="$1"
+  local norm_socket="$2"
+  local sock_ver=""
+  if [[ "$norm_socket" =~ php([0-9]+\.[0-9]+)-fpm\.sock$ ]]; then
+    sock_ver="${BASH_REMATCH[1]}"
+  elif [[ "$php_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    sock_ver="$php_version"
+  fi
+  if [[ -n "$sock_ver" ]]; then
+    echo "\$laravel_dev_fpm_${sock_ver//./_}"
+  else
+    echo "unix:${norm_socket}"
+  fi
 }
 
 ensure_nginx_perf_logging() {
@@ -464,9 +483,54 @@ ensure_nginx_perf_logging() {
     # The app's once-a-minute uptime ping would otherwise drown out real traffic.
     printf '%s\n' 'map $http_user_agent $laravel_dev_loggable {' '    ~LaravelDev-Uptime 0;' '    default 1;' '}' \
       | sudo_cmd tee -a "$fmt_file" >/dev/null
-    # On-demand Xdebug mapping for browser extensions (XDEBUG_SESSION cookie or header)
-    printf '%s\n' 'map "$cookie_XDEBUG_SESSION$http_x_xdebug_session" $laravel_dev_xdebug {' '    default 0;' '    "~.+"   1;' '}' \
+    # On-demand Xdebug mapping for browser extensions / Xdebug triggers
+    printf '%s\n' 'map "$cookie_XDEBUG_SESSION$http_x_xdebug_session$cookie_XDEBUG_TRIGGER$arg_XDEBUG_TRIGGER$arg_XDEBUG_SESSION" $laravel_dev_xdebug {' '    default 0;' '    "~.+"   1;' '}' \
       | sudo_cmd tee -a "$fmt_file" >/dev/null
+
+    # Per-PHP-version socket maps so site vhosts switch automatically when debug pools are enabled/disabled.
+    local -a php_vers=()
+    local v norm_sock debug_sock var_name
+    if declare -F list_available_php_versions >/dev/null 2>&1; then
+      while IFS= read -r v; do
+        [[ -n "$v" ]] && php_vers+=("$v")
+      done < <(list_available_php_versions)
+    fi
+    # Every $laravel_dev_fpm_X_Y already referenced by a vhost must keep its map,
+    # otherwise `nginx -t` fails with "unknown variable".
+    local -a used_vers=()
+    local used_dir
+    for used_dir in "$include_dir" /etc/nginx/sites-available /etc/nginx/conf.d /etc/nginx/http.d; do
+      [[ -d "$used_dir" ]] || continue
+      while IFS= read -r v; do
+        [[ -n "$v" ]] && used_vers+=("$v")
+      done < <(sudo_cmd grep -rhoE 'laravel_dev_fpm_[0-9]+_[0-9]+' "$used_dir" 2>/dev/null \
+        | sed -E 's/^laravel_dev_fpm_([0-9]+)_([0-9]+)$/\1.\2/' || true)
+    done
+    # Include common versions so site templates targeting any version always resolve safely.
+    local extra_vers=""
+    extra_vers="$(printf '%s\n' "${php_vers[@]}" "${used_vers[@]}" "$@" "7.4" "8.0" "8.1" "8.2" "8.3" "8.4" "8.5" | awk 'NF' | sort -Vu)"
+    while IFS= read -r v; do
+      [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] || continue
+      var_name="\$laravel_dev_fpm_${v//./_}"
+      if declare -F get_php_socket >/dev/null 2>&1; then
+        norm_sock="$(get_php_socket "$v")"
+      else
+        norm_sock="/run/php/php${v}-fpm.sock"
+      fi
+      if declare -F php_fpm_debug_pool_enabled >/dev/null 2>&1 && php_fpm_debug_pool_enabled "$v"; then
+        debug_sock="$(get_php_debug_socket "$v")"
+        printf '%s\n' \
+          "map \$laravel_dev_xdebug $var_name {" \
+          "    default \"unix:${norm_sock}\";" \
+          "    1       \"unix:${debug_sock}\";" \
+          '}' | sudo_cmd tee -a "$fmt_file" >/dev/null
+      else
+        printf '%s\n' \
+          "map \$laravel_dev_xdebug $var_name {" \
+          "    default \"unix:${norm_sock}\";" \
+          '}' | sudo_cmd tee -a "$fmt_file" >/dev/null
+      fi
+    done <<< "$extra_vers"
   fi
   sudo_cmd mkdir -p /var/log/nginx/laravel-dev
   sudo_cmd chmod 755 /var/log/nginx/laravel-dev 2>/dev/null || true
@@ -509,7 +573,10 @@ activate_nginx_site() {
   local config="$2"
   local domain="$3"
 
-  ensure_nginx_perf_logging
+  local fpm_ver=""
+  fpm_ver="$(sudo_cmd grep -ohE 'laravel_dev_fpm_[0-9]+_[0-9]+' "$config" 2>/dev/null | head -1 \
+    | sed -E 's/^laravel_dev_fpm_([0-9]+)_([0-9]+)$/\1.\2/' || true)"
+  ensure_nginx_perf_logging ${fpm_ver:+"$fpm_ver"}
   ensure_domain_ssl "$domain" "${FORCE_SSL_RENEW:-0}"
   sudo_cmd sed -i "s#SSL_CERT#$SSL_CERT_FILE#g" "$config"
   sudo_cmd sed -i "s#SSL_KEY#$SSL_KEY_FILE#g" "$config"

@@ -9,10 +9,52 @@ Terminal=false
 Categories=Development;WebDevelopment;
 StartupNotify=true
 StartupWMClass=laravel-dev
-Actions=Mail;
+Actions=Sites;GitHub;NewSite;Tinker;Logs;Dumps;Mail;Mailpit;
+
+[Desktop Action Sites]
+Name=Sites Dashboard
+Name[ar]=لوحة المواقع
+Exec=laravel-dev app --page=sites
+Icon=applications-internet
+
+[Desktop Action GitHub]
+Name=Open GitHub Hub
+Name[ar]=فتح مركز GitHub
+Exec=laravel-dev app --page=github
+Icon=applications-development
+
+[Desktop Action NewSite]
+Name=New Site
+Name[ar]=مشروع جديد
+Exec=laravel-dev app --page=new
+Icon=document-new
+
+[Desktop Action Tinker]
+Name=Open Tinker
+Name[ar]=فتح Tinker
+Exec=laravel-dev app --page=tinker
+Icon=utilities-terminal
+
+[Desktop Action Logs]
+Name=View Logs
+Name[ar]=عرض السجلات
+Exec=laravel-dev app --page=logs
+Icon=text-x-generic
+
+[Desktop Action Dumps]
+Name=Open Dumps Inspector
+Name[ar]=فاحص المخرجات (Dumps)
+Exec=laravel-dev app --page=dumps
+Icon=system-search
 
 [Desktop Action Mail]
-Name=Open Mailbox (Mailpit)
-Name[ar]=فتح صندوق البريد (Mailpit)
+Name=Open Mail Viewer
+Name[ar]=عرض البريد
+Exec=laravel-dev app --page=mail
+Icon=mail-unread
+
+[Desktop Action Mailpit]
+Name=Open Mailbox (Mailpit Web)
+Name[ar]=فتح صندوق البريد (Mailpit Web)
 Exec=xdg-open http://127.0.0.1:8025
 Icon=mail-unread

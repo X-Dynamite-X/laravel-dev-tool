@@ -172,23 +172,69 @@ def get_project_cloud_status(project_path: str) -> Dict[str, Any]:
 
 
 def link_project_cloud(project_path: str, app_name: str, environment: str = "production") -> Dict[str, Any]:
-    """Links project directory to a Laravel Cloud application."""
+    """Links project directory to a Laravel Cloud application (via `cloud link` CLI when installed)."""
     root = Path(project_path).resolve()
+    clean_name = re.sub(r"[^a-zA-Z0-9_-]", "-", app_name.lower().strip())
+    if not clean_name:
+        return {"ok": False, "error": "Application name is required."}
+
+    cli_path = find_cloud_cli()
+    cli_linked = False
+    url = f"https://{clean_name}.laravel.cloud"
+    notice = ""
+
+    if cli_path:
+        try:
+            proc = subprocess.run(
+                [cli_path, "link", clean_name, "--no-interaction"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip() or f"cloud link exited with code {proc.returncode}."
+                return {"ok": False, "error": err}
+            cli_linked = True
+            m_url = re.search(r"https://[a-zA-Z0-9.-]+\.laravel\.cloud", proc.stdout or "")
+            if m_url:
+                url = m_url.group(0)
+        except Exception as e:
+            return {"ok": False, "error": f"Could not execute cloud link: {e}"}
+    else:
+        notice = "Saved local .cloud/config.json. Install Laravel Cloud CLI (composer global require laravel/cloud-cli) for remote linking."
+
     cloud_dir = root / ".cloud"
     cloud_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = cloud_dir / "config.json"
 
-    clean_name = re.sub(r"[^a-zA-Z0-9_-]", "-", app_name.lower().strip())
-    url = f"https://{clean_name}.laravel.cloud"
+    data: Dict[str, Any] = {}
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            pass
 
-    data = {
+    data.update({
         "app_name": clean_name,
         "environment": environment,
         "url": url,
+        "cli_linked": cli_linked,
         "linked_at": int(time.time()),
-    }
+    })
     cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return {"ok": True, "app_name": clean_name, "environment": environment, "url": url}
+    out: Dict[str, Any] = {
+        "ok": True,
+        "app_name": clean_name,
+        "environment": environment,
+        "url": url,
+        "cli_linked": cli_linked,
+    }
+    if notice:
+        out["notice"] = notice
+    return out
 
 
 def deploy_project_cloud(

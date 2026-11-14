@@ -1221,16 +1221,36 @@ def cmd_init(args, options):
     project_path = Path(site["path"])
     fresh = bool(options.get("fresh") or "fresh" in args)
     import team_config
+    env_copied = team_config.ensure_env_from_example(project_path)
+    had_existing = (project_path / "laravel-dev.yml").is_file() or (project_path / "herd.yml").is_file()
     yml_file = team_config.generate_laravel_dev_yml(project_path, fresh=fresh)
+    cfg = team_config.load_team_config(str(project_path)) or {}
+
+    nvmrc_updated = False
+    req_node = str(cfg.get("node") or "").strip()
+    if had_existing and not fresh and req_node and not (project_path / ".nvmrc").is_file():
+        (project_path / ".nvmrc").write_text(f"{req_node}\n", encoding="utf-8")
+        nvmrc_updated = True
+
     data = {
         "ok": True,
         "site": site["name"],
         "file": str(yml_file),
         "fresh": fresh,
+        "env_copied": env_copied,
+        "existing_config": had_existing,
+        "nvmrc_updated": nvmrc_updated,
+        "php": str(cfg.get("php") or ""),
+        "node": req_node,
+        "services": cfg.get("services") or {},
     }
     def render(d):
         print(f"Initialized project configuration: {d['file']}")
         print(f"Site: {d['site']}")
+        if d.get("env_copied"):
+            print("Created .env from .env.example")
+        if d.get("nvmrc_updated"):
+            print(f"Pinned Node.js version in .nvmrc: {d['node']}")
     emit(data, options.get("json") is True, render)
     return 0
 

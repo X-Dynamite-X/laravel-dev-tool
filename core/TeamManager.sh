@@ -121,11 +121,45 @@ print(json.dumps({
         mail|mailpit) control_service "start" "mailpit" 2>/dev/null || true ;;
         meilisearch) control_service "start" "meilisearch" 2>/dev/null || true ;;
         minio) control_service "start" "minio" 2>/dev/null || true ;;
+        mongodb|mongod) control_service "start" "mongod" 2>/dev/null || control_service "start" "mongodb" 2>/dev/null || true ;;
+        rustfs) control_service "start" "rustfs" 2>/dev/null || true ;;
       esac
     done
   fi
 
   echo "Team configuration applied successfully."
+}
+
+team_init() {
+  local project="$1"
+  local filename="${2:-herd.yml}"
+  local site_path
+  site_path="$(get_project_path "$project" 2>/dev/null || echo "")"
+  if [[ -z "$site_path" || ! -d "$site_path" ]]; then
+    site_path="${SITES_DIR:-$HOME/Sites}/$project"
+  fi
+  if [[ ! -d "$site_path" ]]; then
+    echo "Error: Project directory '$site_path' not found."
+    return 1
+  fi
+
+  team_export "$project" "$filename" || return 1
+
+  python3 -c "
+import sys, os
+from pathlib import Path
+base_dir = sys.argv[1]
+site_path = Path(sys.argv[2])
+sys.path.insert(0, os.path.join(base_dir, 'ui'))
+import team_config
+
+copied = team_config.ensure_env_from_example(site_path)
+if copied:
+    print('Copied .env.example to .env')
+ex = team_config.sanitize_env_example(site_path, force=True)
+if ex:
+    print(f'Generated sanitized .env.example at: {ex}')
+" "$BASE_DIR" "$site_path"
 }
 
 team_export() {

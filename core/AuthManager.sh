@@ -134,6 +134,13 @@ require_system_access() {
     return 0
   fi
 
+  # Non-interactive callers (such as headless MCP / agent subprocesses) must never
+  # block on a TTY prompt or trigger surprise askpass dialogs.
+  if [[ "${LARAVEL_DEV_NONINTERACTIVE:-}" == "1" ]]; then
+    echo "Error: elevated privileges required in non-interactive mode. Run manually with sudo in a terminal or open the Laravel Dev desktop app." >&2
+    exit 1
+  fi
+
   askpass_bin="$(find_sudo_askpass_helper)"
   if [[ -n "$askpass_bin" && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
     SUDO_MODE="askpass"

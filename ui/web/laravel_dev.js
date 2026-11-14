@@ -212,6 +212,16 @@ const LaravelDev = (() => {
 
     runBtn.addEventListener("click", runTinkerCode);
 
+    $("#tinker-tinkerwell-btn", container)?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      try {
+        await LD.call("tinkerwell_open", { name: site.name });
+        toast("success", "Opening Tinkerwell", site.name);
+      } catch (err) {
+        toast("error", "Tinkerwell failed", err.message);
+      }
+    });
+
     clearBtn.addEventListener("click", () => {
       editor.value = "";
       localStorage.setItem(draftKey, "");
@@ -2406,7 +2416,10 @@ const LaravelDev = (() => {
             <h3 style="margin:0;display:flex;align-items:center;gap:8px;font-size:14px">
               ${icon("cloud")} Laravel Cloud Integration
             </h3>
-            <span class="chip sm ${isCli ? 'ok' : 'muted'}">${isCli ? 'CLI Ready' : 'CLI Not Installed'}</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button type="button" class="btn xs ghost" id="btn-cloud-link">${icon("link")} ${proj.linked ? "Relink App" : "Link App"}</button>
+              <span class="chip sm ${isCli ? 'ok' : 'muted'}">${isCli ? 'CLI Ready' : 'CLI Not Installed'}</span>
+            </div>
           </div>
           <p class="muted sm" style="margin:0 0 12px">
             Deploy your Laravel application directly to managed Laravel Cloud infrastructure with automatic Prepare, Build, and Release pipeline execution.
@@ -2475,11 +2488,32 @@ const LaravelDev = (() => {
         </div>
       `;
 
+      const linkBtn = $("#btn-cloud-link", content);
       const deployBtn = $("#btn-cloud-deploy", content);
       const logEl = $("#cloud-deploy-log", content);
       const resBanner = $("#cloud-result-banner", content);
       const liveLink = $("#cloud-live-link", content);
       const copyUrlBtn = $("#btn-copy-cloud-url", content);
+
+      linkBtn?.addEventListener("click", async () => {
+        const chosen = await promptModal("Link to Laravel Cloud", "Laravel Cloud Application Name:", appName);
+        if (!chosen) return;
+        const env = $("#cloud-env-select", content)?.value || "production";
+        linkBtn.disabled = true;
+        try {
+          const lres = await LD.call("cloud_link", { name: currentSite.name, app_name: chosen, environment: env });
+          if (lres?.ok) {
+            toast("success", "Project Linked", lres.notice || `${lres.app_name} (${lres.environment})`);
+            await renderCloudDeploy(content);
+          } else {
+            toast("error", "Cloud Link Failed", lres?.error || "Could not link project");
+          }
+        } catch (err) {
+          toast("error", "Cloud Link Error", err.message);
+        } finally {
+          linkBtn.disabled = false;
+        }
+      });
 
       deployBtn?.addEventListener("click", async () => {
         deployBtn.disabled = true;
@@ -2952,7 +2986,7 @@ const LaravelDev = (() => {
               <span class="sm">Offsite Upload (SSH)</span>
               <select name="remote" class="input sm">
                 <option value="">None (Local only)</option>
-                ${(servers || []).map((s) => `<option value="${esc(s.id)}" ${schedule?.remote === s.id ? "selected" : ""}>${esc(s.name || s.host)} (${esc(s.host)})</option>`).join("")}
+                ${(Array.isArray(servers) ? servers : servers?.servers || []).map((s) => `<option value="${esc(s.id)}" ${schedule?.remote === s.id ? "selected" : ""}>${esc(s.name || s.host)} (${esc(s.host)})</option>`).join("")}
               </select>
             </label>
 
@@ -6083,6 +6117,7 @@ ${d.html || esc(d.raw || '')}
           </div>
           <div style="display:flex;align-items:center;gap:8px">
             <button id="btn-vite-start" class="btn sm primary">${icon("play")} Start Watcher</button>
+            <button id="btn-vite-ensure" class="btn sm" title="Ensure Vite is running and warm for HMR">${icon("zap")} Auto-Start</button>
             <button id="btn-vite-stop" class="btn sm danger" style="display:none">${icon("stop")} Stop Watcher</button>
             <button id="btn-vite-restart" class="btn sm" style="display:none">${icon("refresh")} Restart</button>
             <button id="btn-vite-open" class="btn sm ghost" style="display:none">${icon("share")} Open HMR</button>
@@ -6106,6 +6141,7 @@ ${d.html || esc(d.raw || '')}
     const pidBadge = $("#vite-pid-badge", container);
     const pidVal = $("#vite-pid-val", container);
     const startBtn = $("#btn-vite-start", container);
+    const ensureBtn = $("#btn-vite-ensure", container);
     const stopBtn = $("#btn-vite-stop", container);
     const restartBtn = $("#btn-vite-restart", container);
     const openBtn = $("#btn-vite-open", container);
@@ -6196,7 +6232,21 @@ ${d.html || esc(d.raw || '')}
       }
     });
 
+    ensureBtn?.addEventListener("click", async () => {
+      ensureBtn.disabled = true;
+      try {
+        const eres = await LD.call("vite_ensure", { name: site.name, site_path: site.path, wait: true, timeout: 10 });
+        toast(eres?.ok === false ? "error" : "success", eres?.ok === false ? "Vite Auto-Start Failed" : "Vite Ready", eres?.error || `:${eres?.port || currentPort}`);
+        await updateStatus();
+      } catch (err) {
+        toast("error", "Vite Auto-Start Failed", err.message);
+      } finally {
+        ensureBtn.disabled = false;
+      }
+    });
+
     openBtn.addEventListener("click", () => {
+      LD.call("vite_touch", { name: site.name, site_path: site.path }).catch(() => {});
       window.open(`http://localhost:${currentPort}`, "_blank");
     });
 
@@ -7542,8 +7592,27 @@ ${d.html || esc(d.raw || '')}
         }
       });
     } else {
-      voiceBtn?.addEventListener("click", () => {
-        toast("info", "Voice Dictation", "Browser Speech API not supported in current environment; use prompt textarea.");
+      voiceBtn?.addEventListener("click", async () => {
+        const audioPath = await promptModal(
+          "Local Voice Transcription (whisper.cpp)",
+          "Web Speech API is unavailable here. Enter path to an audio file (.wav/.mp3/.ogg) to transcribe with local whisper.cpp:",
+          ""
+        );
+        if (!audioPath) return;
+        try {
+          if (voiceStatus) voiceStatus.style.display = "inline";
+          const vres = await LD.call("studio_voice_transcribe", { audio_path: audioPath });
+          if (vres?.ok && vres.text) {
+            promptInput.value = (promptInput.value ? promptInput.value + " " : "") + vres.text;
+            toast("success", "Audio transcribed");
+          } else {
+            toast("error", "Transcription failed", vres?.error || "Check whisper.cpp installation and file path");
+          }
+        } catch (err) {
+          toast("error", "Transcription failed", err.message);
+        } finally {
+          if (voiceStatus) voiceStatus.style.display = "none";
+        }
       });
     }
   }

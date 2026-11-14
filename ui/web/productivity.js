@@ -303,12 +303,20 @@ const Productivity = (() => {
   // ── 2. Encrypted Vault UI ─────────────────────────────────────────────────
 
   async function openVaultModal(vaultStatus) {
-    const isEnabled = vaultStatus?.enabled;
-    const isUnlocked = vaultStatus?.unlocked;
+    let cur = vaultStatus;
+    try {
+      const live = await LD.call("vault_status");
+      if (live) {
+        cur = live;
+        if (state.vault) Object.assign(state.vault, live);
+      }
+    } catch {}
+    const isEnabled = cur?.enabled;
+    const isUnlocked = cur?.unlocked;
 
     if (!isEnabled) {
-      if (vaultStatus?.available === false) {
-        toast("error", "Vault Unavailable", vaultStatus.error || "python3-cryptography is required.");
+      if (cur?.available === false) {
+        toast("error", "Vault Unavailable", cur.error || "python3-cryptography is required.");
         return;
       }
       // Setup vault modal

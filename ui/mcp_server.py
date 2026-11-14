@@ -646,8 +646,25 @@ def process_message(req: dict):
         }
 
 
+def run_privileged_cli(argv: list[str], timeout: int = 30) -> dict:
+    """Execute a CLI helper strictly non-interactively so MCP calls never hang on sudo prompts."""
+    env = dict(os.environ)
+    env["LARAVEL_DEV_NONINTERACTIVE"] = "1"
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        if "elevated privileges" in err.lower() or "sudo password" in err.lower():
+            raise PermissionError(
+                "Operation requires elevated root privileges. Run the equivalent `sudo laravel-dev ...` command "
+                "in a terminal or use the Laravel Dev desktop app."
+            )
+        raise RuntimeError(err or f"Command exited with code {proc.returncode}")
+    return {"ok": True, "stdout": proc.stdout, "stderr": proc.stderr}
+
+
 def run_stdio_server():
     """Runs standard stdio JSON-RPC loop (handles newline-delimited or Content-Length header)."""
+    os.environ.setdefault("LARAVEL_DEV_NONINTERACTIVE", "1")
     while True:
         try:
             line = sys.stdin.readline()

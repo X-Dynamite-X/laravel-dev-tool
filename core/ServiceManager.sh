@@ -492,17 +492,50 @@ service_install_redis() {
 }
 
 service_install_postgresql() {
+  local req_ver="${1:-}"
+  if [[ -n "$req_ver" && ! "$req_ver" =~ ^[0-9]{1,2}$ ]]; then
+    echo "Error: invalid PostgreSQL version '$req_ver' (expected major version such as 16, 17, or 18)." >&2
+    return 1
+  fi
   require_system_access
-  echo "Installing PostgreSQL..."
+  echo "Installing PostgreSQL${req_ver:+ $req_ver}..."
   local pm
   pm="$(detect_package_manager)"
   case "$pm" in
     apt)
-      sudo_cmd apt-get update -qq && sudo_cmd apt-get install -y postgresql postgresql-contrib
+      sudo_cmd apt-get update -qq
+      if [[ -n "$req_ver" ]]; then
+        if ! apt-cache show "postgresql-${req_ver}" >/dev/null 2>&1; then
+          local codename=""
+          if [[ -r /etc/os-release ]]; then
+            codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+          fi
+          case "$codename" in
+            noble|jammy|focal|bookworm|bullseye|trixie) ;;
+            *) codename="bookworm" ;;
+          esac
+          if command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1; then
+            echo "Adding official PostgreSQL PGDG repository for '$codename'..."
+            sudo_cmd mkdir -p /usr/share/keyrings
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo_cmd gpg --dearmor --yes -o /usr/share/keyrings/postgresql-pgdg.gpg
+            echo "deb [signed-by=/usr/share/keyrings/postgresql-pgdg.gpg] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" \
+              | sudo_cmd tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo_cmd apt-get update -qq
+          fi
+        fi
+        sudo_cmd apt-get install -y "postgresql-${req_ver}" "postgresql-client-${req_ver}" || return 1
+      else
+        sudo_cmd apt-get install -y postgresql postgresql-contrib
+      fi
       ;;
     dnf)
-      sudo_cmd dnf install -y postgresql-server postgresql-contrib
-      sudo_cmd postgresql-setup --initdb 2>/dev/null || true
+      if [[ -n "$req_ver" ]]; then
+        sudo_cmd dnf install -y "postgresql${req_ver}-server" "postgresql${req_ver}-contrib" || return 1
+        sudo_cmd "/usr/pgsql-${req_ver}/bin/postgresql-${req_ver}-setup" initdb 2>/dev/null || true
+      else
+        sudo_cmd dnf install -y postgresql-server postgresql-contrib
+        sudo_cmd postgresql-setup --initdb 2>/dev/null || true
+      fi
       ;;
     pacman)
       sudo_cmd pacman -S --noconfirm postgresql
@@ -520,7 +553,7 @@ service_install_postgresql() {
     sudo_cmd systemctl enable postgresql 2>/dev/null || true
   fi
   control_service "start" "postgresql" || true
-  echo "PostgreSQL is active on port 5432"
+  echo "PostgreSQL${req_ver:+ $req_ver} is active on port 5432"
 }
 
 service_install_meilisearch() {
@@ -869,11 +902,51 @@ service_install_mongodb() {
   case "$pkg_mgr" in
     apt)
       sudo_cmd apt-get update -y
+      if ! apt-cache show mongodb-org >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1; then
+        local os_id="" os_codename="" repo_base="debian" repo_suite="bookworm"
+        if [[ -r /etc/os-release ]]; then
+          os_id="$(. /etc/os-release && echo "${ID:-}")"
+          os_codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+        fi
+        case "$os_id" in
+          ubuntu|linuxmint|pop)
+            repo_base="ubuntu"
+            case "$os_codename" in
+              noble|jammy|focal) repo_suite="$os_codename" ;;
+              *) repo_suite="noble" ;;
+            esac
+            ;;
+          *)
+            repo_base="debian"
+            case "$os_codename" in
+              bookworm|bullseye) repo_suite="$os_codename" ;;
+              *) repo_suite="bookworm" ;;
+            esac
+            ;;
+        esac
+        echo "Adding official MongoDB 8.0 repository (${repo_base}/${repo_suite})..."
+        sudo_cmd mkdir -p /usr/share/keyrings
+        curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc | sudo_cmd gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg
+        echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/${repo_base} ${repo_suite}/mongodb-org/8.0 multiverse" \
+          | sudo_cmd tee /etc/apt/sources.list.d/mongodb-org-8.0.list >/dev/null
+        sudo_cmd apt-get update -y
+      fi
       if ! sudo_cmd apt-get install -y mongodb-org 2>/dev/null; then
         sudo_cmd apt-get install -y mongodb || true
       fi
       ;;
     dnf|yum)
+      if [[ ! -f /etc/yum.repos.d/mongodb-org-8.0.repo ]] && ! "$pkg_mgr" info mongodb-org >/dev/null 2>&1; then
+        echo "Adding official MongoDB 8.0 RPM repository..."
+        cat <<'EOF' | sudo_cmd tee /etc/yum.repos.d/mongodb-org-8.0.repo >/dev/null
+[mongodb-org-8.0]
+name=MongoDB Repository
+baseurl=https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/$basearch/
+gpgcheck=1
+enabled=1
+gpgkey=https://pgp.mongodb.com/server-8.0.asc
+EOF
+      fi
       sudo_cmd "$pkg_mgr" install -y mongodb-org || sudo_cmd "$pkg_mgr" install -y mongodb || true
       ;;
     pacman)
@@ -892,8 +965,7 @@ service_install_mongodb() {
   esac
   if ! command -v mongod >/dev/null 2>&1; then
     echo "Error: MongoDB could not be installed from the configured package sources." >&2
-    echo "MongoDB is not in the Debian/Ubuntu/Kali repositories: add MongoDB's repository first" >&2
-    echo "(https://www.mongodb.com/docs/manual/administration/install-on-linux/), then run this again." >&2
+    echo "Add MongoDB's official repository (https://www.mongodb.com/docs/manual/administration/install-on-linux/) and run this again." >&2
     return 1
   fi
   local unit
@@ -911,12 +983,55 @@ service_install_rustfs() {
   echo "Setting up RustFS (high-performance object storage)..."
   local bin_dest="/usr/local/bin/rustfs"
   if [[ ! -x "$bin_dest" ]]; then
-    if command -v cargo >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+      local arch dl_url tmp_dl
+      arch="$(uname -m)"
+      dl_url="$(curl -fsSL https://api.github.com/repos/rustfs/rustfs/releases/latest 2>/dev/null | python3 -c "
+import json, sys
+arch = sys.argv[1]
+want = ['x86_64', 'amd64'] if arch in ('x86_64', 'amd64') else ['aarch64', 'arm64']
+try:
+    rel = json.load(sys.stdin)
+    for a in rel.get('assets', []):
+        n = a.get('name', '').lower()
+        if 'linux' in n and any(w in n for w in want) and (n.endswith('.zip') or n.endswith('.tar.gz') or n.endswith('.tgz')):
+            print(a['browser_download_url'])
+            break
+except Exception:
+    pass
+" "$arch" || true)"
+      if [[ -n "$dl_url" ]]; then
+        tmp_dl="$(mktemp -d)"
+        echo "Downloading RustFS binary from $dl_url..."
+        if curl -fsSL "$dl_url" -o "$tmp_dl/rustfs.pkg"; then
+          if [[ "$dl_url" == *.zip ]] && command -v unzip >/dev/null 2>&1; then
+            unzip -q "$tmp_dl/rustfs.pkg" -d "$tmp_dl/ext" 2>/dev/null || true
+          else
+            mkdir -p "$tmp_dl/ext"
+            tar -xzf "$tmp_dl/rustfs.pkg" -C "$tmp_dl/ext" 2>/dev/null || true
+          fi
+          local found_bin
+          found_bin="$(find "$tmp_dl/ext" -type f -name rustfs 2>/dev/null | head -1 || true)"
+          if [[ -n "$found_bin" && -f "$found_bin" ]]; then
+            sudo_cmd install -m 0755 "$found_bin" "$bin_dest"
+          fi
+        fi
+        rm -rf "$tmp_dl"
+      fi
+    fi
+    if [[ ! -x "$bin_dest" ]] && command -v cargo >/dev/null 2>&1; then
       cargo install rustfs --root /usr/local 2>/dev/null || true
     fi
   fi
   local service_file="/etc/systemd/system/rustfs.service"
   if [[ -x "$bin_dest" ]]; then
+    if [[ ! -f /etc/default/rustfs ]]; then
+      cat <<'EOF' | sudo_cmd tee /etc/default/rustfs >/dev/null
+RUSTFS_ACCESS_KEY=rustfsadmin
+RUSTFS_SECRET_KEY=rustfsadmin
+EOF
+      sudo_cmd chmod 600 /etc/default/rustfs
+    fi
     cat <<EOF | sudo_cmd tee "$service_file" >/dev/null
 [Unit]
 Description=RustFS High-Performance Object Storage
@@ -924,9 +1039,11 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=$bin_dest --port 9878 --data-dir /var/lib/rustfs
+EnvironmentFile=-/etc/default/rustfs
+ExecStart=$bin_dest /var/lib/rustfs --address 127.0.0.1:9878 --console-enable --console-address 127.0.0.1:9879
 Restart=always
 User=root
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -939,7 +1056,7 @@ EOF
       echo "Error: the rustfs service did not start (journalctl -u rustfs)." >&2
       return 1
     fi
-    echo "RustFS service installed and listening on port 9878."
+    echo "RustFS service installed and listening on 127.0.0.1:9878 (Console :9879)."
   else
     echo "Error: RustFS binary not found; download it from https://github.com/rustfs/rustfs/releases and place it at $bin_dest." >&2
     return 1
@@ -947,7 +1064,11 @@ EOF
 }
 
 service_install_pg_extension() {
-  local ext="${1:-pgvector}"
+  local ext="${1:-pgvector}" db_name="${2:-}"
+  if [[ -n "$db_name" && ! "$db_name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "Error: invalid database name '$db_name'." >&2
+    return 1
+  fi
   require_system_access
   local pkg_mgr
   pkg_mgr="$(detect_package_manager)"
@@ -990,11 +1111,20 @@ service_install_pg_extension() {
     echo "Error: the '$ext' extension files were not installed for PostgreSQL $pg_ver." >&2
     return 1
   fi
-  echo "PostgreSQL extension '$ext' installed. Enable it per database with: CREATE EXTENSION ${control};"
+  if [[ -n "$db_name" ]]; then
+    if sudo_cmd -u postgres psql -d "$db_name" -c "CREATE EXTENSION IF NOT EXISTS ${control};"; then
+      echo "PostgreSQL extension '$ext' ($control) enabled in database '$db_name'."
+      return 0
+    fi
+    echo "Error: PostgreSQL extension installed, but failed to enable '$control' on database '$db_name'." >&2
+    return 1
+  fi
+  echo "PostgreSQL extension '$ext' installed. Enable it per database with: CREATE EXTENSION ${control}; (or run: laravel-dev service-install ${ext} <database>)"
 }
 
 service_install() {
   local service_name="${1:-}"
+  local extra_arg="${2:-}"
   case "$service_name" in
     mailpit)
       service_install_mailpit
@@ -1009,7 +1139,7 @@ service_install() {
       service_install_minio
       ;;
     postgresql|postgres|pgsql)
-      service_install_postgresql
+      service_install_postgresql "$extra_arg"
       ;;
     mongodb|mongod)
       service_install_mongodb
@@ -1018,10 +1148,10 @@ service_install() {
       service_install_rustfs
       ;;
     pgvector)
-      service_install_pg_extension "pgvector"
+      service_install_pg_extension "pgvector" "$extra_arg"
       ;;
     postgis)
-      service_install_pg_extension "postgis"
+      service_install_pg_extension "postgis" "$extra_arg"
       ;;
     *)
       echo "Error: unknown service '$service_name'. Supported: mailpit, redis, meilisearch, minio, postgresql, mongodb, rustfs, pgvector, postgis"
@@ -1077,7 +1207,16 @@ _instance_find_mysqld() {
 }
 
 _instance_find_pg_bindir() {
-  local c
+  local req_ver="${1:-}" c
+  if [[ -n "$req_ver" ]]; then
+    for c in "/usr/lib/postgresql/${req_ver}/bin" "/usr/pgsql-${req_ver}/bin"; do
+      if [[ -x "$c/initdb" ]]; then
+        echo "$c"
+        return 0
+      fi
+    done
+    return 1
+  fi
   c="$(command -v initdb 2>/dev/null || true)"
   if [[ -n "$c" ]]; then dirname "$c"; return 0; fi
   c="$(ls -d /usr/lib/postgresql/*/bin /usr/pgsql-*/bin 2>/dev/null | sort -V | tail -1)"
@@ -1128,9 +1267,13 @@ PY
 }
 
 service_instance_create() {
-  local type="${1:-}" name="${2:-}" port="${3:-}"
+  local type="${1:-}" name="${2:-}" port="${3:-}" version="${4:-}"
   if [[ -z "$type" || -z "$name" ]]; then
-    echo "Usage: laravel-dev instance create <redis|mysql|postgresql> <name> [port]" >&2
+    echo "Usage: laravel-dev instance create <redis|mysql|postgresql> <name> [port] [version]" >&2
+    return 1
+  fi
+  if [[ -n "$version" && ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    echo "Error: invalid service version '$version'." >&2
     return 1
   fi
   _instance_validate "$type" "$name" || return 1
@@ -1202,7 +1345,14 @@ EOF
       ;;
     postgresql)
       local pgbin
-      pgbin="$(_instance_find_pg_bindir)" || { echo "Error: PostgreSQL server binaries (initdb) are not installed." >&2; return 1; }
+      if ! pgbin="$(_instance_find_pg_bindir "$version")"; then
+        if [[ -n "$version" ]]; then
+          echo "Error: PostgreSQL ${version} binaries not found. Run: laravel-dev service-install postgresql ${version}" >&2
+        else
+          echo "Error: PostgreSQL server binaries (initdb) are not installed." >&2
+        fi
+        return 1
+      fi
       "$pgbin/initdb" -D "$data_dir/data" -U postgres --auth=trust -E UTF8 >"$data_dir/init.log" 2>&1 \
         || { echo "Error: PostgreSQL initialisation failed, see $data_dir/init.log" >&2; return 1; }
       printf '#!/usr/bin/env bash\nexec %q -D %q -p %q -k %q -c listen_addresses=127.0.0.1\n' \
@@ -1234,14 +1384,17 @@ EOF
     systemctl --user enable "$unit" >/dev/null 2>&1 || true
   fi
 
-  python3 - "$conf_file" "$name" "$type" "$port" "$data_dir" "$manager" "$unit" <<'PY'
+  python3 - "$conf_file" "$name" "$type" "$port" "$data_dir" "$manager" "$unit" "$version" <<'PY'
 import json, sys
-f, name, typ, port, data_dir, manager, unit = sys.argv[1:8]
+f, name, typ, port, data_dir, manager, unit, version = sys.argv[1:9]
 users = {"redis": "", "mysql": "root", "postgresql": "postgres"}
 with open(f, "w") as fp:
-    json.dump({"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
+    payload = {"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
                "username": users[typ], "password": "", "data_dir": data_dir,
-               "manager": manager, "unit": unit}, fp, indent=2)
+               "manager": manager, "unit": unit}
+    if version:
+        payload["version"] = version
+    json.dump(payload, fp, indent=2)
 PY
 
   service_instance_control start "$type" "$name" || return 1

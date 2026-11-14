@@ -166,6 +166,13 @@ class AcpConnection:
             except Exception:  # noqa: BLE001
                 try:
                     os.killpg(self.proc.pid, 9)
+                    self.proc.wait(timeout=1)
+                except Exception:  # noqa: BLE001
+                    pass
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
                 except Exception:  # noqa: BLE001
                     pass
 

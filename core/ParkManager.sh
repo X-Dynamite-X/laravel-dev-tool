@@ -152,8 +152,17 @@ park_enable() {
   local template="$BASE_DIR/config/nginx-park-template.conf"
   local conf_path
   conf_path="$(get_nginx_config_path "$PARK_CONF_NAME")"
+  local php_version
+  php_version="$(default_php_version 2>/dev/null || echo "8.4")"
   local php_socket
-  php_socket="$(get_php_socket)"
+  php_socket="$(get_php_socket "$php_version")"
+  local php_fpm_target="unix:${php_socket}"
+  if declare -F ensure_nginx_perf_logging >/dev/null 2>&1; then
+    ensure_nginx_perf_logging "$php_version" || true
+  fi
+  if declare -F nginx_php_fpm_target >/dev/null 2>&1; then
+    php_fpm_target="$(nginx_php_fpm_target "$php_version" "$php_socket")"
+  fi
   local sites_dir="${LARAVEL_SITES_DIR:-$HOME/Sites}"
   local dispatcher="$BASE_DIR/php/park_dispatcher.php"
 
@@ -167,6 +176,7 @@ park_enable() {
   tmp="$(mktemp)"
   sed \
     -e "s|SITES_DIR|$sites_dir|g" \
+    -e "s|PHP_FPM_TARGET|$php_fpm_target|g" \
     -e "s|PHP_SOCKET|$php_socket|g" \
     -e "s|PARK_DISPATCHER|$dispatcher|g" \
     -e "s|PARKED_DIRS|$(park_dirs_param)|g" \

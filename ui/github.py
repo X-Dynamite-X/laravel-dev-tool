@@ -7,12 +7,14 @@ issues, GitHub Actions workflows, and local Laravel site publishing via GitHub R
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -220,27 +222,144 @@ def analyze_gh_error(
     }
 
 
-class GitHubClient:
-    """Manages GitHub authentication, multi-account storage, and REST API v3 operations."""
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip GitHub Authorization headers when following cross-origin redirects (e.g., job logs)."""
 
-    def __init__(self, config_dir: Path | None = None):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+def _parse_link_header(link_hdr: str) -> dict[str, int]:
+    """Parse RFC 5988 Link header pagination page numbers (next, prev, last, first)."""
+    pages: dict[str, int] = {}
+    if not link_hdr:
+        return pages
+    for part in link_hdr.split(","):
+        m = re.search(r'<([^>]+)>;\s*rel="([^"]+)"', part.strip())
+        if not m:
+            continue
+        url, rel = m.group(1), m.group(2)
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        page_vals = q.get("page")
+        if page_vals and page_vals[0].isdigit():
+            pages[rel] = int(page_vals[0])
+    return pages
+
+
+def _split_repo(owner_or_full: str, repo: str = "") -> tuple[str, str]:
+    """Normalize 'owner/repo' or (owner, repo) into safe stripped segments."""
+    if "/" in owner_or_full and not repo:
+        owner, name = owner_or_full.split("/", 1)
+    else:
+        owner, name = owner_or_full, repo
+    # Encode each segment so values like "../x" or "a?b" cannot alter the API endpoint.
+    def _seg(v: str) -> str:
+        v = v.strip()
+        if v in (".", ".."):
+            return v.replace(".", "%2E")
+        return urllib.parse.quote(v, safe="-_.")
+
+    return _seg(owner), _seg(name)
+
+
+def _encode_repo_path(path: str) -> str:
+    """URL-encode a repository file path while preserving '/' directory separators."""
+    cleaned = (path or "").strip().lstrip("/")
+    return urllib.parse.quote(cleaned, safe="/")
+
+
+class GitHubClient:
+    """Manages GitHub authentication, multi-account storage, and REST API v3 / GraphQL operations."""
+
+    def __init__(self, config_dir: Path | None = None, vault: Any = None):
+        self._explicit_config_dir = config_dir is not None
         if config_dir:
             self.config_dir = Path(config_dir).resolve()
             self.config_file = self.config_dir / "github.json"
         else:
             self.config_dir, self.config_file = _config_dirs()
+        self.vault = vault
         self._cached_creds: dict[str, Any] | None = None
+        self._cached_vault_unlocked: bool | None = None
+        self._etag_cache: dict[str, tuple[str, Any, dict[str, str], dict[str, str], dict[str, int], float]] = {}
+
+    # ── Token Encryption & Vault Integration ─────────────────────────────────
+
+    @staticmethod
+    def _mask_token(tok: str) -> str:
+        if not tok:
+            return ""
+        if tok.startswith("enc:"):
+            return "****"
+        return f"{tok[:4]}...{tok[-4:]}" if len(tok) >= 12 else "****"
+
+    def _decrypt_stored_token(self, raw_tok: str) -> tuple[str, bool]:
+        """Decrypt token if Vault-protected. Returns (token, vault_locked)."""
+        if not raw_tok:
+            return "", False
+        if raw_tok.startswith("enc:"):
+            if self.vault is None or not self.vault.is_unlocked():
+                return "", True
+            try:
+                return self.vault.decrypt(raw_tok), False
+            except Exception:
+                return "", True
+        return raw_tok, False
+
+    def rekey_secrets(self, old_vault_key: bytes | None, new_vault_key: bytes | None) -> None:
+        """Vault migrator hook: encrypt, decrypt, or re-encrypt stored GitHub tokens."""
+        from cryptography.fernet import Fernet
+
+        old_f = Fernet(old_vault_key) if old_vault_key else None
+        new_f = Fernet(new_vault_key) if new_vault_key else None
+
+        cfg = self._load_raw_config()
+        accounts = cfg.get("accounts", [])
+        changed = False
+        for acc in accounts:
+            if not isinstance(acc, dict):
+                continue
+            tok = acc.get("token", "")
+            if not tok or not isinstance(tok, str):
+                continue
+            if tok.startswith("enc:"):
+                if not old_f:
+                    continue
+                try:
+                    plain = old_f.decrypt(tok[4:].encode("ascii")).decode("utf-8")
+                except Exception:
+                    continue
+            else:
+                plain = tok
+
+            if plain and not acc.get("token_hint"):
+                acc["token_hint"] = self._mask_token(plain)
+
+            if new_f:
+                acc["token"] = "enc:" + new_f.encrypt(plain.encode("utf-8")).decode("ascii")
+            else:
+                acc["token"] = plain
+            changed = True
+
+        if changed:
+            self._save_raw_config(cfg)
+        self._cached_creds = None
 
     # ── Multi-Account Storage ────────────────────────────────────────────────
 
     def _load_raw_config(self) -> dict[str, Any]:
         if not self.config_file.is_file():
-            primary_file = Path.home() / ".config" / "laravel-dev" / "github.json"
-            if primary_file.is_file():
-                try:
-                    return json.loads(primary_file.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            if not self._explicit_config_dir:
+                primary_file = Path.home() / ".config" / "laravel-dev" / "github.json"
+                if primary_file.is_file():
+                    try:
+                        return json.loads(primary_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
             return {"active_account_id": "", "accounts": []}
 
         try:
@@ -250,19 +369,26 @@ class GitHubClient:
 
     def _save_raw_config(self, data: dict[str, Any]) -> bool:
         try:
-            private_file(self.config_file)
+            self.config_file.parent.mkdir(parents=True, exist_ok=True)
             self.config_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            # chmod after writing: the file may not exist before the first save.
+            private_file(self.config_file)
             self._cached_creds = None
             return True
         except OSError:
             # Fallback path
             uid = os.getuid() if hasattr(os, "getuid") else 1000
             fallback_dir = Path(f"/tmp/laravel-dev-{uid}")
-            fallback_dir.mkdir(parents=True, exist_ok=True)
+            fallback_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(fallback_dir, 0o700)
+            except OSError:
+                pass
             self.config_dir = fallback_dir
             self.config_file = fallback_dir / "github.json"
             try:
                 self.config_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                private_file(self.config_file)
                 self._cached_creds = None
                 return True
             except OSError:
@@ -270,7 +396,8 @@ class GitHubClient:
 
     def load_credentials(self) -> dict[str, Any]:
         """Return credentials for the currently active GitHub account."""
-        if self._cached_creds is not None:
+        unlocked_now = self.vault.is_unlocked() if self.vault is not None else True
+        if self._cached_creds is not None and self._cached_vault_unlocked == unlocked_now:
             return self._cached_creds
 
         cfg = self._load_raw_config()
@@ -287,8 +414,13 @@ class GitHubClient:
             active_id = active_acc.get("account_id", "")
 
         if active_acc:
+            raw_tok = active_acc.get("token", "")
+            plain_tok, vault_locked = self._decrypt_stored_token(raw_tok)
+            hint = active_acc.get("token_hint") or self._mask_token(plain_tok or raw_tok)
             self._cached_creds = {
-                "token": active_acc.get("token", ""),
+                "token": plain_tok,
+                "token_hint": hint,
+                "vault_locked": vault_locked,
                 "account_id": active_acc.get("account_id", ""),
                 "account_name": active_acc.get("account_name", ""),
                 "username": active_acc.get("username", ""),
@@ -300,6 +432,8 @@ class GitHubClient:
         else:
             self._cached_creds = {
                 "token": "",
+                "token_hint": "",
+                "vault_locked": False,
                 "account_id": "",
                 "account_name": "",
                 "username": "",
@@ -308,6 +442,7 @@ class GitHubClient:
                 "scopes": [],
                 "is_active": False,
             }
+        self._cached_vault_unlocked = unlocked_now
         return self._cached_creds
 
     def get_active_account_id(self) -> str:
@@ -321,8 +456,8 @@ class GitHubClient:
         active_id = cfg.get("active_account_id", "")
         accounts = []
         for a in cfg.get("accounts", []):
-            tok = a.get("token", "")
-            preview = f"{tok[:4]}...{tok[-4:]}" if len(tok) >= 12 else ("****" if tok else "")
+            raw_tok = a.get("token", "")
+            preview = a.get("token_hint") or self._mask_token(raw_tok)
             accounts.append({
                 "account_id": a.get("account_id", ""),
                 "account_name": a.get("account_name", ""),
@@ -332,6 +467,7 @@ class GitHubClient:
                 "email": a.get("email", ""),
                 "scopes": a.get("scopes", []),
                 "token_preview": preview,
+                "encrypted": bool(isinstance(raw_tok, str) and raw_tok.startswith("enc:")),
                 "is_active": a.get("account_id") == active_id,
             })
         return accounts
@@ -346,16 +482,24 @@ class GitHubClient:
         scopes: list[str] | None = None,
         make_active: bool = True,
     ) -> bool:
-        """Save a new GitHub account or update an existing one."""
+        """Save a new GitHub account or update an existing one (Vault-encrypted when enabled)."""
         cfg = self._load_raw_config()
         accounts = cfg.get("accounts", [])
         account_id = username.strip().lower() or f"gh_{len(accounts) + 1}"
 
         existing_idx = -1
         for idx, acc in enumerate(accounts):
-            if acc.get("account_id") == account_id or acc.get("username", "").lower() == username.lower():
+            if acc.get("account_id") == account_id or (
+                username and acc.get("username", "").lower() == username.lower()
+            ):
                 existing_idx = idx
                 break
+
+        plain_token = token.strip()
+        token_hint = self._mask_token(plain_token)
+        stored_token = plain_token
+        if self.vault is not None and self.vault.is_enabled() and plain_token:
+            stored_token = self.vault.encrypt(plain_token)
 
         entry = {
             "account_id": account_id,
@@ -363,7 +507,8 @@ class GitHubClient:
             "username": username.strip(),
             "avatar_url": avatar_url.strip(),
             "email": email.strip(),
-            "token": token.strip(),
+            "token": stored_token,
+            "token_hint": token_hint,
             "scopes": scopes or [],
         }
 
@@ -454,6 +599,44 @@ class GitHubClient:
 
     # ── HTTP Request Helper ──────────────────────────────────────────────────
 
+    def _get_token_and_error(self, override_token: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """Resolve active token or return a structured diagnostic error if missing or vault-locked."""
+        if override_token is not None:
+            tok = override_token.strip()
+            if tok:
+                return tok, None
+        creds = self.load_credentials()
+        tok = creds.get("token", "")
+        if tok:
+            return tok, None
+        if creds.get("vault_locked"):
+            return "", {
+                "ok": False,
+                "error": "Credential vault is locked. Unlock Vault to access your GitHub token.",
+                "cause_category": "vault_locked",
+                "cause_key": "vault_locked",
+                "cause_title": "Credential Vault Is Locked",
+                "cause_explanation": "Your GitHub token is encrypted inside the Credential Vault and cannot be read until unlocked.",
+                "cause_action": "Go to Settings → Credential Vault and enter your master password to unlock it.",
+                "cause_title_ar": "الخزينة المشفرة مقفلة (Vault Locked)",
+                "cause_explanation_ar": "رمز GitHub الخاص بك مشفر داخل خزينة الاعتمادات ولا يمكن استخدامه قبل فتح القفل.",
+                "cause_action_ar": "انتقل إلى الإعدادات ← خزينة الاعتمادات وأدخل كلمة المرور الرئيسية لفتحها.",
+                "dashboard_url": "",
+            }
+        return "", {
+            "ok": False,
+            "error": "GitHub Personal Access Token not configured",
+            "cause_category": "missing_token",
+            "cause_key": "missing_token",
+            "cause_title": "GitHub API Token Not Configured",
+            "cause_explanation": "A GitHub Personal Access Token is required to communicate with the GitHub API.",
+            "cause_action": "Run 'laravel-dev gh auth' or connect your token via the GitHub section in the application UI.",
+            "cause_title_ar": "لم يتم إدخال رمز GitHub API Token",
+            "cause_explanation_ar": "التطبيق يحتاج إلى Personal Access Token للاتصال بحسابك في GitHub.",
+            "cause_action_ar": "استخدم 'laravel-dev gh auth' أو اربط التوكن من خلال قسم GitHub بالواجهة.",
+            "dashboard_url": "https://github.com/settings/tokens",
+        }
+
     def _request(
         self,
         endpoint: str,
@@ -461,31 +644,38 @@ class GitHubClient:
         data: dict[str, Any] | None = None,
         override_token: str | None = None,
         timeout: int = 15,
+        accept: str = "application/vnd.github+json",
+        raw_response: bool = False,
+        use_cache: bool = False,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Perform an HTTP request to GitHub REST API v3 with enriched diagnostics."""
-        token = override_token if override_token is not None else self.load_credentials().get("token", "")
-        if not token:
-            return {
-                "ok": False,
-                "error": "GitHub Personal Access Token not configured",
-                "cause_category": "missing_token",
-                "cause_key": "missing_token",
-                "cause_title": "GitHub API Token Not Configured",
-                "cause_explanation": "A GitHub Personal Access Token is required to communicate with the GitHub API.",
-                "cause_action": "Run 'laravel-dev gh auth' or connect your token via the GitHub section in the application UI.",
-                "cause_title_ar": "لم يتم إدخال رمز GitHub API Token",
-                "cause_explanation_ar": "التطبيق يحتاج إلى Personal Access Token للاتصال بحسابك في GitHub.",
-                "cause_action_ar": "استخدم 'laravel-dev gh auth' أو اربط التوكن من خلال قسم GitHub بالواجهة.",
-                "dashboard_url": "https://github.com/settings/tokens",
-            }
+        """Perform an HTTP request to GitHub REST API v3 with ETag cache, pagination & diagnostics."""
+        token, tok_err = self._get_token_and_error(override_token)
+        if tok_err:
+            return tok_err
 
-        url = f"{GH_API_BASE}{endpoint}" if endpoint.startswith("/") else f"{GH_API_BASE}/{endpoint}"
+        if endpoint.startswith("https://"):
+            url = endpoint
+        else:
+            url = f"{GH_API_BASE}{endpoint}" if endpoint.startswith("/") else f"{GH_API_BASE}/{endpoint}"
+
         headers = {
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "Laravel-Dev-Tool/1.0",
         }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        account_id = self.get_active_account_id() if override_token is None else "_override"
+        cache_key = f"{account_id}|{method}|{url}|{accept}"
+        if method == "GET" and use_cache and cache_key in self._etag_cache:
+            etag = self._etag_cache[cache_key][0]
+            if etag:
+                headers["If-None-Match"] = etag
 
         body_bytes = json.dumps(data).encode("utf-8") if data is not None else None
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
@@ -494,7 +684,10 @@ class GitHubClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                payload = json.loads(raw) if raw.strip() else {}
+                if raw_response:
+                    payload: Any = raw
+                else:
+                    payload = json.loads(raw) if raw.strip() else {}
                 scopes_header = resp.headers.get("X-OAuth-Scopes", "")
                 scopes = [s.strip() for s in scopes_header.split(",") if s.strip()]
                 rate_limit = {
@@ -502,14 +695,35 @@ class GitHubClient:
                     "remaining": resp.headers.get("X-RateLimit-Remaining", "5000"),
                     "reset": resp.headers.get("X-RateLimit-Reset", "0"),
                 }
+                pagination = _parse_link_header(resp.headers.get("Link", ""))
+                etag_val = resp.headers.get("ETag", "")
+                if method == "GET" and use_cache and etag_val:
+                    self._etag_cache[cache_key] = (etag_val, payload, scopes, rate_limit, pagination, time.time())
                 return {
                     "ok": True,
                     "data": payload,
                     "scopes": scopes,
                     "rate_limit": rate_limit,
+                    "pagination": pagination,
                 }
         except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                if e.code == 304 and cache_key in self._etag_cache:
+                    _, payload, scopes, rate_limit, pagination, _ = self._etag_cache[cache_key]
+                    return {
+                        "ok": True,
+                        "data": payload,
+                        "scopes": scopes,
+                        "rate_limit": rate_limit,
+                        "pagination": pagination,
+                        "cached": True,
+                    }
+                raw = e.read().decode("utf-8", errors="replace")
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
             err_msg = f"HTTP {e.code}"
             err_code = 0
             try:
@@ -571,6 +785,49 @@ class GitHubClient:
                 "cause_action_ar": "أعد المحاولة أو تحقق من سجلات النظام.",
             }
 
+    def _download_redirect_text(self, endpoint: str, max_bytes: int = 512_000, timeout: int = 20) -> dict[str, Any]:
+        """Fetch raw text from a GitHub endpoint that redirects to a pre-signed blob URL (e.g., job logs)."""
+        token, tok_err = self._get_token_and_error()
+        if tok_err:
+            return tok_err
+        url = f"{GH_API_BASE}{endpoint}" if endpoint.startswith("/") else f"{GH_API_BASE}/{endpoint}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "Laravel-Dev-Tool/1.0",
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            _NoAuthRedirectHandler(),
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw_bytes = resp.read(max_bytes + 1)
+                truncated = len(raw_bytes) > max_bytes
+                if truncated:
+                    raw_bytes = raw_bytes[:max_bytes]
+                text = raw_bytes.decode("utf-8", errors="replace")
+                return {"ok": True, "text": text, "truncated": truncated}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            return {"ok": False, "error": f"HTTP {e.code}: {raw[:200]}", "status_code": e.code}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def graphql(self, query: str, variables: dict[str, Any] | None = None, timeout: int = 20) -> dict[str, Any]:
+        """Execute a GitHub GraphQL v4 query."""
+        res = self._request("/graphql", method="POST", data={"query": query, "variables": variables or {}}, timeout=timeout)
+        if not res.get("ok"):
+            return res
+        payload = res.get("data") or {}
+        if isinstance(payload, dict) and payload.get("errors"):
+            errs = payload["errors"]
+            msg = "; ".join(str(e.get("message", e)) for e in errs if isinstance(e, dict)) or "GraphQL error"
+            return {"ok": False, "error": msg, "errors": errs}
+        return {"ok": True, "data": (payload.get("data") if isinstance(payload, dict) else payload)}
+
     # ── Token Verification & User Discovery ──────────────────────────────────
 
     def verify_token(self, token: str) -> dict[str, Any]:
@@ -616,20 +873,25 @@ class GitHubClient:
     def get_status(self) -> dict[str, Any]:
         """Return the current authentication status and active account info."""
         creds = self.load_credentials()
+        vault_locked = bool(creds.get("vault_locked"))
         has_token = bool(creds.get("token"))
         stored = self.list_stored_accounts()
         if not has_token:
             return {
                 "configured": False,
+                "vault_locked": vault_locked,
+                "account_id": creds.get("account_id", "") if vault_locked else "",
+                "username": creds.get("username", "") if vault_locked else "",
                 "accounts": stored,
                 "total_accounts": len(stored),
             }
 
         tok = creds.get("token", "")
-        masked = f"{tok[:4]}...{tok[-4:]}" if len(tok) >= 12 else "****"
+        masked = creds.get("token_hint") or self._mask_token(tok)
 
         return {
             "configured": True,
+            "vault_locked": False,
             "account_id": creds.get("account_id", ""),
             "account_name": creds.get("account_name", ""),
             "username": creds.get("username", ""),
@@ -642,6 +904,42 @@ class GitHubClient:
         }
 
     # ── Repositories Management ──────────────────────────────────────────────
+
+    @staticmethod
+    def _format_repo(r: dict[str, Any]) -> dict[str, Any]:
+        """Normalize a GitHub repository payload into a consistent dict."""
+        return {
+            "id": r.get("id"),
+            "name": r.get("name"),
+            "full_name": r.get("full_name"),
+            "owner": (r.get("owner") or {}).get("login"),
+            "owner_avatar": (r.get("owner") or {}).get("avatar_url"),
+            "private": r.get("private", False),
+            "visibility": r.get("visibility") or ("private" if r.get("private") else "public"),
+            "fork": r.get("fork", False),
+            "archived": r.get("archived", False),
+            "html_url": r.get("html_url"),
+            "clone_url": r.get("clone_url"),
+            "ssh_url": r.get("ssh_url"),
+            "homepage": r.get("homepage") or "",
+            "description": r.get("description") or "",
+            "language": r.get("language") or "",
+            "topics": r.get("topics") or [],
+            "license": ((r.get("license") or {}).get("spdx_id") or (r.get("license") or {}).get("name") or ""),
+            "default_branch": r.get("default_branch") or "main",
+            "stargazers_count": r.get("stargazers_count", 0),
+            "watchers_count": r.get("subscribers_count") if r.get("subscribers_count") is not None else r.get("watchers_count", 0),
+            "forks_count": r.get("forks_count", 0),
+            "open_issues_count": r.get("open_issues_count", 0),
+            "has_issues": r.get("has_issues", True),
+            "has_projects": r.get("has_projects", True),
+            "has_wiki": r.get("has_wiki", False),
+            "permissions": r.get("permissions") or {},
+            "parent_full_name": ((r.get("parent") or {}).get("full_name") or ""),
+            "updated_at": r.get("updated_at"),
+            "pushed_at": r.get("pushed_at"),
+            "created_at": r.get("created_at"),
+        }
 
     def list_repos(
         self,
@@ -663,33 +961,20 @@ class GitHubClient:
             "per_page": per_page,
         }
         params = urllib.parse.urlencode({k: v for k, v in qp.items() if v})
-        res = self._request(f"/user/repos?{params}", method="GET")
+        res = self._request(f"/user/repos?{params}", method="GET", use_cache=True)
         if not res.get("ok"):
             return res
 
-        repos = []
-        for r in (res.get("data") or []):
-            if isinstance(r, dict):
-                repos.append({
-                    "id": r.get("id"),
-                    "name": r.get("name"),
-                    "full_name": r.get("full_name"),
-                    "owner": (r.get("owner") or {}).get("login"),
-                    "owner_avatar": (r.get("owner") or {}).get("avatar_url"),
-                    "private": r.get("private", False),
-                    "html_url": r.get("html_url"),
-                    "clone_url": r.get("clone_url"),
-                    "ssh_url": r.get("ssh_url"),
-                    "description": r.get("description") or "",
-                    "language": r.get("language") or "",
-                    "default_branch": r.get("default_branch") or "main",
-                    "stargazers_count": r.get("stargazers_count", 0),
-                    "forks_count": r.get("forks_count", 0),
-                    "open_issues_count": r.get("open_issues_count", 0),
-                    "updated_at": r.get("updated_at"),
-                    "created_at": r.get("created_at"),
-                })
-        return {"ok": True, "repos": repos, "page": page}
+        repos = [self._format_repo(r) for r in (res.get("data") or []) if isinstance(r, dict)]
+        out: dict[str, Any] = {
+            "ok": True,
+            "repos": repos,
+            "page": page,
+            "pagination": res.get("pagination", {}),
+        }
+        if res.get("cached"):
+            out["cached"] = True
+        return out
 
     def create_repo(
         self,
@@ -737,16 +1022,611 @@ class GitHubClient:
         return self._request(f"/repos/{owner.strip()}/{name.strip()}", method="DELETE")
 
     def get_repo(self, owner: str, repo: str) -> dict[str, Any]:
-        """Get repository details."""
-        return self._request(f"/repos/{owner.strip()}/{repo.strip()}", method="GET")
-
-    def list_branches(self, owner: str, repo: str) -> dict[str, Any]:
-        """List branches of a repository."""
-        res = self._request(f"/repos/{owner.strip()}/{repo.strip()}/branches?per_page=50", method="GET")
+        """Get normalized + raw repository details."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}", method="GET", use_cache=True)
         if not res.get("ok"):
             return res
-        branches = [b.get("name") for b in (res.get("data") or []) if isinstance(b, dict)]
-        return {"ok": True, "branches": branches}
+        d = res.get("data") or {}
+        if isinstance(d, dict):
+            res["repo"] = self._format_repo(d)
+        return res
+
+    def list_branches(self, owner: str, repo: str, per_page: int = 100) -> dict[str, Any]:
+        """List branches of a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/branches?per_page={per_page}", method="GET")
+        if not res.get("ok"):
+            return res
+        raw_list = [b for b in (res.get("data") or []) if isinstance(b, dict)]
+        branches = [b.get("name") for b in raw_list if b.get("name")]
+        branch_details = [
+            {
+                "name": b.get("name"),
+                "protected": bool(b.get("protected")),
+                "sha": (b.get("commit") or {}).get("sha", ""),
+            }
+            for b in raw_list
+        ]
+        return {"ok": True, "branches": branches, "branch_details": branch_details}
+
+    def list_tags(self, owner: str, repo: str, page: int = 1, per_page: int = 30) -> dict[str, Any]:
+        """List git tags for a repository."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/tags?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        tags = [
+            {
+                "name": t.get("name"),
+                "sha": (t.get("commit") or {}).get("sha", ""),
+                "tarball_url": t.get("tarball_url"),
+                "zipball_url": t.get("zipball_url"),
+            }
+            for t in (res.get("data") or [])
+            if isinstance(t, dict)
+        ]
+        return {"ok": True, "tags": tags, "pagination": res.get("pagination", {})}
+
+    def get_repo_languages(self, owner: str, repo: str) -> dict[str, Any]:
+        """Return language breakdown bytes for a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/languages", method="GET", use_cache=True)
+        if not res.get("ok"):
+            return res
+        langs = res.get("data") if isinstance(res.get("data"), dict) else {}
+        total = sum(v for v in langs.values() if isinstance(v, (int, float))) or 1
+        breakdown = [
+            {"name": k, "bytes": v, "pct": round((v / total) * 100, 1)}
+            for k, v in langs.items()
+            if isinstance(v, (int, float))
+        ]
+        out: dict[str, Any] = {"ok": True, "languages": langs, "breakdown": breakdown}
+        if res.get("cached"):
+            out["cached"] = True
+        return out
+
+    def get_repo_contents(
+        self,
+        owner: str,
+        repo: str,
+        path: str = "",
+        ref: str = "",
+    ) -> dict[str, Any]:
+        """Browse a repository directory or read a file via Contents API."""
+        o, r = _split_repo(owner, repo)
+        enc_path = _encode_repo_path(path)
+        ep = f"/repos/{o}/{r}/contents/{enc_path}" if enc_path else f"/repos/{o}/{r}/contents"
+        if ref:
+            ep += f"?{urllib.parse.urlencode({'ref': ref.strip()})}"
+        res = self._request(ep, method="GET")
+        if not res.get("ok"):
+            return res
+        data = res.get("data")
+        if isinstance(data, list):
+            entries = [
+                {
+                    "name": e.get("name"),
+                    "path": e.get("path"),
+                    "type": e.get("type"),  # "dir", "file", "symlink", "submodule"
+                    "size": e.get("size", 0),
+                    "sha": e.get("sha"),
+                    "html_url": e.get("html_url"),
+                    "download_url": e.get("download_url"),
+                }
+                for e in data
+                if isinstance(e, dict)
+            ]
+            entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, (e["name"] or "").lower()))
+            return {"ok": True, "kind": "dir", "path": path.strip("/"), "entries": entries}
+
+        if isinstance(data, dict):
+            raw_b64 = data.get("content", "") or ""
+            encoding = data.get("encoding", "")
+            text = ""
+            is_binary = False
+            if encoding == "base64" and raw_b64:
+                try:
+                    raw_bytes = base64.b64decode(raw_b64)
+                    if b"\x00" in raw_bytes[:4096]:
+                        is_binary = True
+                    else:
+                        text = raw_bytes.decode("utf-8", errors="replace")
+                except Exception:
+                    is_binary = True
+            fname = data.get("name", "")
+            is_markdown = fname.lower().endswith((".md", ".markdown", ".mdx"))
+            return {
+                "ok": True,
+                "kind": "file",
+                "name": fname,
+                "path": data.get("path", path),
+                "sha": data.get("sha", ""),
+                "size": data.get("size", 0),
+                "encoding": encoding,
+                "content": text,
+                "is_binary": is_binary,
+                "is_markdown": is_markdown,
+                "html_url": data.get("html_url", ""),
+                "download_url": data.get("download_url", ""),
+            }
+        return {"ok": True, "kind": "unknown", "data": data}
+
+    def get_repo_readme(self, owner: str, repo: str, ref: str = "", render_html: bool = True) -> dict[str, Any]:
+        """Fetch repository README metadata, raw text, and optional GitHub-rendered HTML."""
+        o, r = _split_repo(owner, repo)
+        ep = f"/repos/{o}/{r}/readme"
+        if ref:
+            ep += f"?{urllib.parse.urlencode({'ref': ref.strip()})}"
+        res = self._request(ep, method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        raw_text = ""
+        if d.get("encoding") == "base64" and d.get("content"):
+            try:
+                raw_text = base64.b64decode(d["content"]).decode("utf-8", errors="replace")
+            except Exception:
+                raw_text = ""
+        html = ""
+        if render_html and raw_text:
+            rendered = self.render_markdown(raw_text, context_repo=f"{o}/{r}")
+            if rendered.get("ok"):
+                html = rendered.get("html", "")
+        return {
+            "ok": True,
+            "name": d.get("name", "README.md"),
+            "path": d.get("path", "README.md"),
+            "sha": d.get("sha", ""),
+            "html_url": d.get("html_url", ""),
+            "content": raw_text,
+            "html": html,
+        }
+
+    def get_repo_tree(self, owner: str, repo: str, ref: str = "main", recursive: bool = True) -> dict[str, Any]:
+        """Fetch the full repository Git tree for fast tree navigation and quick file finding."""
+        o, r = _split_repo(owner, repo)
+        tree_ref = urllib.parse.quote(ref.strip() or "main", safe="")
+        q = "?recursive=1" if recursive else ""
+        res = self._request(f"/repos/{o}/{r}/git/trees/{tree_ref}{q}", method="GET", use_cache=True)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        items = [
+            {
+                "path": item.get("path"),
+                "type": item.get("type"),  # "blob" or "tree"
+                "size": item.get("size", 0),
+                "sha": item.get("sha"),
+            }
+            for item in (d.get("tree") or [])
+            if isinstance(item, dict)
+        ]
+        out: dict[str, Any] = {"ok": True, "sha": d.get("sha"), "truncated": bool(d.get("truncated")), "tree": items}
+        if res.get("cached"):
+            out["cached"] = True
+        return out
+
+    def render_markdown(self, text: str, context_repo: str = "", mode: str = "gfm") -> dict[str, Any]:
+        """Render GitHub Flavored Markdown into HTML via GitHub Markdown API."""
+        payload: dict[str, Any] = {"text": text or "", "mode": mode}
+        if context_repo and "/" in context_repo:
+            payload["context"] = context_repo.strip()
+        res = self._request(
+            "/markdown",
+            method="POST",
+            data=payload,
+            accept="text/html",
+            raw_response=True,
+        )
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "html": res.get("data", "")}
+
+    def update_or_create_file(
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        content: str,
+        message: str,
+        branch: str = "",
+        sha: str = "",
+    ) -> dict[str, Any]:
+        """Create or update a file inside a repository via GitHub Contents API."""
+        o, r = _split_repo(owner, repo)
+        enc_path = _encode_repo_path(path)
+        if not enc_path:
+            return {"ok": False, "error": "File path is required."}
+        if not message.strip():
+            return {"ok": False, "error": "Commit message is required."}
+        b64 = base64.b64encode((content or "").encode("utf-8")).decode("ascii")
+        data: dict[str, Any] = {
+            "message": message.strip(),
+            "content": b64,
+        }
+        if branch.strip():
+            data["branch"] = branch.strip()
+        if sha.strip():
+            data["sha"] = sha.strip()
+        res = self._request(f"/repos/{o}/{r}/contents/{enc_path}", method="PUT", data=data)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        content_meta = d.get("content") or {}
+        commit_meta = d.get("commit") or {}
+        return {
+            "ok": True,
+            "path": content_meta.get("path", path),
+            "sha": content_meta.get("sha", ""),
+            "commit_sha": commit_meta.get("sha", ""),
+            "html_url": content_meta.get("html_url", ""),
+        }
+
+    def delete_file(
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        message: str,
+        sha: str,
+        branch: str = "",
+    ) -> dict[str, Any]:
+        """Delete a file from a repository via GitHub Contents API."""
+        o, r = _split_repo(owner, repo)
+        enc_path = _encode_repo_path(path)
+        if not enc_path or not sha.strip():
+            return {"ok": False, "error": "Both file path and current blob SHA are required."}
+        data: dict[str, Any] = {
+            "message": (message or f"Delete {path}").strip(),
+            "sha": sha.strip(),
+        }
+        if branch.strip():
+            data["branch"] = branch.strip()
+        res = self._request(f"/repos/{o}/{r}/contents/{enc_path}", method="DELETE", data=data)
+        if not res.get("ok"):
+            return res
+        commit_meta = (res.get("data") or {}).get("commit") or {}
+        return {"ok": True, "commit_sha": commit_meta.get("sha", "")}
+
+    @staticmethod
+    def _format_commit(c: dict[str, Any]) -> dict[str, Any]:
+        commit_obj = c.get("commit") or {}
+        author_meta = commit_obj.get("author") or {}
+        gh_author = c.get("author") or {}
+        msg = commit_obj.get("message") or ""
+        return {
+            "sha": c.get("sha"),
+            "short_sha": (c.get("sha") or "")[:7],
+            "message": msg,
+            "headline": msg.splitlines()[0] if msg else "",
+            "author_name": author_meta.get("name") or gh_author.get("login") or "",
+            "author_login": gh_author.get("login") or "",
+            "author_avatar": gh_author.get("avatar_url") or "",
+            "date": author_meta.get("date") or "",
+            "html_url": c.get("html_url") or "",
+        }
+
+    @staticmethod
+    def _format_diff_files(files: list[Any]) -> list[dict[str, Any]]:
+        out = []
+        for f in (files or []):
+            if not isinstance(f, dict):
+                continue
+            out.append({
+                "filename": f.get("filename"),
+                "previous_filename": f.get("previous_filename", ""),
+                "status": f.get("status"),
+                "additions": f.get("additions", 0),
+                "deletions": f.get("deletions", 0),
+                "changes": f.get("changes", 0),
+                "patch": f.get("patch") or "",
+                "blob_url": f.get("blob_url") or "",
+            })
+        return out
+
+    def list_commits(
+        self,
+        owner: str,
+        repo: str,
+        sha: str = "",
+        path: str = "",
+        page: int = 1,
+        per_page: int = 30,
+    ) -> dict[str, Any]:
+        """List commit history for a repository branch/ref or file path."""
+        o, r = _split_repo(owner, repo)
+        qp: dict[str, Any] = {"page": page, "per_page": per_page}
+        if sha.strip():
+            qp["sha"] = sha.strip()
+        if path.strip():
+            qp["path"] = path.strip()
+        params = urllib.parse.urlencode(qp)
+        res = self._request(f"/repos/{o}/{r}/commits?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        commits = [self._format_commit(c) for c in (res.get("data") or []) if isinstance(c, dict)]
+        return {"ok": True, "commits": commits, "page": page, "pagination": res.get("pagination", {})}
+
+    def get_commit_detail(self, owner: str, repo: str, sha: str) -> dict[str, Any]:
+        """Fetch full commit metadata, stats, and file diffs."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/commits/{urllib.parse.quote(sha.strip(), safe='')}", method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        summary = self._format_commit(d)
+        summary["stats"] = d.get("stats") or {}
+        summary["parents"] = [(p.get("sha") or "")[:7] for p in (d.get("parents") or []) if isinstance(p, dict)]
+        summary["files"] = self._format_diff_files(d.get("files") or [])
+        return {"ok": True, "commit": summary}
+
+    def compare_refs(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+        """Compare two refs/branches/SHAs (base...head)."""
+        o, r = _split_repo(owner, repo)
+        b = urllib.parse.quote(base.strip(), safe="")
+        h = urllib.parse.quote(head.strip(), safe="")
+        res = self._request(f"/repos/{o}/{r}/compare/{b}...{h}", method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        commits = [self._format_commit(c) for c in (d.get("commits") or []) if isinstance(c, dict)]
+        return {
+            "ok": True,
+            "status": d.get("status"),
+            "ahead_by": d.get("ahead_by", 0),
+            "behind_by": d.get("behind_by", 0),
+            "total_commits": d.get("total_commits", len(commits)),
+            "html_url": d.get("html_url", ""),
+            "commits": commits,
+            "files": self._format_diff_files(d.get("files") or []),
+        }
+
+    def list_releases(self, owner: str, repo: str, page: int = 1, per_page: int = 20) -> dict[str, Any]:
+        """List releases for a repository."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/releases?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        releases = []
+        for rel in (res.get("data") or []):
+            if not isinstance(rel, dict):
+                continue
+            releases.append({
+                "id": rel.get("id"),
+                "tag_name": rel.get("tag_name"),
+                "name": rel.get("name") or rel.get("tag_name"),
+                "body": rel.get("body") or "",
+                "draft": bool(rel.get("draft")),
+                "prerelease": bool(rel.get("prerelease")),
+                "target_commitish": rel.get("target_commitish") or "",
+                "author": (rel.get("author") or {}).get("login") or "",
+                "author_avatar": (rel.get("author") or {}).get("avatar_url") or "",
+                "html_url": rel.get("html_url") or "",
+                "published_at": rel.get("published_at") or rel.get("created_at") or "",
+                "assets": [
+                    {
+                        "id": a.get("id"),
+                        "name": a.get("name"),
+                        "size": a.get("size", 0),
+                        "download_count": a.get("download_count", 0),
+                        "browser_download_url": a.get("browser_download_url"),
+                    }
+                    for a in (rel.get("assets") or [])
+                    if isinstance(a, dict)
+                ],
+            })
+        return {"ok": True, "releases": releases, "pagination": res.get("pagination", {})}
+
+    def create_release(
+        self,
+        owner: str,
+        repo: str,
+        tag_name: str,
+        name: str = "",
+        body: str = "",
+        draft: bool = False,
+        prerelease: bool = False,
+        target_commitish: str = "",
+        generate_release_notes: bool = True,
+    ) -> dict[str, Any]:
+        """Create a GitHub release."""
+        o, r = _split_repo(owner, repo)
+        data: dict[str, Any] = {
+            "tag_name": tag_name.strip(),
+            "name": (name or tag_name).strip(),
+            "body": body.strip(),
+            "draft": bool(draft),
+            "prerelease": bool(prerelease),
+            "generate_release_notes": bool(generate_release_notes and not body.strip()),
+        }
+        if target_commitish.strip():
+            data["target_commitish"] = target_commitish.strip()
+        res = self._request(f"/repos/{o}/{r}/releases", method="POST", data=data)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "id": d.get("id"), "tag_name": d.get("tag_name"), "html_url": d.get("html_url")}
+
+    def delete_release(self, owner: str, repo: str, release_id: int) -> dict[str, Any]:
+        """Delete a GitHub release by ID."""
+        o, r = _split_repo(owner, repo)
+        return self._request(f"/repos/{o}/{r}/releases/{int(release_id)}", method="DELETE")
+
+    def list_contributors(self, owner: str, repo: str, per_page: int = 30) -> dict[str, Any]:
+        """List top contributors for a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/contributors?per_page={per_page}", method="GET")
+        if not res.get("ok"):
+            return res
+        contributors = [
+            {
+                "login": c.get("login"),
+                "avatar_url": c.get("avatar_url"),
+                "html_url": c.get("html_url"),
+                "contributions": c.get("contributions", 0),
+            }
+            for c in (res.get("data") or [])
+            if isinstance(c, dict)
+        ]
+        return {"ok": True, "contributors": contributors}
+
+    def is_repo_starred(self, owner: str, repo: str) -> dict[str, Any]:
+        """Check if the active user has starred a repository (204 = True, 404 = False)."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/user/starred/{o}/{r}", method="GET")
+        if res.get("ok"):
+            return {"ok": True, "starred": True}
+        if res.get("status_code") == 404:
+            return {"ok": True, "starred": False}
+        return res
+
+    def star_repo(self, owner: str, repo: str) -> dict[str, Any]:
+        """Star a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/user/starred/{o}/{r}", method="PUT")
+        if res.get("ok"):
+            return {"ok": True, "starred": True}
+        return res
+
+    def unstar_repo(self, owner: str, repo: str) -> dict[str, Any]:
+        """Unstar a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/user/starred/{o}/{r}", method="DELETE")
+        if res.get("ok"):
+            return {"ok": True, "starred": False}
+        return res
+
+    def fork_repo(self, owner: str, repo: str, organization: str = "") -> dict[str, Any]:
+        """Fork a repository into the active user's account or an organization."""
+        o, r = _split_repo(owner, repo)
+        data: dict[str, Any] = {}
+        if organization.strip():
+            data["organization"] = organization.strip()
+        res = self._request(f"/repos/{o}/{r}/forks", method="POST", data=data)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "repo": self._format_repo(d) if isinstance(d, dict) else d}
+
+    def update_repo_settings(self, owner: str, repo: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Update repository settings (name, description, homepage, private, archived, default_branch, features)."""
+        o, r = _split_repo(owner, repo)
+        allowed = {
+            "name", "description", "homepage", "private", "visibility",
+            "default_branch", "has_issues", "has_projects", "has_wiki",
+            "archived", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge",
+        }
+        payload = {k: v for k, v in (updates or {}).items() if k in allowed}
+        if not payload:
+            return {"ok": False, "error": "No valid repository fields to update."}
+        res = self._request(f"/repos/{o}/{r}", method="PATCH", data=payload)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "repo": self._format_repo(d) if isinstance(d, dict) else d}
+
+    def list_repo_webhooks(self, owner: str, repo: str) -> dict[str, Any]:
+        """List repository webhooks."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/hooks?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        hooks = [
+            {
+                "id": h.get("id"),
+                "name": h.get("name"),
+                "active": bool(h.get("active")),
+                "events": h.get("events") or [],
+                "url": (h.get("config") or {}).get("url") or "",
+                "content_type": (h.get("config") or {}).get("content_type") or "json",
+                "updated_at": h.get("updated_at") or "",
+            }
+            for h in (res.get("data") or [])
+            if isinstance(h, dict)
+        ]
+        return {"ok": True, "hooks": hooks}
+
+    def create_repo_webhook(
+        self,
+        owner: str,
+        repo: str,
+        url: str,
+        events: list[str] | None = None,
+        secret: str = "",
+        active: bool = True,
+    ) -> dict[str, Any]:
+        """Create a repository webhook."""
+        o, r = _split_repo(owner, repo)
+        config: dict[str, Any] = {"url": url.strip(), "content_type": "json", "insecure_ssl": "0"}
+        if secret:
+            config["secret"] = secret
+        data = {
+            "name": "web",
+            "active": bool(active),
+            "events": events or ["push"],
+            "config": config,
+        }
+        res = self._request(f"/repos/{o}/{r}/hooks", method="POST", data=data)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "id": d.get("id"), "url": (d.get("config") or {}).get("url", url)}
+
+    def delete_repo_webhook(self, owner: str, repo: str, hook_id: int) -> dict[str, Any]:
+        """Delete a repository webhook."""
+        o, r = _split_repo(owner, repo)
+        return self._request(f"/repos/{o}/{r}/hooks/{int(hook_id)}", method="DELETE")
+
+    def list_collaborators(self, owner: str, repo: str, per_page: int = 50) -> dict[str, Any]:
+        """List repository collaborators."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/collaborators?per_page={per_page}", method="GET")
+        if not res.get("ok"):
+            return res
+        collabs = [
+            {
+                "login": c.get("login"),
+                "avatar_url": c.get("avatar_url"),
+                "html_url": c.get("html_url"),
+                "role_name": c.get("role_name") or "",
+                "permissions": c.get("permissions") or {},
+            }
+            for c in (res.get("data") or [])
+            if isinstance(c, dict)
+        ]
+        return {"ok": True, "collaborators": collabs}
+
+    def list_dependabot_alerts(self, owner: str, repo: str, state: str = "open", per_page: int = 30) -> dict[str, Any]:
+        """List Dependabot security alerts for a repository."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"state": state, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/dependabot/alerts?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        alerts = []
+        for a in (res.get("data") or []):
+            if not isinstance(a, dict):
+                continue
+            adv = a.get("security_advisory") or {}
+            dep = a.get("dependency") or {}
+            pkg = dep.get("package") or {}
+            alerts.append({
+                "number": a.get("number"),
+                "state": a.get("state"),
+                "severity": adv.get("severity") or (a.get("security_vulnerability") or {}).get("severity") or "unknown",
+                "summary": adv.get("summary") or "",
+                "cve_id": adv.get("cve_id") or "",
+                "ghsa_id": adv.get("ghsa_id") or "",
+                "package_name": pkg.get("name") or "",
+                "ecosystem": pkg.get("ecosystem") or "",
+                "manifest_path": dep.get("manifest_path") or "",
+                "html_url": a.get("html_url") or "",
+                "created_at": a.get("created_at") or "",
+            })
+        return {"ok": True, "alerts": alerts}
 
     # ── Pull Requests Management ─────────────────────────────────────────────
 
@@ -849,6 +1729,162 @@ class GitHubClient:
             data={"state": "closed"},
         )
 
+    def get_pull_detail(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
+        """Get full details for a single pull request."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/pulls/{int(pull_number)}", method="GET")
+        if not res.get("ok"):
+            return res
+        p = res.get("data") or {}
+        labels = [
+            {"name": lb.get("name"), "color": lb.get("color", "")}
+            for lb in (p.get("labels") or [])
+            if isinstance(lb, dict)
+        ]
+        head_obj = p.get("head") or {}
+        base_obj = p.get("base") or {}
+        return {
+            "ok": True,
+            "pull": {
+                "id": p.get("id"),
+                "number": p.get("number"),
+                "title": p.get("title"),
+                "body": p.get("body") or "",
+                "state": p.get("state"),
+                "merged": bool(p.get("merged")),
+                "mergeable": p.get("mergeable"),
+                "mergeable_state": p.get("mergeable_state") or "",
+                "draft": bool(p.get("draft")),
+                "user": (p.get("user") or {}).get("login"),
+                "user_avatar": (p.get("user") or {}).get("avatar_url"),
+                "html_url": p.get("html_url"),
+                "head": head_obj.get("ref"),
+                "head_sha": head_obj.get("sha"),
+                "head_repo": (head_obj.get("repo") or {}).get("full_name"),
+                "base": base_obj.get("ref"),
+                "base_sha": base_obj.get("sha"),
+                "commits_count": p.get("commits", 0),
+                "additions": p.get("additions", 0),
+                "deletions": p.get("deletions", 0),
+                "changed_files": p.get("changed_files", 0),
+                "comments": p.get("comments", 0),
+                "review_comments": p.get("review_comments", 0),
+                "labels": labels,
+                "assignees": [a.get("login") for a in (p.get("assignees") or []) if isinstance(a, dict)],
+                "requested_reviewers": [
+                    rv.get("login") for rv in (p.get("requested_reviewers") or []) if isinstance(rv, dict)
+                ],
+                "created_at": p.get("created_at"),
+                "updated_at": p.get("updated_at"),
+                "merged_at": p.get("merged_at"),
+                "merged_by": (p.get("merged_by") or {}).get("login"),
+            },
+        }
+
+    def list_pull_commits(self, owner: str, repo: str, pull_number: int, page: int = 1, per_page: int = 50) -> dict[str, Any]:
+        """List commits inside a pull request."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/pulls/{int(pull_number)}/commits?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        commits = [self._format_commit(c) for c in (res.get("data") or []) if isinstance(c, dict)]
+        return {"ok": True, "commits": commits, "pagination": res.get("pagination", {})}
+
+    def list_pull_files(self, owner: str, repo: str, pull_number: int, page: int = 1, per_page: int = 100) -> dict[str, Any]:
+        """List changed files and patch diffs for a pull request."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/pulls/{int(pull_number)}/files?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        return {
+            "ok": True,
+            "files": self._format_diff_files(res.get("data") or []),
+            "pagination": res.get("pagination", {}),
+        }
+
+    def list_pull_reviews(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
+        """List reviews on a pull request."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/pulls/{int(pull_number)}/reviews?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        reviews = [
+            {
+                "id": rv.get("id"),
+                "user": (rv.get("user") or {}).get("login"),
+                "user_avatar": (rv.get("user") or {}).get("avatar_url"),
+                "state": rv.get("state"),
+                "body": rv.get("body") or "",
+                "submitted_at": rv.get("submitted_at") or "",
+                "html_url": rv.get("html_url") or "",
+            }
+            for rv in (res.get("data") or [])
+            if isinstance(rv, dict)
+        ]
+        return {"ok": True, "reviews": reviews}
+
+    def create_pull_review(
+        self,
+        owner: str,
+        repo: str,
+        pull_number: int,
+        event: str = "COMMENT",
+        body: str = "",
+        comments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Submit a pull request review ('APPROVE', 'REQUEST_CHANGES', or 'COMMENT')."""
+        o, r = _split_repo(owner, repo)
+        norm_event = (event or "COMMENT").strip().upper()
+        if norm_event not in ("APPROVE", "REQUEST_CHANGES", "COMMENT"):
+            norm_event = "COMMENT"
+        data: dict[str, Any] = {"event": norm_event}
+        if body.strip():
+            data["body"] = body.strip()
+        if comments:
+            data["comments"] = comments
+        res = self._request(f"/repos/{o}/{r}/pulls/{int(pull_number)}/reviews", method="POST", data=data)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "id": d.get("id"), "state": d.get("state"), "html_url": d.get("html_url")}
+
+    def update_pull_branch(self, owner: str, repo: str, pull_number: int, expected_head_sha: str = "") -> dict[str, Any]:
+        """Update a pull request branch with latest base branch changes."""
+        o, r = _split_repo(owner, repo)
+        data: dict[str, Any] = {}
+        if expected_head_sha.strip():
+            data["expected_head_sha"] = expected_head_sha.strip()
+        return self._request(
+            f"/repos/{o}/{r}/pulls/{int(pull_number)}/update-branch",
+            method="PUT",
+            data=data or None,
+        )
+
+    def list_check_runs(self, owner: str, repo: str, ref: str) -> dict[str, Any]:
+        """List CI check runs for a commit SHA or branch ref."""
+        o, r = _split_repo(owner, repo)
+        safe_ref = urllib.parse.quote(ref.strip(), safe="")
+        res = self._request(f"/repos/{o}/{r}/commits/{safe_ref}/check-runs?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        runs = [
+            {
+                "id": cr.get("id"),
+                "name": cr.get("name"),
+                "status": cr.get("status"),
+                "conclusion": cr.get("conclusion"),
+                "html_url": cr.get("html_url"),
+                "app_name": ((cr.get("app") or {}).get("name") or ""),
+                "started_at": cr.get("started_at"),
+                "completed_at": cr.get("completed_at"),
+            }
+            for cr in ((res.get("data") or {}).get("check_runs") or [])
+            if isinstance(cr, dict)
+        ]
+        return {"ok": True, "check_runs": runs, "total_count": (res.get("data") or {}).get("total_count", len(runs))}
+
     # ── Issues Management ────────────────────────────────────────────────────
 
     def list_issues(
@@ -920,18 +1956,152 @@ class GitHubClient:
         owner: str,
         repo: str,
         issue_number: int,
+        state: str = "closed",
         state_reason: str = "completed",
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Close an issue."""
-        data: dict[str, Any] = {"state": "closed"}
-        if state_reason:
+        """Close or reopen an issue."""
+        target_state = "open" if str(state).strip().lower() == "open" else "closed"
+        data: dict[str, Any] = {"state": target_state}
+        if target_state == "closed" and state_reason:
             data["state_reason"] = state_reason
+        elif target_state == "open" and kwargs.get("state_reason") == "reopened":
+            data["state_reason"] = "reopened"
         return self._request(
             f"/repos/{owner.strip()}/{repo.strip()}/issues/{issue_number}",
             method="PATCH",
             data=data,
         )
+
+    def get_issue_detail(self, owner: str, repo: str, issue_number: int) -> dict[str, Any]:
+        """Get full details for a single issue (works on PR issue metadata too)."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/issues/{int(issue_number)}", method="GET")
+        if not res.get("ok"):
+            return res
+        i = res.get("data") or {}
+        labels = [
+            {"name": lb.get("name"), "color": lb.get("color", "")}
+            for lb in (i.get("labels") or [])
+            if isinstance(lb, dict)
+        ]
+        return {
+            "ok": True,
+            "issue": {
+                "id": i.get("id"),
+                "number": i.get("number"),
+                "title": i.get("title"),
+                "body": i.get("body") or "",
+                "state": i.get("state"),
+                "state_reason": i.get("state_reason") or "",
+                "user": (i.get("user") or {}).get("login"),
+                "user_avatar": (i.get("user") or {}).get("avatar_url"),
+                "html_url": i.get("html_url"),
+                "labels": labels,
+                "assignees": [a.get("login") for a in (i.get("assignees") or []) if isinstance(a, dict)],
+                "milestone": (i.get("milestone") or {}).get("title") or "",
+                "comments": i.get("comments", 0),
+                "locked": bool(i.get("locked")),
+                "created_at": i.get("created_at"),
+                "updated_at": i.get("updated_at"),
+                "closed_at": i.get("closed_at"),
+            },
+        }
+
+    def list_issue_comments(self, owner: str, repo: str, issue_number: int, page: int = 1, per_page: int = 50) -> dict[str, Any]:
+        """List comments on an issue or pull request conversation."""
+        o, r = _split_repo(owner, repo)
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/repos/{o}/{r}/issues/{int(issue_number)}/comments?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        comments = [
+            {
+                "id": c.get("id"),
+                "user": (c.get("user") or {}).get("login"),
+                "user_avatar": (c.get("user") or {}).get("avatar_url"),
+                "author_association": c.get("author_association") or "",
+                "body": c.get("body") or "",
+                "created_at": c.get("created_at"),
+                "updated_at": c.get("updated_at"),
+                "html_url": c.get("html_url") or "",
+            }
+            for c in (res.get("data") or [])
+            if isinstance(c, dict)
+        ]
+        return {"ok": True, "comments": comments, "pagination": res.get("pagination", {})}
+
+    def create_issue_comment(self, owner: str, repo: str, issue_number: int, body: str) -> dict[str, Any]:
+        """Add a comment to an issue or pull request conversation."""
+        o, r = _split_repo(owner, repo)
+        text = (body or "").strip()
+        if not text:
+            return {"ok": False, "error": "Comment body cannot be empty."}
+        res = self._request(
+            f"/repos/{o}/{r}/issues/{int(issue_number)}/comments",
+            method="POST",
+            data={"body": text},
+        )
+        if not res.get("ok"):
+            return res
+        c = res.get("data") or {}
+        return {
+            "ok": True,
+            "comment": {
+                "id": c.get("id"),
+                "user": (c.get("user") or {}).get("login"),
+                "user_avatar": (c.get("user") or {}).get("avatar_url"),
+                "body": c.get("body") or text,
+                "created_at": c.get("created_at"),
+                "html_url": c.get("html_url") or "",
+            },
+        }
+
+    def update_issue(
+        self,
+        owner: str,
+        repo: str,
+        issue_number: int,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        state_reason: str | None = None,
+        labels: list[str] | None = None,
+        assignees: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Edit an issue's title, body, state, labels, or assignees."""
+        o, r = _split_repo(owner, repo)
+        data: dict[str, Any] = {}
+        if title is not None:
+            data["title"] = title.strip()
+        if body is not None:
+            data["body"] = body
+        if state is not None:
+            data["state"] = "open" if str(state).strip().lower() == "open" else "closed"
+        if state_reason is not None:
+            data["state_reason"] = state_reason
+        if labels is not None:
+            data["labels"] = labels
+        if assignees is not None:
+            data["assignees"] = assignees
+        return self._request(f"/repos/{o}/{r}/issues/{int(issue_number)}", method="PATCH", data=data)
+
+    def list_repo_labels(self, owner: str, repo: str, per_page: int = 50) -> dict[str, Any]:
+        """List repository issue/PR labels."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/labels?per_page={per_page}", method="GET")
+        if not res.get("ok"):
+            return res
+        labels = [
+            {
+                "name": lb.get("name"),
+                "color": lb.get("color", ""),
+                "description": lb.get("description") or "",
+            }
+            for lb in (res.get("data") or [])
+            if isinstance(lb, dict)
+        ]
+        return {"ok": True, "labels": labels}
 
     # ── GitHub Actions & CI/CD ───────────────────────────────────────────────
 
@@ -966,7 +2136,10 @@ class GitHubClient:
                 runs.append({
                     "id": r.get("id"),
                     "name": r.get("name"),
+                    "display_title": r.get("display_title") or r.get("name"),
+                    "run_number": r.get("run_number"),
                     "head_branch": r.get("head_branch"),
+                    "head_sha": (r.get("head_sha") or "")[:7],
                     "event": r.get("event"),
                     "status": r.get("status"),
                     "conclusion": r.get("conclusion"),
@@ -977,6 +2150,100 @@ class GitHubClient:
                     "updated_at": r.get("updated_at"),
                 })
         return {"ok": True, "runs": runs, "total_count": data.get("total_count", len(runs))}
+
+    def list_workflows(self, owner: str, repo: str) -> dict[str, Any]:
+        """List GitHub Actions workflow definitions in a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/actions/workflows?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        wfs = [
+            {
+                "id": w.get("id"),
+                "name": w.get("name"),
+                "path": w.get("path"),
+                "state": w.get("state"),
+                "html_url": w.get("html_url"),
+            }
+            for w in ((res.get("data") or {}).get("workflows") or [])
+            if isinstance(w, dict)
+        ]
+        return {"ok": True, "workflows": wfs}
+
+    def list_workflow_jobs(self, owner: str, repo: str, run_id: int) -> dict[str, Any]:
+        """List jobs and steps inside a GitHub Actions workflow run."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/actions/runs/{int(run_id)}/jobs?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        jobs = []
+        for j in ((res.get("data") or {}).get("jobs") or []):
+            if not isinstance(j, dict):
+                continue
+            steps = [
+                {
+                    "name": s.get("name"),
+                    "number": s.get("number"),
+                    "status": s.get("status"),
+                    "conclusion": s.get("conclusion"),
+                    "started_at": s.get("started_at"),
+                    "completed_at": s.get("completed_at"),
+                }
+                for s in (j.get("steps") or [])
+                if isinstance(s, dict)
+            ]
+            jobs.append({
+                "id": j.get("id"),
+                "name": j.get("name"),
+                "status": j.get("status"),
+                "conclusion": j.get("conclusion"),
+                "runner_name": j.get("runner_name") or "",
+                "started_at": j.get("started_at"),
+                "completed_at": j.get("completed_at"),
+                "html_url": j.get("html_url") or "",
+                "steps": steps,
+            })
+        return {"ok": True, "jobs": jobs}
+
+    def get_job_logs(self, owner: str, repo: str, job_id: int) -> dict[str, Any]:
+        """Download plain text logs for a GitHub Actions job (strips Auth on Azure redirect)."""
+        o, r = _split_repo(owner, repo)
+        return self._download_redirect_text(f"/repos/{o}/{r}/actions/jobs/{int(job_id)}/logs")
+
+    def rerun_workflow(self, owner: str, repo: str, run_id: int, failed_only: bool = False) -> dict[str, Any]:
+        """Re-run an entire workflow run or only its failed jobs."""
+        o, r = _split_repo(owner, repo)
+        suffix = "/rerun-failed-jobs" if failed_only else "/rerun"
+        res = self._request(f"/repos/{o}/{r}/actions/runs/{int(run_id)}{suffix}", method="POST")
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "message": "Workflow re-run triggered."}
+
+    def cancel_workflow_run(self, owner: str, repo: str, run_id: int) -> dict[str, Any]:
+        """Cancel a queued or in-progress workflow run."""
+        o, r = _split_repo(owner, repo)
+        return self._request(f"/repos/{o}/{r}/actions/runs/{int(run_id)}/cancel", method="POST")
+
+    def list_run_artifacts(self, owner: str, repo: str, run_id: int) -> dict[str, Any]:
+        """List artifacts produced by a workflow run."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/actions/runs/{int(run_id)}/artifacts?per_page=30", method="GET")
+        if not res.get("ok"):
+            return res
+        artifacts = [
+            {
+                "id": a.get("id"),
+                "name": a.get("name"),
+                "size_in_bytes": a.get("size_in_bytes", 0),
+                "expired": bool(a.get("expired")),
+                "created_at": a.get("created_at"),
+                "expires_at": a.get("expires_at"),
+                "archive_download_url": a.get("archive_download_url"),
+            }
+            for a in ((res.get("data") or {}).get("artifacts") or [])
+            if isinstance(a, dict)
+        ]
+        return {"ok": True, "artifacts": artifacts}
 
     def trigger_workflow(
         self,
@@ -1039,6 +2306,401 @@ class GitHubClient:
         if not res.get("ok"):
             return res
         return {"ok": True, "id": (res.get("data") or {}).get("id"), "title": title}
+
+    def list_deploy_keys(self, owner: str, repo: str) -> dict[str, Any]:
+        """List SSH Deploy Keys configured on a repository."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/keys?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        keys = [
+            {
+                "id": k.get("id"),
+                "title": k.get("title"),
+                "key": k.get("key"),
+                "read_only": bool(k.get("read_only")),
+                "verified": bool(k.get("verified", True)),
+                "created_at": k.get("created_at") or "",
+            }
+            for k in (res.get("data") or [])
+            if isinstance(k, dict)
+        ]
+        return {"ok": True, "keys": keys}
+
+    def delete_deploy_key(self, owner: str, repo: str, key_id: int) -> dict[str, Any]:
+        """Remove an SSH Deploy Key from a repository."""
+        o, r = _split_repo(owner, repo)
+        return self._request(f"/repos/{o}/{r}/keys/{int(key_id)}", method="DELETE")
+
+    # ── Notifications, Organizations, Search, Gists & Feed ───────────────────
+
+    def list_notifications(
+        self,
+        all_notifs: bool = False,
+        participating: bool = False,
+        page: int = 1,
+        per_page: int = 30,
+    ) -> dict[str, Any]:
+        """List notifications across the user's GitHub account."""
+        params = urllib.parse.urlencode({
+            "all": str(bool(all_notifs)).lower(),
+            "participating": str(bool(participating)).lower(),
+            "page": page,
+            "per_page": per_page,
+        })
+        res = self._request(f"/notifications?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        notifs = []
+        for n in (res.get("data") or []):
+            if not isinstance(n, dict):
+                continue
+            subj = n.get("subject") or {}
+            repo_obj = n.get("repository") or {}
+            subj_url = subj.get("url") or ""
+            subj_num = None
+            m_num = re.search(r"/(\d+)$", subj_url)
+            if m_num:
+                subj_num = int(m_num.group(1))
+            notifs.append({
+                "id": n.get("id"),
+                "unread": bool(n.get("unread")),
+                "reason": n.get("reason") or "",
+                "updated_at": n.get("updated_at") or "",
+                "subject_title": subj.get("title") or "",
+                "subject_type": subj.get("type") or "",
+                "subject_url": subj_url,
+                "subject_number": subj_num,
+                "repo_full_name": repo_obj.get("full_name") or "",
+                "repo_private": bool(repo_obj.get("private")),
+                "html_url": f"https://github.com/{repo_obj.get('full_name', '')}",
+            })
+        return {"ok": True, "notifications": notifs, "pagination": res.get("pagination", {})}
+
+    def mark_notification_read(self, thread_id: str) -> dict[str, Any]:
+        """Mark a single notification thread as read."""
+        return self._request(f"/notifications/threads/{urllib.parse.quote(str(thread_id).strip(), safe='')}", method="PATCH")
+
+    def mark_all_notifications_read(self) -> dict[str, Any]:
+        """Mark all notifications as read."""
+        return self._request("/notifications", method="PUT", data={})
+
+    def list_orgs(self) -> dict[str, Any]:
+        """List organizations for the authenticated user."""
+        res = self._request("/user/orgs?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        orgs = [
+            {
+                "id": o.get("id"),
+                "login": o.get("login"),
+                "avatar_url": o.get("avatar_url") or "",
+                "description": o.get("description") or "",
+            }
+            for o in (res.get("data") or [])
+            if isinstance(o, dict)
+        ]
+        return {"ok": True, "orgs": orgs}
+
+    def list_org_repos(
+        self,
+        org: str,
+        repo_type: str = "all",
+        sort: str = "updated",
+        page: int = 1,
+        per_page: int = 30,
+    ) -> dict[str, Any]:
+        """List repositories inside a GitHub organization."""
+        safe_org = urllib.parse.quote(org.strip(), safe="")
+        params = urllib.parse.urlencode({"type": repo_type, "sort": sort, "page": page, "per_page": per_page})
+        res = self._request(f"/orgs/{safe_org}/repos?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        repos = [self._format_repo(r) for r in (res.get("data") or []) if isinstance(r, dict)]
+        return {"ok": True, "repos": repos, "pagination": res.get("pagination", {})}
+
+    def list_org_members(self, org: str, page: int = 1, per_page: int = 50) -> dict[str, Any]:
+        """List members of a GitHub organization."""
+        safe_org = urllib.parse.quote(org.strip(), safe="")
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/orgs/{safe_org}/members?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        members = [
+            {
+                "login": m.get("login"),
+                "avatar_url": m.get("avatar_url") or "",
+                "html_url": m.get("html_url") or "",
+                "type": m.get("type") or "User",
+            }
+            for m in (res.get("data") or [])
+            if isinstance(m, dict)
+        ]
+        return {"ok": True, "members": members}
+
+    def search_github(
+        self,
+        kind: str,
+        q: str,
+        sort: str = "",
+        order: str = "desc",
+        page: int = 1,
+        per_page: int = 25,
+    ) -> dict[str, Any]:
+        """Global GitHub search across repositories, code, issues, users, or commits."""
+        allowed_kinds = ("repositories", "code", "issues", "users", "commits")
+        target = kind.strip().lower() if kind else "repositories"
+        if target not in allowed_kinds:
+            return {"ok": False, "error": f"Unsupported search type '{kind}'."}
+        if not (q or "").strip():
+            return {"ok": False, "error": "Search query 'q' is required."}
+        qp: dict[str, Any] = {"q": q.strip(), "page": page, "per_page": per_page}
+        if sort:
+            qp["sort"] = sort
+            qp["order"] = order
+        params = urllib.parse.urlencode(qp)
+        accept = "application/vnd.github.text-match+json" if target == "code" else "application/vnd.github+json"
+        res = self._request(f"/search/{target}?{params}", method="GET", accept=accept)
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        raw_items = d.get("items") or []
+        items: list[dict[str, Any]] = []
+        if target == "repositories":
+            items = [self._format_repo(r) for r in raw_items if isinstance(r, dict)]
+        elif target == "code":
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                r_obj = it.get("repository") or {}
+                items.append({
+                    "name": it.get("name"),
+                    "path": it.get("path"),
+                    "sha": it.get("sha"),
+                    "html_url": it.get("html_url"),
+                    "repo_full_name": r_obj.get("full_name"),
+                    "text_matches": [tm.get("fragment") for tm in (it.get("text_matches") or []) if isinstance(tm, dict)],
+                })
+        elif target == "issues":
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                repo_url = it.get("repository_url") or ""
+                repo_full = "/".join(repo_url.split("/")[-2:]) if "/" in repo_url else ""
+                items.append({
+                    "number": it.get("number"),
+                    "title": it.get("title"),
+                    "state": it.get("state"),
+                    "is_pull": "pull_request" in it,
+                    "repo_full_name": repo_full,
+                    "user": (it.get("user") or {}).get("login"),
+                    "comments": it.get("comments", 0),
+                    "updated_at": it.get("updated_at"),
+                    "html_url": it.get("html_url"),
+                })
+        elif target == "users":
+            for it in raw_items:
+                if isinstance(it, dict):
+                    items.append({
+                        "login": it.get("login"),
+                        "avatar_url": it.get("avatar_url"),
+                        "type": it.get("type"),
+                        "html_url": it.get("html_url"),
+                    })
+        elif target == "commits":
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                row = self._format_commit(it)
+                row["repo_full_name"] = (it.get("repository") or {}).get("full_name") or ""
+                items.append(row)
+        return {
+            "ok": True,
+            "kind": target,
+            "total_count": d.get("total_count", len(items)),
+            "incomplete_results": bool(d.get("incomplete_results")),
+            "items": items,
+            "pagination": res.get("pagination", {}),
+        }
+
+    def list_gists(self, page: int = 1, per_page: int = 30) -> dict[str, Any]:
+        """List Gists owned by the authenticated user."""
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        res = self._request(f"/gists?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        gists = []
+        for g in (res.get("data") or []):
+            if not isinstance(g, dict):
+                continue
+            files = list((g.get("files") or {}).keys())
+            gists.append({
+                "id": g.get("id"),
+                "description": g.get("description") or "",
+                "public": bool(g.get("public")),
+                "files": files,
+                "comments": g.get("comments", 0),
+                "html_url": g.get("html_url") or "",
+                "created_at": g.get("created_at") or "",
+                "updated_at": g.get("updated_at") or "",
+            })
+        return {"ok": True, "gists": gists, "pagination": res.get("pagination", {})}
+
+    def get_gist(self, gist_id: str) -> dict[str, Any]:
+        """Fetch full Gist metadata and file contents."""
+        res = self._request(f"/gists/{urllib.parse.quote(gist_id.strip(), safe='')}", method="GET")
+        if not res.get("ok"):
+            return res
+        g = res.get("data") or {}
+        files_out = {}
+        for fname, fmeta in (g.get("files") or {}).items():
+            if isinstance(fmeta, dict):
+                files_out[fname] = {
+                    "filename": fmeta.get("filename", fname),
+                    "language": fmeta.get("language") or "",
+                    "size": fmeta.get("size", 0),
+                    "content": fmeta.get("content") or "",
+                }
+        return {
+            "ok": True,
+            "gist": {
+                "id": g.get("id"),
+                "description": g.get("description") or "",
+                "public": bool(g.get("public")),
+                "html_url": g.get("html_url") or "",
+                "files": files_out,
+                "updated_at": g.get("updated_at") or "",
+            },
+        }
+
+    def create_gist(self, files: dict[str, str], description: str = "", public: bool = False) -> dict[str, Any]:
+        """Create a new GitHub Gist."""
+        payload_files = {
+            fname: {"content": content}
+            for fname, content in (files or {}).items()
+            if fname.strip() and content
+        }
+        if not payload_files:
+            return {"ok": False, "error": "At least one non-empty file is required for a Gist."}
+        res = self._request(
+            "/gists",
+            method="POST",
+            data={"description": description.strip(), "public": bool(public), "files": payload_files},
+        )
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "id": d.get("id"), "html_url": d.get("html_url")}
+
+    def update_gist(
+        self,
+        gist_id: str,
+        files: dict[str, str | None] | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Update a GitHub Gist's description or file contents."""
+        data: dict[str, Any] = {}
+        if description is not None:
+            data["description"] = description
+        if files is not None:
+            data["files"] = {
+                fname: (None if content is None else {"content": content})
+                for fname, content in files.items()
+            }
+        return self._request(f"/gists/{urllib.parse.quote(gist_id.strip(), safe='')}", method="PATCH", data=data)
+
+    def get_user_profile(self, username: str = "") -> dict[str, Any]:
+        """Fetch authenticated user profile or a specific GitHub user's profile."""
+        ep = f"/users/{urllib.parse.quote(username.strip(), safe='')}" if username.strip() else "/user"
+        res = self._request(ep, method="GET")
+        if not res.get("ok"):
+            return res
+        u = res.get("data") or {}
+        return {
+            "ok": True,
+            "user": {
+                "login": u.get("login"),
+                "name": u.get("name") or "",
+                "avatar_url": u.get("avatar_url") or "",
+                "bio": u.get("bio") or "",
+                "company": u.get("company") or "",
+                "location": u.get("location") or "",
+                "blog": u.get("blog") or "",
+                "email": u.get("email") or "",
+                "twitter_username": u.get("twitter_username") or "",
+                "public_repos": u.get("public_repos", 0),
+                "public_gists": u.get("public_gists", 0),
+                "followers": u.get("followers", 0),
+                "following": u.get("following", 0),
+                "html_url": u.get("html_url") or "",
+                "created_at": u.get("created_at") or "",
+            },
+        }
+
+    def list_starred_repos(self, username: str = "", page: int = 1, per_page: int = 30) -> dict[str, Any]:
+        """List starred repositories for the active user or specified username."""
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        if username.strip():
+            ep = f"/users/{urllib.parse.quote(username.strip(), safe='')}/starred?{params}"
+        else:
+            ep = f"/user/starred?{params}"
+        res = self._request(ep, method="GET")
+        if not res.get("ok"):
+            return res
+        repos = [self._format_repo(r) for r in (res.get("data") or []) if isinstance(r, dict)]
+        return {"ok": True, "repos": repos, "pagination": res.get("pagination", {})}
+
+    def list_user_events(self, username: str = "", received: bool = True, page: int = 1, per_page: int = 30) -> dict[str, Any]:
+        """List received feed events or user public activity events."""
+        target = username.strip() or self.load_credentials().get("username", "")
+        if not target:
+            return {"ok": False, "error": "Username not available for events feed."}
+        safe_u = urllib.parse.quote(target, safe="")
+        params = urllib.parse.urlencode({"page": page, "per_page": per_page})
+        kind = "received_events" if received else "events"
+        res = self._request(f"/users/{safe_u}/{kind}?{params}", method="GET")
+        if not res.get("ok"):
+            return res
+        events = []
+        for ev in (res.get("data") or []):
+            if not isinstance(ev, dict):
+                continue
+            actor = ev.get("actor") or {}
+            repo_obj = ev.get("repo") or {}
+            payload = ev.get("payload") or {}
+            summary = ""
+            etype = ev.get("type") or ""
+            if etype == "PushEvent":
+                ref_name = (payload.get("ref") or "").replace("refs/heads/", "")
+                cnt = payload.get("size") or len(payload.get("commits") or [])
+                summary = f"pushed {cnt} commit(s) to {ref_name}" if ref_name else "pushed commits"
+            elif etype == "PullRequestEvent":
+                pr_obj = payload.get("pull_request") or {}
+                summary = f"{payload.get('action', '')} PR #{pr_obj.get('number', '')}: {pr_obj.get('title', '')}".strip()
+            elif etype == "IssuesEvent":
+                iss_obj = payload.get("issue") or {}
+                summary = f"{payload.get('action', '')} issue #{iss_obj.get('number', '')}: {iss_obj.get('title', '')}".strip()
+            elif etype == "CreateEvent":
+                summary = f"created {payload.get('ref_type', '')} {payload.get('ref', '')}".strip()
+            elif etype == "WatchEvent":
+                summary = "starred repository"
+            elif etype == "ForkEvent":
+                summary = "forked repository"
+            elif etype == "ReleaseEvent":
+                rel_obj = payload.get("release") or {}
+                summary = f"published release {rel_obj.get('tag_name', '')}".strip()
+            else:
+                summary = payload.get("action") or etype
+            events.append({
+                "id": ev.get("id"),
+                "type": etype,
+                "actor": actor.get("login") or "",
+                "actor_avatar": actor.get("avatar_url") or "",
+                "repo_name": repo_obj.get("name") or "",
+                "summary": summary,
+                "created_at": ev.get("created_at") or "",
+            })
+        return {"ok": True, "events": events, "pagination": res.get("pagination", {})}
 
     # ── Local Laravel Sites & Git Integration ────────────────────────────────
 

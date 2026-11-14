@@ -57,6 +57,14 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   qrcode: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
   git: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 15a9 9 0 0 0-9-9H6"/>',
+  minus: '<path d="M5 12h14"/>',
+  maximize: '<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>',
+  sidebar: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
+  map: '<polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+  external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
+  camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
 };
 
 function icon(name, cls = "") {
@@ -129,6 +137,7 @@ const state = {
   view: "sites",
   filter: "",
   sites: [],
+  uptime: {},
   services: [],
   phpVersions: [],
   settings: {},
@@ -361,12 +370,25 @@ function renderSites() {
   body.innerHTML = html;
 }
 
+function uptimeChip(site) {
+  const u = state.uptime?.[site.name];
+  if (!u || typeof u.up !== "boolean") return "";
+  if (u.up) {
+    return `<span class="chip ok sm" title="HTTP ${esc(String(u.status || 200))} · ${esc(String(u.latency_ms ?? 0))}ms"><span class="dot on"></span>${esc(String(u.latency_ms ?? 0))}ms</span>`;
+  }
+  return `<span class="chip danger sm" title="Site unreachable (HTTP ${esc(String(u.status || 0))})"><span class="dot off"></span>Down</span>`;
+}
+
 function siteCard(site) {
   const selected = state.drawer.name === site.name ? "selected" : "";
   const chips = [];
   if (!site.exists) chips.push(`<span class="chip warn">${icon("alert")}Missing</span>`);
   if (site.type !== "laravel") chips.push(typeChip(site));
   if (site.linked && site.php) chips.push(`<span class="chip php">PHP ${esc(site.php)}</span>`);
+  if (site.linked) {
+    const up = uptimeChip(site);
+    if (up) chips.push(up);
+  }
   if (site.branch) chips.push(`<span class="chip branch">${icon("branch")}${esc(site.branch)}</span>`);
   if (site.ssl) chips.push(`<span class="chip ok">${icon("lock")}HTTPS</span>`);
   if (site.tunnel?.active) chips.push(`<span class="chip ok">${icon("cloud")}Tunnel</span>`);
@@ -443,6 +465,10 @@ function siteRow(site) {
   if (site.tunnel?.active) {
     chips.push(`<span class="chip ok" title="Cloudflare Public Tunnel active: ${esc(site.tunnel.url)}"><span class="dot on"></span>${icon("cloud")}Tunnel</span>`);
   }
+  if (site.linked) {
+    const up = uptimeChip(site);
+    if (up) chips.push(up);
+  }
 
   if (site.perf) {
     if (site.perf.errors_5xx > 0) {
@@ -487,6 +513,12 @@ async function refreshSites(forceDrawer = false) {
   state.sites = await api("sites");
   state.loaded = true;
   renderSites();
+  LD.call("sites_uptime").then((u) => {
+    if (u?.ok && u.uptime) {
+      state.uptime = u.uptime;
+      renderSites();
+    }
+  }).catch(() => {});
   if (state.drawer.name) {
     if (state.sites.some((s) => s.name === state.drawer.name)) loadDrawer(forceDrawer);
     else closeDrawer();
@@ -2752,7 +2784,7 @@ function renderServices() {
             <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
               ${xdebugBtn}
               <button class="btn sm ghost" data-php-jit="${esc(v)}" title="${esc(t("xdebug_jit_hint", "Configure Xdebug to start only on the XDEBUG_TRIGGER=LARAVEL_DEV trigger, so PHP runs at full speed otherwise"))}">${icon("zap")}${t("xdebug_jit", "JIT mode")}</button>
-              <button class="btn sm ghost" data-php-debug-pool="${esc(v)}" title="${esc(t("xdebug_pool_hint", "Dedicated PHP-FPM debug pool for on-demand browser extension debugging"))}">${icon("activity")}${t("debug_pool", "Debug Pool")}</button>
+              <button class="btn sm ${info.debug_pool ? "" : "ghost"}" data-php-debug-pool="${esc(v)}" data-pool-op="${info.debug_pool ? "disable" : "enable"}" title="${esc(t("xdebug_pool_hint", "Dedicated PHP-FPM debug pool for on-demand browser extension debugging"))}">${icon("activity")}<span style="${info.debug_pool ? "color:var(--green);font-weight:600" : ""}">${t("debug_pool", "Debug Pool")}${info.debug_pool ? ": On" : ""}</span></button>
             </div>
           </div>
 
@@ -5016,7 +5048,9 @@ document.addEventListener("click", async (e) => {
   const phpPool = t.closest("[data-php-debug-pool]");
   if (phpPool) {
     const version = phpPool.dataset.phpDebugPool;
-    await runAction("php-debug-pool", { version, op: "enable" });
+    const op = phpPool.dataset.poolOp || "enable";
+    if (state.phpInfo) delete state.phpInfo[version];
+    await runAction("php-debug-pool", { version, op });
     return refreshServices();
   }
 
@@ -5420,10 +5454,41 @@ async function boot() {
   renderSites();
   renderServices();
   renderTasks();
+  if (window.location.hash && window.location.hash.length > 1) {
+    LD_navigateRoute(window.location.hash.slice(1));
+  }
 
   setInterval(() => { if (document.visibilityState === "visible") refreshServices(); }, 10000);
   setInterval(() => { if (document.visibilityState === "visible" && !$("#activity").classList.contains("open")) renderTasks(); }, 30000);
 }
+
+window.LD_navigateRoute = function LD_navigateRoute(routeStr) {
+  if (!routeStr) return;
+  const params = new URLSearchParams(String(routeStr).replace(/^#/, ""));
+  const page = params.get("page") || params.get("view") || "";
+  const siteName = params.get("site") || "";
+  const tabName = params.get("tab") || "";
+  const topViews = new Set(["sites", "database", "servers", "cloudflare", "github", "services", "settings"]);
+  const drawerTabs = new Set(["mail", "dumps", "logs", "tinker", "studio", "perf", "queue", "env", "git", "models", "routes", "trans", "tests", "checkpoints", "cache", "vite", "media", "deploy", "overview"]);
+
+  if (page === "new") {
+    setView("sites");
+    addSiteModal("new");
+    return;
+  }
+  const targetTab = tabName || (drawerTabs.has(page) ? page : "");
+  if (siteName || targetTab) {
+    setView("sites");
+    const targetSite = siteByName(siteName) || state.sites.find((s) => s.linked) || state.sites[0];
+    if (targetSite) {
+      openDrawer(targetSite.name, targetTab || "overview");
+    }
+    return;
+  }
+  if (topViews.has(page)) {
+    setView(page);
+  }
+};
 
 /* ── demo backend: lets you open ui/web/index.html in a browser to work on the design ── */
 const Demo = {
@@ -5470,7 +5535,7 @@ const Demo = {
       case "worker_log": return ok({ exists: true, text: "2026-10-22 10:01:12 App\\Jobs\\SendInvoice ........ RUNNING\n2026-10-22 10:01:13 App\\Jobs\\SendInvoice ........ 412ms DONE\n" });
       case "scheduler_log": return ok({ exists: true, text: "2026-10-22 10:05:00 Running ['artisan' inspire] ........ 38ms DONE\n" });
       case "save": return ok({ settings: params.settings, prefs: params.prefs });
-      case "php_info": return ok({ version: params.version || "8.4", xdebug: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
+      case "php_info": return ok({ version: params.version || "8.4", xdebug: false, debug_pool: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
       case "php_installable": return ok({ versions: [
         { version: "7.4", status: "available" },
         { version: "8.0", status: "available" },
@@ -5721,6 +5786,138 @@ const Demo = {
       case "cf_tunnel_create": return ok({ ok: true, tunnel: { id: "tun-new-1", name: params.name } });
       case "cf_tunnel_token": return ok({ ok: true, token: "eyJhIjoiZGVtbyIsInQiOiJkZW1vLXRva2VuIn0=" });
       case "cf_tunnel_delete": return ok({ ok: true });
+      case "cf_tunnel_config_get": return ok({
+        ok: true,
+        ingress: [{ hostname: "app.example.com", service: "http://127.0.0.1:8000" }, { service: "http_status:404" }],
+        warp_routing: false,
+      });
+      case "cf_tunnel_config_set": return ok({ ok: true, ingress: params.ingress || [] });
+      case "cf_zone_create": return ok({
+        ok: true,
+        zone: { id: "zone-new", name: params.name, status: "pending", name_servers: ["aria.ns.cloudflare.com", "noah.ns.cloudflare.com"] },
+      });
+      case "cf_zone_details": return ok({
+        ok: true,
+        zone: { id: params.zone_id, name: "example.com", status: "active", plan: "Free", type: "full", created_on: "2026-01-01T00:00:00Z", original_name_servers: ["ns1.registrar.test"] },
+      });
+      case "cf_zone_activation_check": return ok({ ok: true, result: { id: params.zone_id } });
+      case "cf_zone_delete": return ok({ ok: true });
+      case "cf_zone_settings": return ok({
+        ok: true,
+        settings: {
+          ssl: "strict", always_use_https: "on", automatic_https_rewrites: "on", min_tls_version: "1.2",
+          tls_1_3: "on", brotli: "on", http3: "on", early_hints: "on", cache_level: "aggressive",
+          browser_cache_ttl: 14400, always_online: "off", hotlink_protection: "off", email_obfuscation: "on",
+        },
+      });
+      case "cf_zone_setting_set": return ok({ ok: true, id: params.setting_id, value: params.value });
+      case "cf_ssl_certs": return ok({
+        ok: true,
+        universal: { enabled: true, certificate_authority: "google" },
+        packs: [{ id: "pack-1", type: "universal", status: "active", hosts: ["example.com", "*.example.com"], certificate_authority: "google" }],
+      });
+      case "cf_ssl_universal_set": return ok({ ok: true, universal: { enabled: Boolean(params.enabled) } });
+      case "cf_analytics": return ok({
+        ok: true,
+        days: params.days || 7,
+        totals: { requests: 128450, cached_requests: 109180, cache_hit_ratio: 85.0, bytes: 3420000000, cached_bytes: 2910000000, threats: 412, uniques: 18400 },
+        series: [
+          { date: "2026-11-07", requests: 16200, cached_requests: 13700, bytes: 420000000, threats: 48, uniques: 2400 },
+          { date: "2026-11-08", requests: 18400, cached_requests: 15800, bytes: 490000000, threats: 61, uniques: 2650 },
+          { date: "2026-11-09", requests: 17100, cached_requests: 14500, bytes: 450000000, threats: 52, uniques: 2510 },
+          { date: "2026-11-10", requests: 19800, cached_requests: 17000, bytes: 510000000, threats: 74, uniques: 2800 },
+          { date: "2026-11-11", requests: 20500, cached_requests: 17600, bytes: 560000000, threats: 66, uniques: 2950 },
+          { date: "2026-11-12", requests: 18900, cached_requests: 16100, bytes: 520000000, threats: 58, uniques: 2640 },
+          { date: "2026-11-13", requests: 17550, cached_requests: 14480, bytes: 470000000, threats: 53, uniques: 2450 },
+        ],
+      });
+      case "cf_ip_rules": return ok({
+        ok: true,
+        rules: [{ id: "ipr-1", mode: "block", target: "ip", value: "198.51.100.42", notes: "Demo abusive scraper" }],
+      });
+      case "cf_ip_rule_create": return ok({ ok: true });
+      case "cf_ip_rule_delete": return ok({ ok: true });
+      case "cf_waf_rules": return ok({
+        ok: true,
+        rules: [{ id: "waf-1", description: "Block wp-login brute force", action: "block", expression: '(http.request.uri.path contains "/wp-login.php")', enabled: true }],
+      });
+      case "cf_waf_rule_add": return ok({ ok: true });
+      case "cf_waf_rule_delete": return ok({ ok: true });
+      case "cf_bot_get": return ok({ ok: true, fight_mode: true });
+      case "cf_bot_set": return ok({ ok: true, fight_mode: Boolean(params.fight_mode) });
+      case "cf_page_rules": return ok({
+        ok: true,
+        rules: [{ id: "pr-1", status: "active", targets: [{ constraint: { value: "https://www.example.com/*" } }], actions: [{ id: "forwarding_url", value: { url: "https://example.com/$1", status_code: 301 } }] }],
+      });
+      case "cf_page_rule_create": return ok({ ok: true });
+      case "cf_page_rule_delete": return ok({ ok: true });
+      case "cf_r2_domain_get": return ok({ ok: true, enabled: false, domain: `pub-demo.${params.name || "bucket"}.r2.dev` });
+      case "cf_r2_domain_set": return ok({ ok: true, enabled: Boolean(params.enabled), domain: `pub-demo.${params.name || "bucket"}.r2.dev` });
+      case "cf_r2_cors_get": return ok({ ok: true, rules: [{ AllowedOrigins: ["*"], AllowedMethods: ["GET", "HEAD"] }] });
+      case "cf_r2_cors_set": return ok({ ok: true });
+      case "cf_workers": return ok({
+        ok: true,
+        subdomain: "demo-edge",
+        scripts: [{ id: "api-edge-proxy", url: "https://api-edge-proxy.demo-edge.workers.dev" }],
+      });
+      case "cf_worker_delete": return ok({ ok: true });
+      case "cf_worker_routes": return ok({
+        ok: true,
+        routes: [{ id: "wrt-1", pattern: "api.example.com/*", script: "api-edge-proxy" }],
+      });
+      case "cf_worker_route_create": return ok({ ok: true });
+      case "cf_worker_route_delete": return ok({ ok: true });
+      case "cf_kv_namespaces": return ok({
+        ok: true,
+        namespaces: [{ id: "kv-demo-1", title: "LARAVEL_EDGE_FLAGS" }],
+      });
+      case "cf_kv_namespace_create": return ok({ ok: true });
+      case "cf_kv_namespace_delete": return ok({ ok: true });
+      case "cf_kv_keys": return ok({ ok: true, keys: [{ name: "feature:maintenance" }, { name: "config:rate_limit" }] });
+      case "cf_kv_get": return ok({ ok: true, key: params.key, value: '{"enabled":false}' });
+      case "cf_kv_put": return ok({ ok: true });
+      case "cf_kv_delete": return ok({ ok: true });
+      case "cf_pages_projects": return ok({
+        ok: true,
+        projects: [{ name: "laravel-docs-portal", subdomain: "laravel-docs-portal", domains: ["docs.example.com"], production_branch: "main", latest_status: "success" }],
+      });
+      case "cf_pages_deployments": return ok({
+        ok: true,
+        deployments: [{ id: "dep-1", short_id: "a1b2c3d4", branch: "main", environment: "production", status: "success", url: "https://a1b2c3d4.laravel-docs-portal.pages.dev", commit_message: "Update edge docs" }],
+      });
+      case "cf_pages_deploy": return ok({ ok: true });
+      case "cf_pages_retry": return ok({ ok: true });
+      case "cf_pages_rollback": return ok({ ok: true });
+      case "cf_d1_list": return ok({
+        ok: true,
+        databases: [{ uuid: "d1-demo-1", name: "laravel-edge-cache", file_size: 262144 }],
+      });
+      case "cf_d1_create": return ok({ ok: true });
+      case "cf_d1_delete": return ok({ ok: true });
+      case "cf_d1_query": return ok({
+        ok: true,
+        meta: { duration: 1.8, changes: 0 },
+        results: [{ name: "users", type: "table" }, { name: "sessions", type: "table" }],
+      });
+      case "cf_turnstile_list": return ok({
+        ok: true,
+        widgets: [{ name: "Laravel Auth Form", sitekey: "0x4AAAAAAA_demoSiteKey123", mode: "managed", domains: ["example.com", "localhost"] }],
+      });
+      case "cf_turnstile_create": return ok({ ok: true });
+      case "cf_turnstile_delete": return ok({ ok: true });
+      case "cf_turnstile_apply_site": return ok({ ok: true, applied: ["TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"] });
+      case "cf_email_rules": return ok({
+        ok: true,
+        routing: { enabled: true },
+        rules: [{ tag: "em-1", name: "Support Forward", enabled: true, matchers: [{ value: "support@example.com" }], actions: [{ value: ["owner@gmail.com"] }] }],
+      });
+      case "cf_email_rule_create": return ok({ ok: true });
+      case "cf_email_rule_toggle": return ok({ ok: true });
+      case "cf_email_rule_delete": return ok({ ok: true });
+      case "cf_browser_open": return ok({ ok: true, embedded: false, url: params.url || "https://dash.cloudflare.com" });
+      case "cf_browser_nav": return ok({ ok: true });
+      case "cf_browser_close": return ok({ ok: true });
+      case "cf_browser_status": return ok({ ok: true, supported: false, embedded: false, active: false });
       case "gh_status": return ok({
         configured: true,
         username: "demo-dev",
@@ -5850,6 +6047,112 @@ const Demo = {
       case "gh_site_git_status": return ok({ ok: true, is_git: true, clean: true, branch: "main", unpushed: 0, remote_url: "https://github.com/demo-dev/laravel-app.git" });
       case "gh_publish_site": return ok({ ok: true, full_name: `demo-dev/${params.repo_name || "project"}`, html_url: `https://github.com/demo-dev/${params.repo_name || "project"}` });
       case "gh_link_site": return ok({ ok: true, remote_url: `https://github.com/${params.repo_full_name}.git` });
+      case "gh_repo_detail": return ok({
+        ok: true,
+        repo: {
+          id: 101,
+          name: params.repo || "laravel-app",
+          full_name: `${params.owner || "demo-dev"}/${params.repo || "laravel-app"}`,
+          owner: params.owner || "demo-dev",
+          private: false,
+          default_branch: "main",
+          description: "Modern Laravel web application",
+          language: "PHP",
+          license: "MIT",
+          stargazers_count: 14,
+          forks_count: 2,
+          open_issues_count: 3,
+          html_url: `https://github.com/${params.owner || "demo-dev"}/${params.repo || "laravel-app"}`,
+        }
+      });
+      case "gh_branches": return ok({ ok: true, branches: ["main", "develop", "feature/stripe-webhooks"] });
+      case "gh_tags": return ok({ ok: true, tags: [{ name: "v1.2.0", sha: "a1b2c3d" }] });
+      case "gh_languages": return ok({ ok: true, breakdown: [{ name: "PHP", bytes: 42000, pct: 74.2 }, { name: "Blade", bytes: 9500, pct: 16.8 }, { name: "JavaScript", bytes: 5100, pct: 9.0 }] });
+      case "gh_star_status": return ok({ ok: true, starred: false });
+      case "gh_star_toggle": return ok({ ok: true, starred: !params.starred });
+      case "gh_fork": return ok({ ok: true, repo: { full_name: `demo-dev/${params.repo || "fork"}` } });
+      case "gh_contents":
+        if (params.path) {
+          return ok({
+            ok: true, kind: "file", name: params.path.split("/").pop(), path: params.path,
+            sha: "demo1234", size: 220, is_binary: false, is_markdown: params.path.endsWith(".md"),
+            content: params.path.endsWith(".md") ? "# Demo File\nPreview inside Laravel Dev." : "<?php\n\necho 'Laravel Dev GitHub Workspace';\n",
+          });
+        }
+        return ok({
+          ok: true, kind: "dir", path: "",
+          entries: [
+            { name: "app", path: "app", type: "dir", size: 0 },
+            { name: "routes", path: "routes", type: "dir", size: 0 },
+            { name: "composer.json", path: "composer.json", type: "file", size: 1420 },
+            { name: "README.md", path: "README.md", type: "file", size: 640 },
+          ],
+        });
+      case "gh_readme": return ok({ ok: true, name: "README.md", content: "# Laravel Demo App", html: "<h1>Laravel Demo App</h1><p>Browsed natively inside Laravel Dev.</p>" });
+      case "gh_tree": return ok({ ok: true, tree: [{ path: "app", type: "tree" }, { path: "app/Models/User.php", type: "blob" }, { path: "routes/web.php", type: "blob" }, { path: "README.md", type: "blob" }] });
+      case "gh_markdown": return ok({ ok: true, html: `<p>${params.text || ""}</p>` });
+      case "gh_file_save": return ok({ ok: true, path: params.path, sha: "newsha" });
+      case "gh_file_delete": return ok({ ok: true });
+      case "gh_commits": return ok({ ok: true, commits: [{ sha: "9f8e7d6c5b4a", short_sha: "9f8e7d6", headline: "feat: wire native GitHub code browser", author_name: "demo-dev", date: "2026-11-12T10:00:00Z" }] });
+      case "gh_commit_detail": return ok({ ok: true, commit: { sha: params.sha, headline: "feat: wire native GitHub code browser", author_name: "demo-dev", stats: { additions: 12, deletions: 2 }, files: [{ filename: "routes/web.php", status: "modified", additions: 4, deletions: 1, patch: "@@ -1,3 +1,5 @@\n Route::get('/', fn () => view('welcome'));\n+Route::get('/health', fn () => ['ok' => true]);" }] } });
+      case "gh_compare": return ok({ ok: true, status: "ahead", ahead_by: 2, behind_by: 0, total_commits: 2, commits: [], files: [{ filename: "app/Services/Stripe.php", status: "added", additions: 18, deletions: 0, patch: "@@ -0,0 +1,2 @@\n+<?php\n+// Stripe webhook handler" }] });
+      case "gh_releases": return ok({ ok: true, releases: [{ id: 1, tag_name: "v1.2.0", name: "v1.2.0 — Stripe Webhooks", body: "- Added webhook endpoint", draft: false, prerelease: false, assets: [] }] });
+      case "gh_create_release": return ok({ ok: true, id: 2, tag_name: params.tag_name });
+      case "gh_delete_release": return ok({ ok: true });
+      case "gh_repo_update": return ok({ ok: true });
+      case "gh_webhooks": return ok({ ok: true, hooks: [{ id: 1, url: "https://example.test/hooks/gh", events: ["push"] }] });
+      case "gh_webhook_create": return ok({ ok: true, id: 2 });
+      case "gh_webhook_delete": return ok({ ok: true });
+      case "gh_deploy_keys": return ok({ ok: true, keys: [] });
+      case "gh_delete_deploy_key": return ok({ ok: true });
+      case "gh_collaborators": return ok({ ok: true, collaborators: [{ login: "demo-dev", role_name: "admin" }] });
+      case "gh_security_alerts": return ok({ ok: true, alerts: [] });
+      case "gh_pull_detail": return ok({ ok: true, pull: { number: params.pull_number || 14, title: "Add Stripe payment webhooks", body: "Implements webhook signature verification.", state: "open", merged: false, mergeable_state: "clean", user: "demo-dev", head: "feature/stripe-webhooks", head_sha: "abc123", base: "main", additions: 24, deletions: 4, changed_files: 1, created_at: "2026-11-09T10:00:00Z" } });
+      case "gh_pull_commits": return ok({ ok: true, commits: [{ sha: "abc1234", short_sha: "abc1234", headline: "Add webhook controller", author_name: "demo-dev", date: "2026-11-09T10:00:00Z" }] });
+      case "gh_pull_files": return ok({ ok: true, files: [{ filename: "app/Http/Controllers/WebhookController.php", status: "added", additions: 24, deletions: 0, patch: "@@ -0,0 +1,3 @@\n+<?php\n+class WebhookController {}" }] });
+      case "gh_pull_reviews": return ok({ ok: true, reviews: [{ id: 1, user: "reviewer", state: "APPROVED", body: "Looks clean!" }] });
+      case "gh_pull_review_create": return ok({ ok: true, id: 2, state: params.event });
+      case "gh_pull_update_branch": return ok({ ok: true });
+      case "gh_check_runs": return ok({ ok: true, check_runs: [{ name: "PHPUnit CI", app_name: "GitHub Actions", status: "completed", conclusion: "success" }] });
+      case "gh_issue_detail": return ok({ ok: true, issue: { number: params.issue_number || 8, title: "Refactor queue worker supervisor configs", body: "Move supervisor config templates into Horizon preset.", state: "open", user: "demo-dev", comments: 1, labels: [{ name: "enhancement" }], created_at: "2026-11-07T12:00:00Z" } });
+      case "gh_issue_comments": return ok({ ok: true, comments: [{ id: 1, user: "demo-dev", body: "Working on this in the next sprint.", created_at: "2026-11-08T09:00:00Z" }] });
+      case "gh_issue_comment_create": return ok({ ok: true, comment: { id: 2, user: "demo-dev", body: params.body } });
+      case "gh_workflow_jobs": return ok({ ok: true, jobs: [{ id: 501, name: "phpunit", status: "completed", conclusion: "success", steps: [{ number: 1, name: "Checkout", status: "completed", conclusion: "success" }, { number: 2, name: "Run tests", status: "completed", conclusion: "success" }] }] });
+      case "gh_job_logs": return ok({ ok: true, text: "2026-11-09T18:00:05Z Checkout complete\n2026-11-09T18:00:12Z OK (42 tests, 118 assertions)\n", truncated: false });
+      case "gh_workflow_rerun": return ok({ ok: true });
+      case "gh_workflow_cancel": return ok({ ok: true });
+      case "gh_run_artifacts": return ok({ ok: true, artifacts: [] });
+      case "gh_notifications": return ok({ ok: true, notifications: [{ id: "notif-1", unread: true, reason: "review_requested", subject_type: "PullRequest", subject_number: 14, subject_title: "Add Stripe payment webhooks", repo_full_name: "demo-dev/laravel-app", updated_at: "2026-11-09T12:00:00Z" }] });
+      case "gh_notification_read": return ok({ ok: true });
+      case "gh_notifications_read_all": return ok({ ok: true });
+      case "gh_orgs": return ok({ ok: true, orgs: [{ id: 1, login: "laravel-community", description: "Demo Organization" }] });
+      case "gh_org_repos": return ok({ ok: true, repos: [{ name: "starter-kit", full_name: "laravel-community/starter-kit", description: "Shared org starter" }] });
+      case "gh_org_members": return ok({ ok: true, members: [{ login: "demo-dev", type: "User" }] });
+      case "gh_search": return ok({ ok: true, kind: params.kind || "repositories", total_count: 1, items: [{ name: "laravel", full_name: "laravel/laravel", description: "Laravel framework starter", language: "PHP", stargazers_count: 78000, forks_count: 24000 }] });
+      case "gh_gists": return ok({ ok: true, gists: [{ id: "gist-demo-1", description: "Nginx FastCGI snippet", public: false, files: ["laravel.conf"] }] });
+      case "gh_gist_detail": return ok({ ok: true, gist: { id: "gist-demo-1", description: "Nginx FastCGI snippet", public: false, files: { "laravel.conf": { filename: "laravel.conf", language: "Nginx", size: 64, content: "try_files $uri $uri/ /index.php?$query_string;" } } } });
+      case "gh_gist_create": return ok({ ok: true, id: "gist-new-1" });
+      case "gh_profile": return ok({ ok: true, user: { login: "demo-dev", name: "Demo Developer", bio: "Building with Laravel Dev", followers: 120, following: 18, public_repos: 12, public_gists: 4 } });
+      case "gh_starred": return ok({ ok: true, repos: [{ full_name: "laravel/framework", language: "PHP", stargazers_count: 32000 }] });
+      case "gh_events": return ok({ ok: true, events: [{ id: "ev1", actor: "demo-dev", summary: "pushed 2 commit(s) to main", repo_name: "demo-dev/laravel-app", created_at: "2026-11-09T18:00:00Z" }] });
+      case "gh_ssh_keys": return ok({ ok: true, keys: [{ id: 1, title: "Workstation ed25519" }] });
+      case "gh_browser_open": return ok({ ok: true, embedded: false, url: params.url || "https://github.com" });
+      case "gh_browser_nav": return ok({ ok: true });
+      case "gh_browser_close": return ok({ ok: true });
+      case "gh_browser_status": return ok({ ok: true, supported: false, embedded: false, active: false });
+      case "gh_contributors": return ok({ ok: true, contributors: [{ login: "demo-dev", contributions: 48, avatar_url: "" }] });
+      case "gh_labels": return ok({ ok: true, labels: [{ name: "bug", color: "d73a4a" }, { name: "enhancement", color: "a2eeef" }] });
+      case "gh_issue_update": return ok({ ok: true });
+      case "gh_workflows": return ok({ ok: true, workflows: [{ id: 1, name: "Tests & Code Style", path: ".github/workflows/ci.yml", state: "active" }] });
+      case "gh_add_deploy_key": return ok({ ok: true, key: { id: 99, title: params.title || "Deploy Key", read_only: true } });
+      case "gh_gist_update": return ok({ ok: true });
+      case "sites_uptime": return ok({ ok: true, uptime: { shop: { up: true, status: 200, latency_ms: 14 }, api: { up: true, status: 200, latency_ms: 9 } } });
+      case "vault_status": return ok({ enabled: false, unlocked: true, available: true });
+      case "cloud_link": return ok({ ok: true, app_name: params.app_name || "demo-app", environment: params.environment || "production", url: `https://${params.app_name || "demo-app"}.laravel.cloud`, cli_linked: false });
+      case "tinkerwell_open": return ok({ ok: true, url: `tinkerwell://?project=/home/you/Sites/${params.name || "shop"}` });
+      case "vite_ensure": return ok({ ok: true, running: true, pid: 6140, port: 5173 });
+      case "vite_touch": return ok({ ok: true });
+      case "studio_voice_transcribe": return ok({ ok: true, text: "Create a controller for invoices" });
       case "tests_run": return ok({
         ok: true,
         total: 3,
@@ -5959,10 +6262,27 @@ const Demo = {
         ],
       });
       case "translation_save": return ok({ ok: true });
-      case "servers": return ok([
-        { id: "srv-prod-1", name: "Production Web 01", host: "198.51.100.10", user: "deploy", port: 22, auth: "key", php: "8.4" },
-        { id: "srv-staging", name: "Staging Server", host: "198.51.100.25", user: "forge", port: 22, auth: "agent", php: "8.3" }
-      ]);
+      case "servers": return ok({
+        servers: [
+          { id: "srv-prod-1", name: "Production Web 01", host: "198.51.100.10", user: "deploy", port: "22", key: "~/.ssh/id_ed25519", auth_mode: "key", php: "8.4", connected: false },
+          { id: "srv-staging", name: "Staging Server", host: "198.51.100.25", user: "forge", port: "22", key: "", auth_mode: "auto", php: "8.3", connected: false }
+        ],
+        ssh_hosts: ["prod-alias"],
+        mux: true
+      });
+      case "ssh_environment": return ok({
+        local_user: "dynamite",
+        keys: [
+          { path: "/home/dynamite/.ssh/id_ed25519", name: "id_ed25519", type: "ed25519", has_pub: true },
+          { path: "/home/dynamite/.ssh/id_rsa", name: "id_rsa", type: "rsa", has_pub: true }
+        ],
+        config_hosts: [
+          { alias: "prod-alias", hostname: "198.51.100.10", user: "deploy", port: "22", identityfile: "/home/dynamite/.ssh/id_ed25519", saved: false }
+        ],
+        agent_active: true,
+        agent_keys: ["256 SHA256:demo id_ed25519 (ED25519)"]
+      });
+      case "server_test": return ok({ ok: true, ms: 42, auth_mode: params?.auth_mode || "auto", resolved_user: params?.user || "dynamite" });
       case "backups_list": return ok([
         { filename: "shop_20261023_020000_full.tar.gz", size: 44564480, size_formatted: "42.5 MB", type: "full", created: Date.now() / 1000 - 3600 * 12 },
         { filename: "shop_20261022_020000_db.sql.gz", size: 3145728, size_formatted: "3.0 MB", type: "db", created: Date.now() / 1000 - 3600 * 36 }

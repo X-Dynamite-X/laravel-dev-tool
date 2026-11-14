@@ -665,51 +665,59 @@ def _run_cli_streaming(agent: Dict[str, Any], cmd: List[str], root: Path, sessio
     stream = _ActivityStream(root, on_delta, on_activity)
     final_text, error, raw_lines = None, "", []
 
-    for line in proc.stdout:
-        raw_lines.append(line)
-        stripped = line.strip()
-        if agent["id"] in ("claude", "antigravity", "opencode"):
-            try:
-                obj = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if agent["id"] == "claude":
-                if obj.get("type") == "control_request" and interactive:
-                    send(_claude_control_response(obj, gate, root, cancel))
+    try:
+        for line in proc.stdout:
+            raw_lines.append(line)
+            stripped = line.strip()
+            if agent["id"] in ("claude", "antigravity", "opencode"):
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
                     continue
-                stream.claude(obj)
-                if obj.get("type") == "result" and interactive:
-                    try:
-                        proc.stdin.close()  # one turn per run: closing stdin lets Claude Code exit
-                    except OSError:
-                        pass
-                if obj.get("type") == "result":
-                    final_text = str(obj.get("result") or "")
-                    session_id = obj.get("session_id") or session_id
-                    if obj.get("is_error"):
-                        error = final_text or "Claude Code reported an error."
-            elif agent["id"] == "opencode":
-                oc_error = stream.opencode(obj)
-                if oc_error:
-                    error = oc_error
-                session_id = obj.get("sessionID") or session_id
+                if not isinstance(obj, dict):
+                    continue
+                if agent["id"] == "claude":
+                    if obj.get("type") == "control_request" and interactive:
+                        send(_claude_control_response(obj, gate, root, cancel))
+                        continue
+                    stream.claude(obj)
+                    if obj.get("type") == "result" and interactive:
+                        try:
+                            proc.stdin.close()  # one turn per run: closing stdin lets Claude Code exit
+                        except OSError:
+                            pass
+                    if obj.get("type") == "result":
+                        final_text = str(obj.get("result") or "")
+                        session_id = obj.get("session_id") or session_id
+                        if obj.get("is_error"):
+                            error = final_text or "Claude Code reported an error."
+                elif agent["id"] == "opencode":
+                    oc_error = stream.opencode(obj)
+                    if oc_error:
+                        error = oc_error
+                    session_id = obj.get("sessionID") or session_id
+                else:
+                    stream.antigravity(obj)
+                    stream.antigravity_denied(obj)
+                    ag_text, ag_final, ag_session, ag_error = _parse_antigravity_event(obj)
+                    stream.text(ag_text)
+                    if ag_session:
+                        session_id = ag_session
+                    if ag_final is not None:
+                        final_text = ag_final
+                    if ag_error:
+                        error = ag_error
             else:
-                stream.antigravity(obj)
-                stream.antigravity_denied(obj)
-                ag_text, ag_final, ag_session, ag_error = _parse_antigravity_event(obj)
-                stream.text(ag_text)
-                if ag_session:
-                    session_id = ag_session
-                if ag_final is not None:
-                    final_text = ag_final
-                if ag_error:
-                    error = ag_error
-        else:
-            stream.text(line)
-    proc.wait()
-    stderr = proc.stderr.read() if proc.stderr else ""
+                stream.text(line)
+        proc.wait()
+        stderr = proc.stderr.read() if proc.stderr else ""
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
     streamed = stream.streamed
     reply = (final_text if final_text is not None else "".join(streamed)).strip()
@@ -945,6 +953,13 @@ def run_studio_agent_task(
     if not root.is_dir():
         return {"ok": False, "error": f"Project directory '{project_path}' does not exist."}
 
+    model = (model or "").strip()
+    if model and not MODEL_RE.fullmatch(model):
+        return {"ok": False, "error": f"Invalid model name: {model}"}
+    effort = (effort or "").strip().lower()
+    if effort and not EFFORT_RE.fullmatch(effort):
+        return {"ok": False, "error": f"Invalid effort level: {effort}"}
+
     site_name = root.name
     agents = detect_installed_agents(ai_settings)
     by_id = {a["id"]: a for a in agents}
@@ -964,12 +979,6 @@ def run_studio_agent_task(
                 "reply": ("No AI is available. Choose a provider in Settings → AI, install Claude Code "
                           "(npm i -g @anthropic-ai/claude-code) or OpenCode, or run Ollama.")}
 
-    model = (model or "").strip()
-    if model and not MODEL_RE.fullmatch(model):
-        return {"ok": False, "error": f"Invalid model name: {model}"}
-    effort = (effort or "").strip().lower()
-    if effort and not EFFORT_RE.fullmatch(effort):
-        return {"ok": False, "error": f"Invalid effort level: {effort}"}
     conversation = conversation or {}
     # A Claude Code session can only be resumed by the agent that created it.
     session_id = (conversation.get("session_id") or "") if conversation.get("agent_id") == selected["id"] else ""

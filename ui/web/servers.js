@@ -715,39 +715,170 @@ const Servers = (() => {
   }
 
   /* ── server form ──────────────────────────────────────── */
-  function serverModal(existing = {}) {
+  async function serverModal(existing = {}) {
+    const sshEnv = await LD.call("ssh_environment").catch(() => ({
+      local_user: "", keys: [], config_hosts: [], agent_active: false, agent_keys: [],
+    }));
+    const configHosts = sshEnv.config_hosts || [];
+    const discKeys = sshEnv.keys || [];
+    const localUser = sshEnv.local_user || "";
+    const curAuth = existing.auth_mode || "auto";
+    const curKey = existing.key || "";
+    const keyMatched = discKeys.some((k) => k.path === curKey);
+    const keySelectVal = !curKey ? "" : (keyMatched ? curKey : "__custom__");
+    const userChips = Array.from(new Set([localUser, "root", "ubuntu", "forge", "deploy"].filter(Boolean)));
+    const agentBadge = sshEnv.agent_active
+      ? (sshEnv.agent_keys?.length
+        ? `<span class="ssh-agent-pill ok">${icon("key")} ${esc(t("ssh_agent_running"))} (${sshEnv.agent_keys.length})</span>`
+        : `<span class="ssh-agent-pill">${icon("key")} ${esc(t("ssh_agent_empty"))}</span>`)
+      : `<span class="ssh-agent-pill">${icon("info")} ${esc(t("ssh_agent_inactive"))}</span>`;
+
     openModal(`
       <form class="modal" id="server-form" novalidate>
         <div class="modal-header">
-          <h2>${existing.id ? "Edit server" : "Add server"}</h2>
-          <p>Uses your system SSH: keys, ssh-agent and <code>~/.ssh/config</code> aliases just work.</p>
+          <h2>${esc(existing.id ? t("srv_edit_title") : t("srv_add_title"))}</h2>
+          <p>${esc(t("srv_modal_sub"))}</p>
         </div>
         <div class="modal-body">
-          <label class="field"><span>Name</span><input name="name" placeholder="Production" value="${esc(existing.name || "")}"></label>
+          ${configHosts.length ? `
+          <label class="field">
+            <span>${esc(t("ssh_config_import"))}</span>
+            <select class="input" data-ssh-config-pick>
+              <option value="">${esc(t("ssh_config_select"))}</option>
+              ${configHosts.map((h) => `<option value="${esc(h.alias)}">${esc(h.alias)}${h.hostname ? ` → ${esc(h.hostname)}` : ""}${h.user ? ` (${esc(h.user)})` : ""}${h.saved ? " ✓" : ""}</option>`).join("")}
+            </select>
+          </label>` : ""}
+          <label class="field"><span>${esc(t("srv_name_label"))}</span><input name="name" placeholder="Production" value="${esc(existing.name || "")}"></label>
           <div class="grid-2">
-            <label class="field"><span>Host or IP <small>(or ssh config alias)</small></span><input name="host" placeholder="203.0.113.10" spellcheck="false" value="${esc(existing.host || "")}"></label>
-            <label class="field"><span>Port</span><input name="port" placeholder="22" inputmode="numeric" value="${esc(existing.port || "")}"></label>
+            <label class="field"><span>${esc(t("srv_host_label"))}</span><input name="host" placeholder="203.0.113.10" spellcheck="false" value="${esc(existing.host || "")}"></label>
+            <label class="field"><span>${esc(t("srv_port_label"))}</span><input name="port" placeholder="22" inputmode="numeric" value="${esc(existing.port || "")}"></label>
           </div>
-          <label class="field"><span>Username <small>(empty = from ssh config / your user)</small></span><input name="user" placeholder="forge" spellcheck="false" value="${esc(existing.user || "")}"></label>
-          <label class="field"><span>Private key <small>(optional)</small></span>
-            <span class="input-group" style="width:100%"><input name="key" placeholder="~/.ssh/id_ed25519" spellcheck="false" value="${esc(existing.key || "")}"><button type="button" class="btn" data-pick-key>Browse</button></span>
-            <small>Password login works too — you'll be asked once per connection.</small>
+          <label class="field">
+            <span>${esc(t("ssh_auth_mode"))}</span>
+            <div class="seg" role="group" data-auth-seg>
+              <button type="button" class="seg-btn ${curAuth === "auto" ? "active" : ""}" data-auth-val="auto">${esc(t("ssh_auth_auto"))}</button>
+              <button type="button" class="seg-btn ${curAuth === "key" ? "active" : ""}" data-auth-val="key">${esc(t("ssh_auth_key"))}</button>
+              <button type="button" class="seg-btn ${curAuth === "password" ? "active" : ""}" data-auth-val="password">${esc(t("ssh_auth_password"))}</button>
+            </div>
+            <input type="hidden" name="auth_mode" value="${esc(curAuth)}">
+            <small class="ssh-auth-hint" data-auth-hint></small>
           </label>
+          <label class="field" data-user-field>
+            <span>${esc(t("ssh_user_label"))} <small data-user-opt>(${esc(t("ssh_user_optional"))})</small></span>
+            <input name="user" placeholder="${esc(localUser || "forge")}" spellcheck="false" value="${esc(existing.user || "")}">
+            ${userChips.length ? `<div class="ssh-quick-chips">${userChips.map((u) => `<button type="button" class="ssh-chip-btn" data-user-chip="${esc(u)}">${esc(u)}</button>`).join("")}</div>` : ""}
+          </label>
+          <label class="field" data-key-field>
+            <span>${esc(t("ssh_key_label"))}</span>
+            <select class="input" data-key-select style="margin-bottom:6px">
+              <option value="" ${keySelectVal === "" ? "selected" : ""}>${esc(t("ssh_key_auto_opt"))}</option>
+              ${discKeys.map((k) => `<option value="${esc(k.path)}" ${keySelectVal === k.path ? "selected" : ""}>${esc(k.name)} (${esc(k.type)}${k.has_pub ? "" : ", no .pub"})</option>`).join("")}
+              <option value="__custom__" ${keySelectVal === "__custom__" ? "selected" : ""}>${esc(t("ssh_key_custom_opt"))}</option>
+            </select>
+            <span class="input-group" style="width:100%;display:${keySelectVal === "__custom__" ? "flex" : "none"}" data-key-custom-row>
+              <input name="key" placeholder="~/.ssh/id_ed25519" spellcheck="false" value="${esc(curKey)}">
+              <button type="button" class="btn" data-pick-key>${esc(t("ssh_browse"))}</button>
+            </span>
+            <div>${agentBadge}</div>
+          </label>
+          <div class="ssh-inline-test">
+            <button type="button" class="btn sm" data-test-ssh>${icon("check")} ${esc(t("ssh_test_btn"))}</button>
+            <div class="ssh-inline-result muted" data-ssh-test-out></div>
+          </div>
         </div>
         <div class="modal-footer">
           ${existing.id ? `<button type="button" class="btn danger" data-remove style="margin-right:auto">${icon("trash")}Remove</button>` : ""}
-          <button type="button" class="btn" data-dismiss>Cancel</button>
-          <button type="submit" class="btn primary">${existing.id ? "Save" : `${icon("plus")}Add & connect`}</button>
+          <button type="button" class="btn" data-dismiss>${esc(t("cancel"))}</button>
+          <button type="submit" class="btn primary">${existing.id ? esc(t("save")) : `${icon("plus")}${esc(t("srv_add_connect"))}`}</button>
         </div>
       </form>`, (root) => {
       const form = $("#server-form", root);
       const f = form.elements;
+      const hintEl = $("[data-auth-hint]", form);
+      const keySelect = $("[data-key-select]", form);
+      const customKeyRow = $("[data-key-custom-row]", form);
+      const keyField = $("[data-key-field]", form);
+      const testOut = $("[data-ssh-test-out]", form);
+
+      function syncAuthUI(mode) {
+        f.auth_mode.value = mode;
+        $$("[data-auth-val]", form).forEach((btn) => btn.classList.toggle("active", btn.dataset.authVal === mode));
+        const hints = { auto: t("ssh_auth_auto_hint"), key: t("ssh_auth_key_hint"), password: t("ssh_auth_password_hint") };
+        hintEl.textContent = hints[mode] || "";
+        keyField.style.display = mode === "password" ? "none" : "";
+      }
+
+      syncAuthUI(curAuth);
+
+      $$("[data-auth-val]", form).forEach((btn) => {
+        btn.addEventListener("click", () => syncAuthUI(btn.dataset.authVal));
+      });
+
+      $("[data-ssh-config-pick]", form)?.addEventListener("change", (e) => {
+        const picked = configHosts.find((h) => h.alias === e.target.value);
+        if (!picked) return;
+        f.host.value = picked.alias;
+        if (!existing.name && !f.name.dataset.touched) f.name.value = picked.alias;
+        f.port.value = picked.port || "";
+        f.user.value = picked.user || "";
+        if (picked.identityfile) {
+          const matched = discKeys.some((k) => k.path === picked.identityfile);
+          keySelect.value = matched ? picked.identityfile : "__custom__";
+          customKeyRow.style.display = matched ? "none" : "flex";
+          f.key.value = picked.identityfile;
+          syncAuthUI("key");
+        } else {
+          keySelect.value = "";
+          customKeyRow.style.display = "none";
+          f.key.value = "";
+          syncAuthUI("auto");
+        }
+      });
+
+      $$("[data-user-chip]", form).forEach((chip) => {
+        chip.addEventListener("click", () => { f.user.value = chip.dataset.userChip; });
+      });
+
+      keySelect.addEventListener("change", () => {
+        const val = keySelect.value;
+        if (val === "__custom__") {
+          customKeyRow.style.display = "flex";
+          f.key.focus();
+        } else {
+          customKeyRow.style.display = "none";
+          f.key.value = val;
+        }
+      });
+
       f.host.addEventListener("input", () => { if (!existing.name && !f.name.dataset.touched) f.name.value = f.host.value; });
       f.name.addEventListener("input", () => (f.name.dataset.touched = "1"));
       $("[data-dismiss]", form).addEventListener("click", closeModal);
       $("[data-pick-key]", form).addEventListener("click", async () => {
-        const path = await api("pick_file", { title: "Choose a private key", current: "~/.ssh" });
-        if (path) f.key.value = path;
+        const path = await api("pick_file", { title: t("ssh_key_label"), current: "~/.ssh" });
+        if (path) {
+          f.key.value = path;
+          keySelect.value = "__custom__";
+          customKeyRow.style.display = "flex";
+        }
+      });
+      $("[data-test-ssh]", form).addEventListener("click", async () => {
+        testOut.className = "ssh-inline-result muted";
+        testOut.innerHTML = `${icon("loader", "spin")} <span>${esc(t("ssh_testing"))}</span>`;
+        try {
+          const res = await LD.call("server_test", {
+            id: existing.id,
+            host: f.host.value,
+            port: f.port.value,
+            user: f.user.value,
+            key: f.key.value,
+            auth_mode: f.auth_mode.value,
+          });
+          testOut.className = "ssh-inline-result ok";
+          testOut.innerHTML = `${icon("check")} <span>OK (${res.ms}ms · ${esc(res.auth_mode || f.auth_mode.value)})</span>`;
+        } catch (err) {
+          testOut.className = "ssh-inline-result err";
+          testOut.innerHTML = `${icon("alert")} <span>${esc(err.message)}</span>`;
+        }
       });
       $("[data-remove]", form)?.addEventListener("click", async () => {
         closeModal();
@@ -760,7 +891,15 @@ const Servers = (() => {
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         try {
-          const saved = await LD.call("server_save", { id: existing.id, name: f.name.value, host: f.host.value, port: f.port.value, user: f.user.value, key: f.key.value });
+          const saved = await LD.call("server_save", {
+            id: existing.id,
+            name: f.name.value,
+            host: f.host.value,
+            port: f.port.value,
+            user: f.user.value,
+            key: f.key.value,
+            auth_mode: f.auth_mode.value,
+          });
           closeModal();
           await loadList();
           open(saved.id, S.tab);
@@ -1119,13 +1258,13 @@ async function loadServersCount() {
 {
   const base = Demo.handle;
   const demoServers = [
-    { id: "prod", name: "Production", host: "203.0.113.10", user: "forge", port: "", key: "", connected: true },
-    { id: "staging", name: "Staging", host: "staging", user: "", port: "2222", key: "", connected: false },
+    { id: "prod", name: "Production", host: "203.0.113.10", user: "forge", port: "", key: "", auth_mode: "key", connected: true },
+    { id: "staging", name: "Staging", host: "staging", user: "", port: "2222", key: "", auth_mode: "auto", connected: false },
   ];
   Demo.handle = function (id, method, params) {
     const ok = (data) => setTimeout(() => LD.resolve(id, { ok: true, data }), 160);
     switch (method) {
-      case "servers": return ok({ servers: demoServers, ssh_hosts: ["roayat", "do-box"] });
+      case "servers": return ok({ servers: demoServers, ssh_hosts: ["roayat", "do-box"], mux: true });
       case "server_info": return ok({
         hostname: "prod-01", os: "Ubuntu 24.04.1 LTS", kernel: "6.8.0-45-generic", uptime: "1893210", load: "0.42 0.37 0.30",
         cpus: "4", mem_total: "8264736768", mem_used: "5123637248", disk_total: "84321009664", disk_used: "71028514816",

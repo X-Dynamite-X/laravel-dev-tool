@@ -99,7 +99,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography python3-psycopg2 python3-cryptography
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography python3-psycopg2
         openssh-askpass
         zenity
       )

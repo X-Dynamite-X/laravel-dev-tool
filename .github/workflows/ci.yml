@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  checks:
+    name: Syntax, i18n & Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends php-cli openssl shellcheck
+          python3 -m pip install --upgrade pip ruff
+
+      - name: Run repository checks and test suite
+        run: ./scripts/check.sh
+
+      - name: Verify desktop entry and API wiring
+        run: |
+          python3 -c '
+          import re
+          from pathlib import Path
+          backend = Path("ui/backend.py").read_text(encoding="utf-8")
+          apis = sorted(set(re.findall(r"def api_([a-zA-Z0-9_]+)\(", backend)))
+          web_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in Path("ui/web").glob("*.js"))
+          unused = [a for a in apis if not re.search(rf"\b{re.escape(a)}\b", web_text)]
+          assert not unused, f"Unwired api_* methods in ui/web/: {unused}"
+          print(f"Verified all {len(apis)} backend API methods are wired.")
+          '
+
+      - name: Lint checks (advisory)
+        continue-on-error: true
+        run: |
+          ruff check ui/ tests/
+          shellcheck -S warning bin/laravel-dev core/*.sh

@@ -877,12 +877,16 @@ class DatabaseManager:
                 else:
                     spec["server"] = ""
                     spec["ssh_host"] = (p.get("ssh_host") or "").strip()
-                    ssh_port = str(p.get("ssh_port") or 22).strip()
-                    if ssh_port and not ssh_port.isdigit():
-                        raise DBError("SSH port must be a valid number")
-                    spec["ssh_port"] = ssh_port or "22"
+                    raw_ssh_port = p.get("ssh_port")
+                    ssh_port = str(raw_ssh_port if raw_ssh_port is not None else "").strip()
+                    if ssh_port and (not ssh_port.isdigit() or not 0 < int(ssh_port) < 65536):
+                        raise DBError("SSH port must be a valid number between 1 and 65535")
+                    spec["ssh_port"] = ssh_port
                     spec["ssh_user"] = (p.get("ssh_user") or "").strip()
-                    spec["ssh_auth"] = p.get("ssh_auth") or "password"
+                    ssh_auth = (p.get("ssh_auth") or "auto").strip().lower()
+                    if ssh_auth not in ("auto", "key", "password"):
+                        raise DBError("Invalid SSH authentication mode")
+                    spec["ssh_auth"] = ssh_auth
                     spec["ssh_key"] = os.path.expanduser((p.get("ssh_key") or "").strip())
 
                     ssh_pass = p.get("ssh_password")
@@ -945,8 +949,18 @@ class DatabaseManager:
         ssh_host = (p.get("ssh_host") or "").strip()
         if not ssh_host:
             raise DBError("Enter an SSH host or IP address")
-        ssh_pass = p.get("ssh_password") or ""
-        ssh_passphrase = p.get("ssh_passphrase") or ""
+        raw_ssh_port = p.get("ssh_port")
+        ssh_port = str(raw_ssh_port if raw_ssh_port is not None else "").strip()
+        if ssh_port and (not ssh_port.isdigit() or not 0 < int(ssh_port) < 65536):
+            raise DBError("SSH port must be a valid number between 1 and 65535")
+        ssh_pass = p.get("ssh_password")
+        if ssh_pass is None and p.get("id"):
+            ssh_pass = next((s.get("ssh_password", "") for s in self.saved() if s["id"] == p["id"]), "")
+        ssh_pass = ssh_pass or ""
+        ssh_passphrase = p.get("ssh_passphrase")
+        if ssh_passphrase is None and p.get("id"):
+            ssh_passphrase = next((s.get("ssh_passphrase", "") for s in self.saved() if s["id"] == p["id"]), "")
+        ssh_passphrase = ssh_passphrase or ""
         if self.vault and self.vault.is_enabled():
             for v in (ssh_pass, ssh_passphrase):
                 if v and self.vault.is_encrypted(v) and not self.vault.is_unlocked():
@@ -956,14 +970,20 @@ class DatabaseManager:
             if ssh_passphrase:
                 ssh_passphrase = self.vault.decrypt(ssh_passphrase)
 
+        ssh_auth = (p.get("ssh_auth") or "auto").strip().lower()
+        if ssh_auth not in ("auto", "key", "password"):
+            ssh_auth = "auto"
+
         server = {
             "id": "adhoc_test",
             "host": ssh_host,
-            "port": str(p.get("ssh_port") or 22).strip(),
+            "port": ssh_port,
             "user": (p.get("ssh_user") or "").strip(),
             "key": os.path.expanduser((p.get("ssh_key") or "").strip()),
+            "auth_mode": ssh_auth,
             "password": ssh_pass,
             "passphrase": ssh_passphrase,
+            "_adhoc": True,
         }
         return self.remote.test_connection(server)
 
@@ -1034,11 +1054,13 @@ class DatabaseManager:
                 "id": f"dbssh_{spec.get('id', 'adhoc')}",
                 "name": f"DB SSH ({spec['ssh_host']})",
                 "host": spec["ssh_host"],
-                "port": str(spec.get("ssh_port") or 22),
-                "user": spec.get("ssh_user") or "",
+                "port": str(spec.get("ssh_port") or "").strip(),
+                "user": (spec.get("ssh_user") or "").strip(),
                 "key": spec.get("ssh_key") or "",
+                "auth_mode": (spec.get("ssh_auth") or "auto").strip().lower(),
                 "password": spec.get("ssh_password") or "",
                 "passphrase": spec.get("ssh_passphrase") or "",
+                "_adhoc": True,
             }
             self.remote.register_adhoc(adhoc)
             server_id = adhoc["id"]
@@ -1244,10 +1266,21 @@ class DatabaseManager:
                 "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT "
                 "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = %s "
                 "ORDER BY TABLE_NAME, ORDINAL_POSITION", (database,))
+            mysql_uniq_idx = {}
+            for tname, iname, cname in s.all(
+                "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME "
+                "FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = %s AND NON_UNIQUE = 0 AND INDEX_NAME != 'PRIMARY'", (database,)):
+                mysql_uniq_idx.setdefault((tname, iname), []).append(cname)
+            uniq_by_table = {}
+            for (tname, _iname), icols in mysql_uniq_idx.items():
+                if len(icols) == 1:
+                    uniq_by_table.setdefault(tname, set()).add(icols[0])
             table_cols = {}
             for tname, cname, ctype, nullable, default, ckey, extra, comment in col_rows:
                 table_cols.setdefault(tname, []).append({
                     "name": cname, "type": ctype, "pk": ckey == "PRI",
+                    "unique": ckey == "UNI" or cname in uniq_by_table.get(tname, set()),
                     "nullable": nullable == "YES", "default": default,
                     "auto": "auto_increment" in (extra or ""), "comment": comment or ""
                 })
@@ -1291,6 +1324,20 @@ class DatabaseManager:
                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
                 WHERE n.nspname = %s AND i.indisprimary""", (schema,)):
                 pks_by_table.setdefault(tname, set()).add(attname)
+            pg_uniq_idx = {}
+            for tname, idxname, attname in s.all("""
+                SELECT c.relname, ic.relname, a.attname
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_class ic ON ic.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+                WHERE n.nspname = %s AND i.indisunique AND NOT i.indisprimary""", (schema,)):
+                pg_uniq_idx.setdefault((tname, idxname), []).append(attname)
+            pg_uniq_by_table = {}
+            for (tname, _idxname), icols in pg_uniq_idx.items():
+                if len(icols) == 1:
+                    pg_uniq_by_table.setdefault(tname, set()).add(icols[0])
             col_rows = s.all("""
                 SELECT c.table_name, c.column_name,
                        CASE WHEN c.data_type IN ('character varying', 'character') AND c.character_maximum_length IS NOT NULL
@@ -1304,6 +1351,7 @@ class DatabaseManager:
             for tname, col, kind, nullable, default in col_rows:
                 table_cols.setdefault(tname, []).append({
                     "name": col, "type": kind, "pk": col in pks_by_table.get(tname, set()),
+                    "unique": col in pg_uniq_by_table.get(tname, set()),
                     "nullable": nullable == "YES", "default": default,
                     "auto": bool(default and "nextval(" in default), "comment": ""
                 })
@@ -1331,10 +1379,17 @@ class DatabaseManager:
 
         else:
             for tname, in s.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+                uniq_cols = set()
+                for idx_row in s.all(f"PRAGMA index_list({s.q(tname)})"):
+                    idx_name, is_unique, origin = idx_row[1], idx_row[2], idx_row[3] if len(idx_row) > 3 else ""
+                    if is_unique and origin != "pk":
+                        idx_cols = [ir[2] for ir in s.all(f"PRAGMA index_info({s.q(idx_name)})") if ir[2]]
+                        if len(idx_cols) == 1:
+                            uniq_cols.add(idx_cols[0])
                 cols = []
                 for _cid, col, kind, notnull, default, pk in s.all(f"PRAGMA table_info({s.q(tname)})"):
                     cols.append({
-                        "name": col, "type": kind, "pk": bool(pk),
+                        "name": col, "type": kind, "pk": bool(pk), "unique": col in uniq_cols,
                         "nullable": not notnull, "default": default,
                         "auto": bool(pk) and (kind or "").upper() == "INTEGER",
                         "comment": ""

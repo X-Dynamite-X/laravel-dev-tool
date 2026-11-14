@@ -3,11 +3,11 @@ ui/team_config.py - Herd and Team configuration manager for laravel-dev-tool.
 Supports inspecting, applying, and exporting herd.yml / laravel-dev.yml.
 """
 
-import os
 import re
 import json
+import shutil
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import yaml
@@ -320,6 +320,54 @@ def generate_laravel_dev_yml(project_path: Path, fresh: bool = False, overrides:
 
     yml_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return yml_file
+
+
+def sanitize_env_example(project_path: Path, force: bool = False) -> Optional[Path]:
+    """Generate or refresh a sanitized .env.example from .env without leaking secrets."""
+    env_file = project_path / ".env"
+    example_file = project_path / ".env.example"
+    if not env_file.is_file():
+        return example_file if example_file.is_file() else None
+    if example_file.is_file() and not force:
+        return example_file
+
+    secret_key_re = re.compile(
+        r"(?:^APP_KEY$|_KEY$|_SECRET$|_SECRET_KEY$|_PASSWORD$|_PASS$|_TOKEN$|_DSN$|_SALT$|PRIVATE_KEY|PASSPHRASE|CREDENTIALS|ACCESS_KEY|AUTH_KEY|WEBHOOK)",
+        re.IGNORECASE,
+    )
+    safe_keep = {"APP_NAME", "APP_ENV", "APP_DEBUG", "LOG_CHANNEL", "QUEUE_CONNECTION", "CACHE_STORE"}
+    # user:password embedded in connection URLs (DATABASE_URL, REDIS_URL, ...).
+    url_creds_re = re.compile(r"(\w+://)[^/\s:@]*:[^@\s]*@")
+
+    out_lines: List[str] = []
+    for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or "=" not in raw:
+            out_lines.append(raw)
+            continue
+        key, _val = raw.split("=", 1)
+        clean_key = key.strip()
+        if clean_key not in safe_keep and secret_key_re.search(clean_key):
+            out_lines.append(f"{clean_key}=")
+        elif clean_key == "MAIL_USERNAME" or clean_key == "MAIL_PASSWORD":
+            out_lines.append(f"{clean_key}=")
+        elif url_creds_re.search(_val):
+            out_lines.append(f"{key}={url_creds_re.sub(lambda m: m.group(1), _val)}")
+        else:
+            out_lines.append(raw)
+
+    example_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return example_file
+
+
+def ensure_env_from_example(project_path: Path) -> bool:
+    """Copy .env.example to .env when initializing a project that has no .env yet."""
+    env_file = project_path / ".env"
+    example_file = project_path / ".env.example"
+    if not env_file.is_file() and example_file.is_file():
+        shutil.copyfile(example_file, env_file)
+        return True
+    return False
 
 
 def export_team_config(project_path: str, settings: Dict[str, Any], filename: str = "herd.yml") -> str:

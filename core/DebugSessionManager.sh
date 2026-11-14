@@ -154,7 +154,7 @@ debug_session_setup() {
     echo "Adding the debug hook to $conf..."
     backup="$(mktemp)"
     sudo_cmd cat "$conf" > "$backup"
-    sudo_cmd sed -i "s#^\\([[:space:]]*\\)fastcgi_pass unix:#\\1fastcgi_param PHP_VALUE \"auto_prepend_file=${prepend}\";\\n\\1fastcgi_pass unix:#" "$conf"
+    sudo_cmd sed -i "s#^\\([[:space:]]*\\)fastcgi_pass \\(.*\\)#\\1fastcgi_param PHP_VALUE \"auto_prepend_file=${prepend}\";\\n\\1fastcgi_pass \\2#" "$conf"
     if ! sudo_cmd nginx -t >/dev/null 2>&1; then
       echo "Error: nginx rejected the change, restoring the vhost."
       sudo_cmd tee "$conf" < "$backup" >/dev/null

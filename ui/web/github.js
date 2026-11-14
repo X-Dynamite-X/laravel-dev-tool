@@ -23,12 +23,14 @@ const GitHub = (() => {
     repos: [],
     reposFilter: "all", // all | public | private | forks
     reposSearch: "",
+    reposSort: "updated", // updated | stars | name
     selectedRepo: "", // e.g. "owner/repo"
     pulls: [],
     pullsFilter: "open", // open | closed | all
     issues: [],
     issuesFilter: "open", // open | closed
     actions: [],
+    workflows: [],
     sites: [],
     sitesGitStatus: {}, // siteName -> gitStatus
     errorObj: null,
@@ -43,14 +45,17 @@ const GitHub = (() => {
     loadingRepos: false,
     loadingSites: false,
     error: "",
+    unreadNotifs: 0,
   };
 
   const view = () => $("#view-github");
 
   async function init() {
+    window.GitHubExplorer?.setRenderCallback?.(render);
     await refreshStatus();
     if (S.status.configured) {
       loadRepos();
+      loadUnreadBadge();
     }
     window.addEventListener("langchange", () => {
       const root = view();
@@ -58,6 +63,31 @@ const GitHub = (() => {
         render();
       }
     });
+  }
+
+  async function loadUnreadBadge() {
+    try {
+      const res = await LD.call("gh_notifications", { all: false, per_page: 20 });
+      if (res && res.ok) {
+        S.unreadNotifs = (res.notifications || []).filter((n) => n.unread).length;
+        const root = view();
+        if (root && !root.hidden) render();
+      }
+    } catch (_) {}
+  }
+
+  function openRepoFromBrowser(repoFullName) {
+    if (!repoFullName) return;
+    if (window.App && typeof window.App.setView === "function") {
+      window.App.setView("github");
+    }
+    S.tab = "repos";
+    window.GitHubExplorer?.openRepo?.(repoFullName, "code");
+  }
+
+  function cloneFromBrowser(repoFullName) {
+    if (!repoFullName) return;
+    openCloneRepoModal(repoFullName);
   }
 
   async function show() {
@@ -189,12 +219,16 @@ const GitHub = (() => {
     S.actionsErrorObj = null;
     render();
     try {
-      const res = await LD.call("gh_actions", { owner, repo: name });
+      const [res, wfRes] = await Promise.all([
+        LD.call("gh_actions", { owner, repo: name }),
+        LD.call("gh_workflows", { owner, repo: name }).catch(() => null),
+      ]);
       if (res && res.ok) {
         S.actions = res.runs || [];
       } else {
         S.actionsErrorObj = res;
       }
+      S.workflows = wfRes?.ok ? (wfRes.workflows || []) : [];
     } catch (e) {
       S.actionsErrorObj = { error: e.message || String(e) };
     } finally {
@@ -325,9 +359,23 @@ const GitHub = (() => {
           <h1>${icon("git", "mr-2")}<span data-i18n="github">GitHub</span></h1>
           <p class="subtitle" data-i18n="gh_subtitle">Connect your GitHub Personal Access Token to manage repositories, PRs, CI workflows, and 1-click site publishing.</p>
         </div>
+        <div class="header-actions" style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn sm" id="gh-setup-live-web-btn">
+            ${icon("globe")}<span>${window.t ? window.t("gh_live_web_btn", "Open Live GitHub Web") : "Open Live GitHub Web"}</span>
+          </button>
+        </div>
       </header>
 
       <div class="view-body" style="max-width:760px;margin:24px auto;">
+        ${S.status.vault_locked ? `
+          <div class="card" style="padding:16px;margin-bottom:16px;border-inline-start:4px solid var(--accent);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <b>🔒 Credential Vault Locked (${esc(S.status.username || "Saved Account")})</b>
+              <p class="muted sm" style="margin:6px 0 0 0;">Unlock your Credential Vault to access your encrypted GitHub Personal Access Token.</p>
+            </div>
+            <button type="button" class="btn sm primary" id="gh-unlock-vault-btn">${icon("key")}<span>Unlock Vault</span></button>
+          </div>
+        ` : ""}
         ${S.errorObj ? renderErrorBanner(S.errorObj) : ""}
 
         <div class="card" style="padding:28px;">
@@ -374,6 +422,22 @@ const GitHub = (() => {
         </div>
       </div>
     `;
+
+    $("#gh-setup-live-web-btn")?.addEventListener("click", () => {
+      LD.call("gh_browser_open", { url: "https://github.com/login" });
+    });
+
+    $("#gh-unlock-vault-btn")?.addEventListener("click", async () => {
+      const pw = prompt("Enter Vault Master Password:");
+      if (!pw) return;
+      try {
+        await LD.call("vault_unlock", { password: pw });
+        toast("success", "Vault Unlocked");
+        await refresh();
+      } catch (err) {
+        toast("error", "Vault Unlock Failed", err.message);
+      }
+    });
 
     $("#gh-auth-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -423,106 +487,127 @@ const GitHub = (() => {
   }
 
   // ── Main Hub View ──────────────────────────────────────────────────────────
+  const ghStr = (k, fb) => (window.t ? window.t(k, fb) : fb);
+
   function renderHub(root) {
     const user = S.status.username || "GitHub User";
     const label = S.status.account_name || user;
     const avatar = S.status.avatar_url || "";
     const totalAccs = S.accounts.length || S.status.total_accounts || 1;
+    const langColors = window.GitHubExplorer?.LANG_COLORS || {};
 
     root.innerHTML = `
-      <header class="view-header" style="flex-wrap:wrap;gap:16px;">
-        <div style="display:flex;align-items:center;gap:14px;">
+      <header class="view-header gh-hub-header">
+        <div class="gh-identity">
           ${avatar ? `
-            <img src="${esc(avatar)}" alt="${esc(user)}" style="width:42px;height:42px;border-radius:50%;object-fit:cover;border:2px solid var(--accent);" />
+            <img src="${esc(avatar)}" alt="${esc(user)}" class="gh-avatar" />
           ` : `
-            <div style="width:42px;height:42px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:700;">
-              ${esc(user[0].toUpperCase())}
-            </div>
+            <div class="gh-avatar-fallback">${esc(user[0].toUpperCase())}</div>
           `}
-          <div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <h1 style="margin:0;font-size:20px;">${esc(user)}</h1>
-              ${label !== user ? `<span class="chip" style="font-size:12px;">${esc(label)}</span>` : ""}
+          <div class="gh-identity-meta">
+            <div class="gh-identity-row">
+              <h1>${esc(user)}</h1>
+              ${label !== user ? `<span class="chip sm">${esc(label)}</span>` : ""}
               ${S.status.rate_limit_remaining !== null ? `
-                <span class="chip muted" title="API Rate Limit Remaining" style="font-family:var(--mono);font-size:11px;">
-                  ${S.status.rate_limit_remaining}/${S.status.rate_limit_total || 5000} API calls
+                <span class="chip sm muted mono" title="${esc(ghStr("gh_rate_limit", "API Rate Limit Remaining"))}">
+                  ${S.status.rate_limit_remaining}/${S.status.rate_limit_total || 5000} API
                 </span>
               ` : ""}
             </div>
-            <p class="subtitle" style="margin-top:2px;">
-              ${S.status.email ? `<span class="muted">${esc(S.status.email)} · </span>` : ""}
-              <span class="muted">${totalAccs > 1 ? `${totalAccs} accounts linked` : "Connected"}</span>
+            <p class="subtitle">
+              ${S.status.email ? `<span>${esc(S.status.email)} · </span>` : ""}
+              <span>${totalAccs > 1 ? `${totalAccs} ${esc(ghStr("gh_accounts_linked", "accounts linked"))}` : esc(ghStr("gh_connected", "Connected"))}</span>
             </p>
           </div>
         </div>
 
-        <div class="header-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <!-- Account Switcher Dropdown (Fast 1-Click) -->
-          <div style="display:flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:4px 8px;">
-            <span style="font-size:11px;color:var(--muted);font-weight:600;display:inline-flex;align-items:center;gap:4px;">
-              ${icon("git")}<span>Account:</span>
-            </span>
-            <select id="gh-account-select" style="background:transparent;border:0;color:var(--text);font-size:12px;font-weight:600;cursor:pointer;outline:none;max-width:180px;">
+        <div class="gh-header-controls">
+          <form id="gh-topbar-search-form" class="gh-search-pill">
+            <span class="gh-search-ic">${icon("search")}</span>
+            <input type="text" id="gh-topbar-search-input" class="input sm" placeholder="${esc(ghStr("gh_search_placeholder", "Search GitHub…"))}" value="${esc(window.GitHubExplorer?.state?.searchQuery || "")}" />
+          </form>
+
+          <button type="button" class="btn sm ${S.unreadNotifs > 0 ? "primary" : "ghost"}" id="gh-notif-pill" title="${esc(ghStr("gh_tab_notifications", "Notifications"))}">
+            ${icon("mail")}
+            ${S.unreadNotifs > 0 ? `<span class="chip sm">${S.unreadNotifs}</span>` : ""}
+          </button>
+
+          <button type="button" class="btn sm" id="gh-live-web-btn" title="${esc(ghStr("gh_live_web_tip", "Open Full GitHub Website inside App"))}">
+            ${icon("globe")}<span>${esc(ghStr("gh_live_web_btn", "Live GitHub Web"))}</span>
+          </button>
+
+          <div class="gh-account-pill">
+            <span class="gh-account-pill-label">${icon("git")}</span>
+            <select id="gh-account-select" aria-label="GitHub Account">
               ${S.accounts.map((a) => `
                 <option value="${esc(a.account_id)}" ${a.is_active ? "selected" : ""}>
                   ${esc(a.account_name || a.username)} ${a.is_active ? "✔" : ""}
                 </option>
               `).join("")}
             </select>
+            <button type="button" class="btn xs ghost" id="btn-gh-add-account" title="${esc(ghStr("gh_add_account", "Add Another GitHub Account"))}">${icon("plus")}</button>
+            <button type="button" class="btn xs ghost" id="btn-gh-manage-accounts" title="${esc(ghStr("gh_manage_accounts", "Manage Accounts"))}">${icon("settings")}</button>
+            <button type="button" class="btn xs ghost danger" id="gh-disconnect-btn" title="${esc(ghStr("gh_disconnect", "Disconnect Account"))}">${icon("unlink")}</button>
           </div>
 
-          <button type="button" class="btn sm" id="btn-gh-add-account" title="Add Another GitHub Account">
-            ${icon("plus")}<span>Add Account</span>
+          <button type="button" class="btn sm primary" id="gh-new-repo-btn">
+            ${icon("plus")}<span>${esc(ghStr("gh_new_repo", "New Repo"))}</span>
           </button>
 
-          <button type="button" class="btn sm ghost" id="btn-gh-manage-accounts" title="Manage Accounts">
-            ${icon("settings")}
-          </button>
-
-          <button class="btn sm primary" id="gh-new-repo-btn" style="display:inline-flex;align-items:center;gap:6px;">
-            ${icon("plus")}<span>${window.t ? window.t("gh_new_repo", "New Repo") : "New Repo"}</span>
-          </button>
-
-          <button class="btn sm icon-btn ghost" id="gh-refresh-btn" title="Refresh">
+          <button type="button" class="btn sm icon-btn ghost" id="gh-refresh-btn" title="${esc(ghStr("refresh", "Refresh"))}">
             ${icon("refresh")}
-          </button>
-
-          <button class="btn sm icon-btn ghost" id="gh-disconnect-btn" title="Disconnect Account" style="color:var(--red);">
-            ${icon("unlink")}
           </button>
         </div>
       </header>
 
-      <!-- Sub-tabs Navigation -->
-      <div class="sub-nav" style="display:flex;gap:4px;border-bottom:1px solid var(--border);padding:0 20px;background:var(--surface);">
+      <div class="gh-sub-nav">
         <button class="tab-btn ${S.tab === "overview" ? "active" : ""}" data-tab="overview">
-          ${icon("globe")}<span>${window.t ? window.t("gh_tab_overview", "Overview") : "Overview"}</span>
+          ${icon("home")}<span>${esc(ghStr("gh_tab_overview", "Overview"))}</span>
         </button>
         <button class="tab-btn ${S.tab === "repos" ? "active" : ""}" data-tab="repos">
-          ${icon("folder")}<span>${window.t ? window.t("gh_tab_repos", "Repositories") : "Repositories"}</span>
-          <span class="chip sm" style="font-size:10px;margin-inline-start:4px;">${S.repos.length}</span>
+          ${icon("folder")}<span>${esc(ghStr("gh_tab_repos", "Repositories"))}</span>
+          <span class="chip sm">${S.repos.length}</span>
+        </button>
+        <button class="tab-btn ${S.tab === "notifications" ? "active" : ""}" data-tab="notifications">
+          ${icon("alert")}<span>${esc(ghStr("gh_tab_notifications", "Notifications"))}</span>
+          ${S.unreadNotifs > 0 ? `<span class="chip sm primary">${S.unreadNotifs}</span>` : ""}
         </button>
         <button class="tab-btn ${S.tab === "pulls" ? "active" : ""}" data-tab="pulls">
-          ${icon("branch")}<span>${window.t ? window.t("gh_tab_pulls", "Pull Requests") : "Pull Requests"}</span>
+          ${icon("branch")}<span>${esc(ghStr("gh_tab_pulls", "Pull Requests"))}</span>
         </button>
         <button class="tab-btn ${S.tab === "issues" ? "active" : ""}" data-tab="issues">
-          ${icon("alert")}<span>${window.t ? window.t("gh_tab_issues", "Issues") : "Issues"}</span>
+          ${icon("bug")}<span>${esc(ghStr("gh_tab_issues", "Issues"))}</span>
         </button>
         <button class="tab-btn ${S.tab === "actions" ? "active" : ""}" data-tab="actions">
-          ${icon("play")}<span>${window.t ? window.t("gh_tab_actions", "Actions & CI") : "Actions & CI"}</span>
+          ${icon("play")}<span>${esc(ghStr("gh_tab_actions", "Actions & CI"))}</span>
+        </button>
+        <button class="tab-btn ${S.tab === "gists" ? "active" : ""}" data-tab="gists">
+          ${icon("code")}<span>${esc(ghStr("gh_tab_gists", "Gists"))}</span>
+        </button>
+        <button class="tab-btn ${S.tab === "search" ? "active" : ""}" data-tab="search">
+          ${icon("search")}<span>${esc(ghStr("gh_tab_search", "Search"))}</span>
+        </button>
+        <button class="tab-btn ${S.tab === "profile" ? "active" : ""}" data-tab="profile">
+          ${icon("globe")}<span>${esc(ghStr("gh_tab_profile", "Profile & Orgs"))}</span>
         </button>
         <button class="tab-btn ${S.tab === "sites" ? "active" : ""}" data-tab="sites">
-          ${icon("rocket")}<span>${window.t ? window.t("gh_tab_sites", "Local Sites") : "Local Sites"}</span>
-          <span class="chip sm" style="font-size:10px;margin-inline-start:4px;">${(state.sites || []).length}</span>
+          ${icon("rocket")}<span>${esc(ghStr("gh_tab_sites", "Local Sites"))}</span>
+          <span class="chip sm">${(state.sites || []).length}</span>
         </button>
       </div>
 
-      <div class="view-body" style="padding:20px;">
+      <div class="view-body gh-hub-body">
         ${S.tab === "overview" ? renderOverviewTab() : ""}
-        ${S.tab === "repos" ? renderReposTab() : ""}
+        ${S.tab === "repos" ? (window.GitHubExplorer?.state?.activeRepo
+          ? window.GitHubExplorer.renderRepoWorkspace(S, { renderPullsTab, renderIssuesTab, renderActionsTab })
+          : renderReposTab(langColors)) : ""}
+        ${S.tab === "notifications" ? (window.GitHubExplorer ? window.GitHubExplorer.renderNotificationsTab() : "") : ""}
         ${S.tab === "pulls" ? renderPullsTab() : ""}
         ${S.tab === "issues" ? renderIssuesTab() : ""}
         ${S.tab === "actions" ? renderActionsTab() : ""}
+        ${S.tab === "gists" ? (window.GitHubExplorer ? window.GitHubExplorer.renderGistsTab() : "") : ""}
+        ${S.tab === "search" ? (window.GitHubExplorer ? window.GitHubExplorer.renderSearchTab() : "") : ""}
+        ${S.tab === "profile" ? (window.GitHubExplorer ? window.GitHubExplorer.renderProfileTab() : "") : ""}
         ${S.tab === "sites" ? renderSitesTab() : ""}
       </div>
     `;
@@ -540,154 +625,172 @@ const GitHub = (() => {
     const scopes = S.status.scopes || [];
 
     return `
-      <div style="display:flex;flex-direction:column;gap:20px;">
+      <div class="gh-stack">
         ${S.errorObj ? renderErrorBanner(S.errorObj) : ""}
 
-        <!-- Quick Stats Cards Grid -->
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:14px;">
-          <div class="card" style="padding:16px;">
-            <div class="muted sm">Total Repositories</div>
-            <div style="font-size:24px;font-weight:700;margin-top:4px;">${totalRepos}</div>
+        <div class="gh-stat-grid">
+          <div class="card gh-stat-card accent-neutral">
+            <span class="gh-stat-label">${icon("folder")} ${esc(ghStr("gh_total_repos", "Total Repositories"))}</span>
+            <b class="gh-stat-val">${totalRepos}</b>
           </div>
-          <div class="card" style="padding:16px;">
-            <div class="muted sm">Public Repos</div>
-            <div style="font-size:24px;font-weight:700;margin-top:4px;color:var(--green);">${publicRepos}</div>
+          <div class="card gh-stat-card accent-green">
+            <span class="gh-stat-label">${icon("globe")} ${esc(ghStr("gh_public_repos", "Public Repos"))}</span>
+            <b class="gh-stat-val" style="color:var(--green)">${publicRepos}</b>
           </div>
-          <div class="card" style="padding:16px;">
-            <div class="muted sm">Private Repos</div>
-            <div style="font-size:24px;font-weight:700;margin-top:4px;color:var(--accent);">${privateRepos}</div>
+          <div class="card gh-stat-card accent-primary">
+            <span class="gh-stat-label">${icon("lock")} ${esc(ghStr("gh_private_repos", "Private Repos"))}</span>
+            <b class="gh-stat-val" style="color:var(--accent)">${privateRepos}</b>
           </div>
-          <div class="card" style="padding:16px;">
-            <div class="muted sm">Forks</div>
-            <div style="font-size:24px;font-weight:700;margin-top:4px;">${forkRepos}</div>
+          <div class="card gh-stat-card accent-purple">
+            <span class="gh-stat-label">${icon("branch")} ${esc(ghStr("gh_forks", "Forks"))}</span>
+            <b class="gh-stat-val">${forkRepos}</b>
           </div>
-          <div class="card" style="padding:16px;">
-            <div class="muted sm">Total Stars</div>
-            <div style="font-size:24px;font-weight:700;margin-top:4px;color:var(--yellow, #eab308);">⭐ ${totalStars}</div>
-          </div>
-        </div>
-
-        <!-- Token Scopes Banner -->
-        <div class="card" style="padding:18px;">
-          <b style="display:block;margin-bottom:8px;font-size:14px;">Active Token Scopes:</b>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            ${scopes.length ? scopes.map((s) => `
-              <span class="chip" style="font-family:var(--mono);font-size:12px;background:rgba(59, 130, 246, 0.1);color:var(--accent);">
-                ${esc(s)}
-              </span>
-            `).join("") : `<span class="muted sm">No fine-grained or explicit scopes reported.</span>`}
+          <div class="card gh-stat-card accent-gold">
+            <span class="gh-stat-label">${icon("sparkles")} ${esc(ghStr("gh_total_stars", "Total Stars"))}</span>
+            <b class="gh-stat-val" style="color:var(--yellow, #eab308)">${totalStars}</b>
           </div>
         </div>
 
-        <!-- Quick Launch Actions -->
-        <div class="card" style="padding:20px;">
-          <h3 style="margin:0 0 14px 0;font-size:16px;">Quick Actions</h3>
-          <div style="display:flex;flex-wrap:wrap;gap:10px;">
-            <button class="btn sm" id="ov-new-repo">
-              ${icon("plus")}<span>Create Repository</span>
-            </button>
-            <button class="btn sm ghost" id="ov-publish-site">
-              ${icon("rocket")}<span>Publish Local Site to GitHub</span>
-            </button>
-            <button class="btn sm ghost" id="ov-switch-account">
-              ${icon("settings")}<span>Manage Accounts (${S.accounts.length})</span>
-            </button>
-            <a href="https://github.com/${esc(S.status.username || "")}" target="_blank" rel="noopener noreferrer" class="btn sm ghost">
-              ${icon("browser")}<span>View GitHub Profile</span>
-            </a>
+        <div class="grid-2">
+          <div class="card gh-panel">
+            <h3>${icon("rocket")} ${esc(ghStr("gh_quick_actions", "Quick Actions"))}</h3>
+            <div class="gh-quick-actions">
+              <button type="button" class="btn sm primary" id="ov-new-repo">
+                ${icon("plus")}<span>${esc(ghStr("gh_create_repo", "Create Repository"))}</span>
+              </button>
+              <button type="button" class="btn sm" id="ov-publish-site">
+                ${icon("upload")}<span>${esc(ghStr("gh_publish_site", "Publish Local Site"))}</span>
+              </button>
+              <button type="button" class="btn sm ghost" id="ov-switch-account">
+                ${icon("settings")}<span>${esc(ghStr("gh_manage_accounts", "Manage Accounts"))} (${S.accounts.length})</span>
+              </button>
+              <button type="button" class="btn sm ghost" id="ov-open-web">
+                ${icon("globe")}<span>${esc(ghStr("gh_live_web_btn", "Live GitHub Web"))}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card gh-panel">
+            <h3>${icon("key")} ${esc(ghStr("gh_token_scopes", "Active Token Scopes"))}</h3>
+            <div class="gh-scopes-list">
+              ${scopes.length ? scopes.map((s) => `
+                <span class="chip sm gh-scope-chip">${esc(s)}</span>
+              `).join("") : `<span class="muted sm">${esc(ghStr("gh_no_scopes", "Fine-grained token or no explicit OAuth scopes reported."))}</span>`}
+            </div>
           </div>
         </div>
+
+        ${window.GitHubExplorer ? window.GitHubExplorer.renderFeedSection(S.status.username || "") : ""}
       </div>
     `;
   }
 
   // ── Tab 2: Repositories ────────────────────────────────────────────────────
-  function renderReposTab() {
-    let list = S.repos;
+  function renderReposTab(langColors = {}) {
+    let list = [...S.repos];
     if (S.reposFilter === "public") list = list.filter((r) => !r.private);
     if (S.reposFilter === "private") list = list.filter((r) => r.private);
     if (S.reposFilter === "forks") list = list.filter((r) => r.fork);
 
     if (S.reposSearch) {
       const q = S.reposSearch.toLowerCase();
-      list = list.filter((r) => r.name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q));
+      list = list.filter((r) => r.name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q) || (r.language || "").toLowerCase().includes(q));
+    }
+
+    if (S.reposSort === "stars") {
+      list.sort((a, b) => (b.stargazers_count || 0) - (a.stargazers_count || 0));
+    } else if (S.reposSort === "name") {
+      list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    } else {
+      list.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
     }
 
     return `
-      <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="gh-stack">
         ${S.reposErrorObj ? renderErrorBanner(S.reposErrorObj, "repos-retry-btn") : ""}
 
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-          <!-- Filter buttons -->
-          <div style="display:flex;gap:4px;">
-            <button class="btn sm ${S.reposFilter === "all" ? "primary" : "ghost"}" data-repofilter="all">All (${S.repos.length})</button>
-            <button class="btn sm ${S.reposFilter === "public" ? "primary" : "ghost"}" data-repofilter="public">Public</button>
-            <button class="btn sm ${S.reposFilter === "private" ? "primary" : "ghost"}" data-repofilter="private">Private</button>
-            <button class="btn sm ${S.reposFilter === "forks" ? "primary" : "ghost"}" data-repofilter="forks">Forks</button>
+        <div class="gh-repos-toolbar card">
+          <div class="gh-filter-pills">
+            <button type="button" class="btn sm ${S.reposFilter === "all" ? "primary" : "ghost"}" data-repofilter="all">${esc(ghStr("gh_all_repos", "All"))} (${S.repos.length})</button>
+            <button type="button" class="btn sm ${S.reposFilter === "public" ? "primary" : "ghost"}" data-repofilter="public">${esc(ghStr("gh_public", "Public"))}</button>
+            <button type="button" class="btn sm ${S.reposFilter === "private" ? "primary" : "ghost"}" data-repofilter="private">${esc(ghStr("gh_private", "Private"))}</button>
+            <button type="button" class="btn sm ${S.reposFilter === "forks" ? "primary" : "ghost"}" data-repofilter="forks">${esc(ghStr("gh_forks", "Forks"))}</button>
           </div>
 
-          <!-- Search & Create -->
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input type="text" id="repos-search-input" class="input sm" placeholder="Search repos..." value="${esc(S.reposSearch)}" style="width:200px;" />
-            <button class="btn sm primary" id="tab-new-repo-btn">
-              ${icon("plus")}<span>New Repo</span>
+          <div class="gh-repos-controls">
+            <select id="repos-sort-select" class="input sm">
+              <option value="updated" ${S.reposSort === "updated" ? "selected" : ""}>${esc(ghStr("gh_sort_updated", "Recently Updated"))}</option>
+              <option value="stars" ${S.reposSort === "stars" ? "selected" : ""}>${esc(ghStr("gh_sort_stars", "Most Stars"))}</option>
+              <option value="name" ${S.reposSort === "name" ? "selected" : ""}>${esc(ghStr("gh_sort_name", "Name (A–Z)"))}</option>
+            </select>
+            <input type="text" id="repos-search-input" class="input sm" placeholder="${esc(ghStr("gh_search_repos", "Filter repos or language…"))}" value="${esc(S.reposSearch)}" />
+            <button type="button" class="btn sm primary" id="tab-new-repo-btn">
+              ${icon("plus")}<span>${esc(ghStr("gh_new_repo", "New Repo"))}</span>
             </button>
           </div>
         </div>
 
-        <!-- Repositories Grid -->
         ${S.loadingRepos ? `
-          <div class="card" style="padding:32px;text-align:center;">
+          <div class="card gh-empty-card">
             <div class="muted">${icon("refresh", "spin")} Loading repositories…</div>
           </div>
         ` : list.length === 0 ? `
-          <div class="card" style="padding:32px;text-align:center;">
+          <div class="card gh-empty-card">
             <div class="muted" style="margin-bottom:12px;">No repositories match the current filter.</div>
-            <button class="btn sm primary" id="empty-new-repo-btn">${icon("plus")}<span>Create Repository</span></button>
+            <button type="button" class="btn sm primary" id="empty-new-repo-btn">${icon("plus")}<span>${esc(ghStr("gh_create_repo", "Create Repository"))}</span></button>
           </div>
         ` : `
-          <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(320px, 1fr));gap:14px;">
-            ${list.map((r) => `
-              <div class="card" style="padding:16px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
-                <div>
-                  <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
-                    <a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer" style="font-weight:600;font-size:15px;color:var(--text);text-decoration:none;word-break:break-word;">
-                      ${esc(r.name)}
-                    </a>
-                    <span class="chip sm" style="font-size:11px;${r.private ? "background:rgba(239,68,68,0.1);color:var(--red);" : ""}">
-                      ${r.private ? "Private" : "Public"}
-                    </span>
+          <div class="gh-repo-grid">
+            ${list.map((r) => {
+              const langColor = langColors[r.language] || "var(--accent)";
+              return `
+                <div class="card gh-repo-card">
+                  <div class="gh-repo-card-top">
+                    <div class="gh-repo-card-head">
+                      <a href="#" class="btn-open-repo-ws gh-repo-title" data-repo="${esc(r.full_name)}">
+                        ${icon(r.private ? "lock" : "folder")}<span>${esc(r.name)}</span>
+                      </a>
+                      <span class="chip sm ${r.private ? "gh-vis-private" : "gh-vis-public"}">
+                        ${r.private ? esc(ghStr("gh_private", "Private")) : esc(ghStr("gh_public", "Public"))}
+                      </span>
+                    </div>
+                    <p class="gh-repo-desc muted sm">
+                      ${esc(r.description || "No description provided.")}
+                    </p>
                   </div>
-                  <p class="muted sm" style="margin:6px 0 10px 0;line-height:1.4;min-height:36px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
-                    ${esc(r.description || "No description provided.")}
-                  </p>
-                  <div style="display:flex;align-items:center;gap:12px;font-size:12px;" class="muted">
-                    ${r.language ? `<span>● ${esc(r.language)}</span>` : ""}
-                    <span>⭐ ${r.stargazers_count || 0}</span>
-                    <span>🍴 ${r.forks_count || 0}</span>
-                    <span style="margin-inline-start:auto;">${(r.updated_at || "").slice(0, 10)}</span>
-                  </div>
-                </div>
 
-                <div style="display:flex;gap:6px;border-top:1px solid var(--border);padding-top:10px;flex-wrap:wrap;">
-                  <button class="btn xs ghost btn-clone-repo" data-repo="${esc(r.full_name)}" title="Clone to Sites folder">
-                    ${icon("download")}<span>Clone</span>
-                  </button>
-                  <button class="btn xs ghost btn-view-pulls" data-repo="${esc(r.full_name)}" title="View PRs">
-                    ${icon("branch")}<span>PRs</span>
-                  </button>
-                  <button class="btn xs ghost btn-view-issues" data-repo="${esc(r.full_name)}" title="View Issues">
-                    ${icon("alert")}<span>Issues</span>
-                  </button>
-                  <a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer" class="btn xs ghost" style="margin-inline-start:auto;" title="Open on GitHub">
-                    ${icon("browser")}
-                  </a>
-                  <button class="btn xs ghost btn-delete-repo" data-repo="${esc(r.full_name)}" title="Delete Repository" style="color:var(--red);">
-                    ${icon("trash")}
-                  </button>
+                  <div>
+                    <div class="gh-repo-meta muted">
+                      ${r.language ? `<span class="gh-lang-pill"><i class="gh-lang-dot" style="background:${langColor}"></i>${esc(r.language)}</span>` : ""}
+                      <span>★ ${r.stargazers_count || 0}</span>
+                      <span>🍴 ${r.forks_count || 0}</span>
+                      <span class="gh-repo-updated">${(r.updated_at || "").slice(0, 10)}</span>
+                    </div>
+
+                    <div class="gh-repo-actions">
+                      <button type="button" class="btn xs primary btn-open-repo-ws" data-repo="${esc(r.full_name)}">
+                        ${icon("code")}<span>${esc(ghStr("gh_explore", "Explore"))}</span>
+                      </button>
+                      <button type="button" class="btn xs ghost btn-clone-repo" data-repo="${esc(r.full_name)}">
+                        ${icon("download")}<span>${esc(ghStr("gh_clone", "Clone"))}</span>
+                      </button>
+                      <button type="button" class="btn xs ghost btn-view-pulls" data-repo="${esc(r.full_name)}">
+                        ${icon("branch")}<span>PRs</span>
+                      </button>
+                      <button type="button" class="btn xs ghost btn-view-issues" data-repo="${esc(r.full_name)}">
+                        ${icon("bug")}<span>Issues</span>
+                      </button>
+                      <a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer" class="btn xs ghost gh-repo-ext" title="Open on GitHub">
+                        ${icon("browser")}
+                      </a>
+                      <button type="button" class="btn xs ghost danger btn-delete-repo" data-repo="${esc(r.full_name)}" title="Delete Repository">
+                        ${icon("trash")}
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            `).join("")}
+              `;
+            }).join("")}
           </div>
         `}
       </div>
@@ -742,7 +845,7 @@ const GitHub = (() => {
                     #${p.number}
                   </span>
                   <div>
-                    <a href="${esc(p.html_url)}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text);text-decoration:none;">
+                    <a href="#" class="btn-open-pr-ws" data-repo="${esc(S.selectedRepo)}" data-pr="${p.number}" style="font-weight:600;color:var(--text);text-decoration:none;">
                       ${esc(p.title)}
                     </a>
                     <div class="muted sm" style="margin-top:2px;font-size:12px;">
@@ -752,6 +855,7 @@ const GitHub = (() => {
                 </div>
 
                 <div style="display:flex;gap:8px;align-items:center;">
+                  <button class="btn xs ghost btn-open-pr-ws" data-repo="${esc(S.selectedRepo)}" data-pr="${p.number}">Inspect</button>
                   ${p.state === "open" ? `
                     <button class="btn xs primary btn-merge-pr" data-repo="${esc(S.selectedRepo)}" data-pr="${p.number}">
                       ${icon("check")}<span>Merge</span>
@@ -821,7 +925,7 @@ const GitHub = (() => {
                     #${i.number}
                   </span>
                   <div>
-                    <a href="${esc(i.html_url)}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text);text-decoration:none;">
+                    <a href="#" class="btn-open-issue-ws" data-repo="${esc(S.selectedRepo)}" data-issue="${i.number}" style="font-weight:600;color:var(--text);text-decoration:none;">
                       ${esc(i.title)}
                     </a>
                     <div class="muted sm" style="margin-top:2px;font-size:12px;display:flex;align-items:center;gap:8px;">
@@ -832,6 +936,7 @@ const GitHub = (() => {
                 </div>
 
                 <div style="display:flex;gap:8px;align-items:center;">
+                  <button class="btn xs ghost btn-open-issue-ws" data-repo="${esc(S.selectedRepo)}" data-issue="${i.number}">Thread</button>
                   ${i.state === "open" ? `
                     <button class="btn xs ghost btn-close-issue" data-repo="${esc(S.selectedRepo)}" data-issue="${i.number}">
                       ${icon("check")}<span>Close</span>
@@ -877,6 +982,13 @@ const GitHub = (() => {
           </button>
         </div>
 
+        ${S.workflows.length ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <span class="muted sm">Workflows:</span>
+            ${S.workflows.map((wf) => `<span class="chip sm" title="${esc(wf.path)}">${esc(wf.name)} <small class="muted">(${esc(wf.state)})</small></span>`).join("")}
+          </div>
+        ` : ""}
+
         <!-- Workflow Runs List -->
         ${S.loadingActions ? `
           <div class="card" style="padding:32px;text-align:center;">
@@ -898,7 +1010,7 @@ const GitHub = (() => {
                   <div style="display:flex;align-items:center;gap:12px;">
                     <div style="width:10px;height:10px;border-radius:50%;background:${color};"></div>
                     <div>
-                      <div style="font-weight:600;">${esc(r.name)}</div>
+                      <a href="#" class="btn-open-run-ws" data-repo="${esc(S.selectedRepo)}" data-run="${r.id}" style="font-weight:600;color:var(--text);text-decoration:none;">${esc(r.name)}</a>
                       <div class="muted sm" style="margin-top:2px;font-size:12px;">
                         commit on <code>${esc(r.head_branch || "main")}</code> · event: <code>${esc(r.event || "push")}</code> · ${(r.created_at || "").replace("T", " ").slice(0, 19)}
                       </div>
@@ -907,6 +1019,7 @@ const GitHub = (() => {
 
                   <div style="display:flex;gap:8px;align-items:center;">
                     <span class="chip sm" style="color:${color};text-transform:capitalize;">${esc(conclusion)}</span>
+                    <button class="btn xs ghost btn-open-run-ws" data-repo="${esc(S.selectedRepo)}" data-run="${r.id}">Jobs &amp; Logs</button>
                     <a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer" class="btn xs ghost">
                       ${icon("browser")}<span>View Run</span>
                     </a>
@@ -1009,16 +1122,51 @@ const GitHub = (() => {
 
   // ── Event Bindings ─────────────────────────────────────────────────────────
   function bindHubEvents(root) {
-    // 1. Tab switching
-    $$(".tab-btn", root).forEach((btn) => {
+    // 1. Tab switching (global hub nav only — excludes nested repo workspace tabs)
+    $$(".sub-nav > .tab-btn[data-tab]", root).forEach((btn) => {
       btn.addEventListener("click", () => {
         S.tab = btn.dataset.tab;
+        if (S.tab === "repos" && window.GitHubExplorer?.state?.activeRepo) {
+          window.GitHubExplorer.state.activeRepo = "";
+        }
         render();
         if (S.tab === "pulls") loadPulls();
         else if (S.tab === "issues") loadIssues();
         else if (S.tab === "actions") loadActions();
         else if (S.tab === "sites") loadSitesGitStatus();
+        else if (S.tab === "notifications") window.GitHubExplorer?.loadNotifications?.();
+        else if (S.tab === "gists") window.GitHubExplorer?.loadGists?.();
+        else if (S.tab === "profile") window.GitHubExplorer?.loadProfileAndOrgs?.();
       });
+    });
+
+    $("#gh-topbar-search-form", root)?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const q = $("#gh-topbar-search-input", root)?.value.trim();
+      if (!q) return;
+      S.tab = "search";
+      render();
+      window.GitHubExplorer?.runGlobalSearch?.(q, window.GitHubExplorer?.state?.searchKind || "repositories");
+    });
+
+    $("#gh-notif-pill", root)?.addEventListener("click", () => {
+      S.tab = "notifications";
+      render();
+      window.GitHubExplorer?.loadNotifications?.();
+    });
+
+    $("#gh-live-web-btn", root)?.addEventListener("click", async () => {
+      const targetRepo = window.GitHubExplorer?.state?.activeRepo || S.selectedRepo;
+      const url = targetRepo ? `https://github.com/${targetRepo}` : "https://github.com";
+      const st = await LD.call("gh_browser_status").catch(() => null);
+      if (st?.active) {
+        await LD.call("gh_browser_nav", { action: "goto", url });
+      }
+      await LD.call("gh_browser_open", { url });
+    });
+
+    $("#ov-open-web", root)?.addEventListener("click", () => {
+      LD.call("gh_browser_open", { url: S.status.username ? `https://github.com/${S.status.username}` : "https://github.com" });
     });
 
     // 2. Account Switcher Dropdown (in header)
@@ -1057,12 +1205,23 @@ const GitHub = (() => {
     });
 
     $("#gh-disconnect-btn", root)?.addEventListener("click", async () => {
-      if (!confirm("Are you sure you want to disconnect your active GitHub account?")) return;
+      const ok = await confirmModal({
+        title: ghStr("gh_disconnect", "Disconnect GitHub Account?"),
+        message: "Remove the active GitHub token from local storage?",
+        confirm: ghStr("gh_disconnect", "Disconnect"),
+        danger: true,
+      });
+      if (!ok) return;
       await LD.call("gh_disconnect");
       S.status = { configured: false };
       S.repos = [];
       render();
       toast("info", "GitHub Account Disconnected");
+    });
+
+    $("#repos-sort-select", root)?.addEventListener("change", (e) => {
+      S.reposSort = e.target.value || "updated";
+      render();
     });
 
     // 7. Repos Filters & Search
@@ -1196,6 +1355,57 @@ const GitHub = (() => {
     $("#issues-retry-btn", root)?.addEventListener("click", () => loadIssues());
     $("#actions-retry-btn", root)?.addEventListener("click", () => loadActions());
     $("#sites-retry-btn", root)?.addEventListener("click", () => loadSitesGitStatus());
+
+    // 14. Workspace & Explorer Drill-Down Bindings
+    $$(".btn-open-repo-ws", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        const repoFull = btn.dataset.repo;
+        if (!repoFull) return;
+        S.selectedRepo = repoFull;
+        S.tab = "repos";
+        window.GitHubExplorer?.openRepo?.(repoFull, "code");
+      });
+    });
+
+    $$(".btn-open-pr-ws", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        S.tab = "repos";
+        window.GitHubExplorer?.openPullDetail?.(btn.dataset.repo, btn.dataset.pr);
+      });
+    });
+
+    $$(".btn-open-issue-ws", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        S.tab = "repos";
+        window.GitHubExplorer?.openIssueDetail?.(btn.dataset.repo, btn.dataset.issue);
+      });
+    });
+
+    $$(".btn-open-run-ws", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        S.tab = "repos";
+        window.GitHubExplorer?.openRunDetail?.(btn.dataset.repo, btn.dataset.run);
+      });
+    });
+
+    window.GitHubExplorer?.bindEvents?.(root, {
+      openCloneModal: openCloneRepoModal,
+      openMergePRModal: openMergePRModal,
+      switchToRepoWorkspace: (repoFull, customFn) => {
+        if (!repoFull) return;
+        S.selectedRepo = repoFull;
+        S.tab = "repos";
+        if (typeof customFn === "function") {
+          customFn();
+        } else {
+          window.GitHubExplorer?.openRepo?.(repoFull, "code");
+        }
+      },
+    });
   }
 
   // ── Modals (Using Native app.js openModal on #modal-root) ───────────────────
@@ -2106,6 +2316,8 @@ const GitHub = (() => {
     init,
     show,
     refreshStatus,
+    openRepoFromBrowser,
+    cloneFromBrowser,
   };
 })();
 
