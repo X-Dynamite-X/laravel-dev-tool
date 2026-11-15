@@ -2908,28 +2908,40 @@ def _find_sqlite_file(site_path: Path) -> Path | None:
     return None
 
 
-def get_deploy_target(config_dir: Path, site_name: str) -> dict:
-    """Retrieve saved remote deploy target for a local site."""
+def _read_deployments_data(config_dir: Path) -> dict:
     targets_file = config_dir / "deployments.json"
     if targets_file.is_file():
         try:
             data = json.loads(targets_file.read_text(encoding="utf-8"))
-            return data.get(site_name) or {}
+            return data if isinstance(data, dict) else {}
         except Exception:
-            pass
+            return {}
     return {}
 
 
-def save_deploy_target(config_dir: Path, site_name: str, server_id: str, remote_path: str, branch: str = "main", server_php: str = "") -> dict:
-    """Persist remote deploy target for a local site, preserving deployment history."""
+def _write_deployments_data(config_dir: Path, data: dict) -> None:
     targets_file = config_dir / "deployments.json"
-    data = {}
-    if targets_file.is_file():
-        try:
-            data = json.loads(targets_file.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    targets_file.parent.mkdir(parents=True, exist_ok=True)
+    targets_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
+
+def get_deploy_target(config_dir: Path, site_name: str) -> dict:
+    """Retrieve saved remote deploy target for a local site."""
+    data = _read_deployments_data(config_dir)
+    return data.get(site_name) or {}
+
+
+def save_deploy_target(
+    config_dir: Path,
+    site_name: str,
+    server_id: str,
+    remote_path: str,
+    branch: str = "main",
+    server_php: str = "",
+    **extra,
+) -> dict:
+    """Persist remote deploy target and optional recipe metadata for a site."""
+    data = _read_deployments_data(config_dir)
     existing = data.get(site_name) or {}
     entry = {
         **existing,
@@ -2939,21 +2951,107 @@ def save_deploy_target(config_dir: Path, site_name: str, server_id: str, remote_
         "server_php": (server_php or "").strip(),
         "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    allowed_extra = (
+        "stack",
+        "framework",
+        "deploy_layout",
+        "source_mode",
+        "local_path",
+        "domain",
+        "port",
+        "github_repo",
+        "recipe",
+    )
+    for key in allowed_extra:
+        if key in extra and extra[key] is not None:
+            if key == "recipe" and isinstance(extra[key], dict):
+                entry["recipe"] = {**(existing.get("recipe") or {}), **extra[key]}
+            else:
+                entry[key] = extra[key]
+
     data[site_name] = entry
-    targets_file.parent.mkdir(parents=True, exist_ok=True)
-    targets_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_deployments_data(config_dir, data)
     return entry
+
+
+def get_deploy_recipe_by_remote(config_dir: Path, server_id: str, remote_path: str) -> dict:
+    """Look up deploy recipe by remote server ID + remote directory path."""
+    data = _read_deployments_data(config_dir)
+    clean_path = (remote_path or "").strip().rstrip("/") or "/"
+    remote_key = f"remote:{server_id}:{clean_path}"
+    if isinstance(data.get(remote_key), dict):
+        return data[remote_key]
+    for key, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        if (entry.get("server") or "").strip() == (server_id or "").strip() and (
+            (entry.get("path") or "").strip().rstrip("/") == clean_path
+        ):
+            return entry
+    return {}
+
+
+def save_deploy_recipe_for_remote(
+    config_dir: Path,
+    server_id: str,
+    remote_path: str,
+    payload: dict,
+) -> dict:
+    """Persist universal deploy recipe indexed by remote server + path (and local site_name if provided)."""
+    clean_path = (remote_path or "").strip().rstrip("/") or "/"
+    remote_key = f"remote:{server_id}:{clean_path}"
+    saved = save_deploy_target(
+        config_dir,
+        remote_key,
+        server_id,
+        clean_path,
+        branch=payload.get("branch") or "main",
+        server_php=payload.get("server_php") or payload.get("php") or "",
+        stack=payload.get("stack"),
+        framework=payload.get("framework"),
+        deploy_layout=payload.get("deploy_layout"),
+        source_mode=payload.get("source_mode"),
+        local_path=payload.get("local_path"),
+        domain=payload.get("domain"),
+        port=payload.get("port"),
+        github_repo=payload.get("github_repo"),
+        recipe=payload.get("recipe"),
+    )
+    site_name = (payload.get("site_name") or "").strip()
+    if site_name and site_name != remote_key:
+        save_deploy_target(
+            config_dir,
+            site_name,
+            server_id,
+            clean_path,
+            branch=payload.get("branch") or "main",
+            server_php=payload.get("server_php") or payload.get("php") or "",
+            stack=payload.get("stack"),
+            framework=payload.get("framework"),
+            deploy_layout=payload.get("deploy_layout"),
+            source_mode=payload.get("source_mode"),
+            local_path=payload.get("local_path"),
+            domain=payload.get("domain"),
+            port=payload.get("port"),
+            github_repo=payload.get("github_repo"),
+            recipe=payload.get("recipe"),
+        )
+    return saved
+
+
+def save_local_deploy_recipe_file(project_path: str | Path, recipe_data: dict) -> Path:
+    """Write .laravel-dev-deploy.json inside a local project repository."""
+    p = Path(project_path)
+    if not p.is_dir():
+        raise FileNotFoundError(f"Project directory not found: {project_path}")
+    out = p / ".laravel-dev-deploy.json"
+    out.write_text(json.dumps(recipe_data, indent=2), encoding="utf-8")
+    return out
 
 
 def record_deploy_history(config_dir: Path, site_name: str, action: str, server_id: str, status: str, message: str = "") -> dict:
     """Record a deploy or rollback run in deployments.json."""
-    targets_file = config_dir / "deployments.json"
-    data = {}
-    if targets_file.is_file():
-        try:
-            data = json.loads(targets_file.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_deployments_data(config_dir)
 
     site_entry = data.setdefault(site_name, {})
     history = site_entry.setdefault("history", [])
@@ -2967,9 +3065,356 @@ def record_deploy_history(config_dir: Path, site_name: str, action: str, server_
     }
     history.insert(0, record)
     site_entry["history"] = history[:30]
-    targets_file.parent.mkdir(parents=True, exist_ok=True)
-    targets_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_deployments_data(config_dir, data)
     return record
+
+
+def inspect_project_stack(project_path: str | Path) -> dict:
+    """Detect project stack, package manager, default deploy commands, and .laravel-dev-deploy.json."""
+    p = Path(project_path).expanduser()
+    if not p.is_dir():
+        raise FileNotFoundError(f"Project directory not found: {project_path}")
+
+    has_compose = any((p / f).is_file() for f in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"))
+    has_dockerfile = (p / "Dockerfile").is_file()
+    has_docker = has_compose or has_dockerfile
+    has_env = (p / ".env").is_file()
+    has_env_example = any((p / f).is_file() for f in (".env.example", ".env.sample", ".env.dist"))
+
+    pkg = {}
+    scripts = {}
+    if (p / "package.json").is_file():
+        try:
+            pkg = json.loads((p / "package.json").read_text(encoding="utf-8"))
+            scripts = {k: v for k, v in (pkg.get("scripts") or {}).items() if isinstance(v, str)}
+        except (OSError, ValueError):
+            pkg = {}
+
+    if (p / "pnpm-lock.yaml").exists():
+        js_pm = "pnpm"
+        js_install = "pnpm install --frozen-lockfile || pnpm install"
+    elif (p / "yarn.lock").exists():
+        js_pm = "yarn"
+        js_install = "yarn install --frozen-lockfile || yarn install"
+    elif (p / "bun.lockb").exists() or (p / "bun.lock").exists():
+        js_pm = "bun"
+        js_install = "bun install"
+    else:
+        js_pm = "npm"
+        js_install = "if [ -f package-lock.json ]; then npm ci; else npm install; fi"
+
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+
+    stack = "static"
+    framework = "html"
+    package_manager = js_pm if pkg else "none"
+    port = 80
+    public_dir = "."
+    install_cmd = ""
+    build_cmd = ""
+    local_build_cmd = ""
+    start_cmd = ""
+    health_path = "/"
+    shared_paths: list[str] = []
+    artifact_dirs: list[str] = []
+
+    if (p / "artisan").is_file():
+        stack = "laravel"
+        framework = "laravel"
+        package_manager = "composer"
+        port = 80
+        public_dir = "public"
+        install_cmd = "composer install --no-dev --optimize-autoloader --prefer-dist --no-progress"
+        build_cmd = f"{js_install} && {js_pm} run build" if "build" in scripts else ""
+        local_build_cmd = build_cmd
+        health_path = "/up"
+        shared_paths = ["storage"]
+        artifact_dirs = ["public/build", "vendor"]
+    elif pkg:
+        if "nuxt" in deps:
+            stack = "node_ssr"
+            framework = "nuxt"
+            port = 3000
+            public_dir = ".output/public"
+            install_cmd = js_install
+            build_cmd = f"{js_pm} run build"
+            local_build_cmd = build_cmd
+            start_cmd = "node .output/server/index.mjs"
+            artifact_dirs = [".output", "package.json"]
+        elif "next" in deps:
+            stack = "node_ssr"
+            framework = "next"
+            port = 3000
+            public_dir = ".next"
+            install_cmd = js_install
+            build_cmd = f"{js_pm} run build"
+            local_build_cmd = build_cmd
+            start_cmd = f"{js_pm} run start -- -p $PORT" if js_pm == "npm" else f"{js_pm} start -p $PORT"
+            artifact_dirs = [".next", "public", "package.json"]
+        elif any(k in deps for k in ("@nestjs/core", "express", "fastify", "koa", "@hapi/hapi")):
+            stack = "node_ssr"
+            framework = "nest" if "@nestjs/core" in deps else "node"
+            port = 3000
+            install_cmd = js_install
+            build_cmd = f"{js_pm} run build" if "build" in scripts else ""
+            local_build_cmd = build_cmd
+            start_cmd = f"{js_pm} start" if "start" in scripts else "node dist/main.js"
+            artifact_dirs = ["dist", "build", "package.json"]
+        elif "vite" in deps or "react-scripts" in deps or "@vue/cli-service" in deps or "astro" in deps:
+            stack = "static"
+            framework = "vite" if "vite" in deps else "react" if "react-scripts" in deps else "vue" if "@vue/cli-service" in deps else "astro"
+            port = 80
+            public_dir = "build" if "react-scripts" in deps else "dist"
+            install_cmd = js_install
+            build_cmd = f"{js_pm} run build" if "build" in scripts else ""
+            local_build_cmd = build_cmd
+            artifact_dirs = [public_dir]
+        else:
+            stack = "node_ssr"
+            framework = "node"
+            port = 3000
+            install_cmd = js_install
+            build_cmd = f"{js_pm} run build" if "build" in scripts else ""
+            local_build_cmd = build_cmd
+            start_cmd = f"{js_pm} start" if "start" in scripts else "node index.js"
+            artifact_dirs = ["dist", "build", "package.json"]
+    elif (p / "manage.py").is_file():
+        stack = "python"
+        framework = "django"
+        package_manager = "pip"
+        port = 8000
+        install_cmd = "pip install -r requirements.txt"
+        build_cmd = "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+        start_cmd = "gunicorn --bind 127.0.0.1:$PORT config.wsgi:application"
+        shared_paths = ["media"]
+    elif (p / "requirements.txt").is_file() or (p / "pyproject.toml").is_file():
+        py_txt = ""
+        for fname in ("requirements.txt", "pyproject.toml"):
+            if (p / fname).is_file():
+                py_txt += (p / fname).read_text(encoding="utf-8", errors="replace").lower() + "\n"
+        stack = "python"
+        if "fastapi" in py_txt or "uvicorn" in py_txt:
+            framework = "fastapi"
+            start_cmd = "uvicorn main:app --host 127.0.0.1 --port $PORT"
+        elif "flask" in py_txt:
+            framework = "flask"
+            start_cmd = "gunicorn --bind 127.0.0.1:$PORT app:app"
+        else:
+            framework = "python"
+            start_cmd = "python main.py"
+        package_manager = "pip"
+        port = 8000
+        install_cmd = "pip install -r requirements.txt" if (p / "requirements.txt").is_file() else "pip install ."
+    elif has_docker:
+        stack = "docker"
+        framework = "docker"
+        package_manager = "docker"
+        port = 3000
+        install_cmd = ""
+        build_cmd = "docker compose up -d --build --remove-orphans"
+
+    recipe_file = {}
+    cfg_file = p / ".laravel-dev-deploy.json"
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                recipe_file = loaded
+        except (OSError, ValueError):
+            recipe_file = {}
+
+    if recipe_file:
+        if recipe_file.get("stack") in ("laravel", "node_ssr", "static", "python", "docker"):
+            stack = recipe_file["stack"]
+        for field in ("port", "public_dir", "install_cmd", "build_cmd", "local_build_cmd", "start_cmd", "health_path"):
+            if field in recipe_file and recipe_file[field] is not None:
+                if field == "port":
+                    port = int(recipe_file[field])
+                elif field == "public_dir":
+                    public_dir = str(recipe_file[field])
+                elif field == "install_cmd":
+                    install_cmd = str(recipe_file[field])
+                elif field == "build_cmd":
+                    build_cmd = str(recipe_file[field])
+                elif field == "local_build_cmd":
+                    local_build_cmd = str(recipe_file[field])
+                elif field == "start_cmd":
+                    start_cmd = str(recipe_file[field])
+                elif field == "health_path":
+                    health_path = str(recipe_file[field])
+        if isinstance(recipe_file.get("shared_paths"), list):
+            shared_paths = [str(x).strip() for x in recipe_file["shared_paths"] if str(x).strip()]
+
+    return {
+        "ok": True,
+        "path": str(p),
+        "name": p.name,
+        "stack": stack,
+        "framework": framework,
+        "package_manager": package_manager,
+        "has_docker": has_docker,
+        "has_compose": has_compose,
+        "has_dockerfile": has_dockerfile,
+        "has_env": has_env,
+        "has_env_example": has_env_example,
+        "scripts": scripts,
+        "port": port,
+        "public_dir": public_dir,
+        "install_cmd": install_cmd,
+        "build_cmd": build_cmd,
+        "local_build_cmd": local_build_cmd,
+        "pre_build": str(recipe_file.get("pre_build") or ""),
+        "start_cmd": start_cmd,
+        "post_deploy": str(recipe_file.get("post_deploy") or ""),
+        "health_path": health_path,
+        "health_status": int(recipe_file.get("health_status") or 200),
+        "auto_rollback": bool(recipe_file.get("auto_rollback", True)),
+        "shared_paths": shared_paths,
+        "artifact_dirs": artifact_dirs,
+        "recipe_file": recipe_file,
+    }
+
+
+_ENV_SECRET_KEY_RE = re.compile(
+    r"(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API_KEY|ACCESS_KEY|AUTH_KEY|APP_KEY|SIGNING|SALT|CERT|DSN|WEBHOOK|SSH_KEY|PWD|DATABASE_URL|REDIS_URL|(?:^|_)KEY$)",
+    re.IGNORECASE,
+)
+
+
+def is_secret_env_key(key: str) -> bool:
+    """Heuristically classify whether an environment variable name holds a secret."""
+    k = (key or "").strip().upper()
+    if not k:
+        return False
+    if k.startswith(("VITE_", "NEXT_PUBLIC_", "NUXT_PUBLIC_")) and not any(w in k for w in ("SECRET", "PASSWORD", "PRIVATE")):
+        return False
+    if k.endswith(("PUBLIC_KEY", "PUBLISHABLE_KEY")):
+        return False
+    return bool(_ENV_SECRET_KEY_RE.search(k))
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    """Parse .env file text into an ordered key -> value dictionary."""
+    result: dict[str, str] = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", key):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            quote = val[0]
+            val = val[1:-1]
+            if quote == '"':
+                val = val.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+        else:
+            # Strip trailing inline comment preceded by whitespace
+            m_comment = re.match(r"^(.*?)\s+#.*$", val)
+            if m_comment:
+                val = m_comment.group(1).rstrip()
+        result[key] = val
+    return result
+
+
+def diff_env_content(local_text: str, example_text: str, remote_text: str) -> dict:
+    """Compare local/.env.example entries against remote .env text."""
+    local_map = parse_env_text(local_text)
+    example_map = parse_env_text(example_text)
+    remote_map = parse_env_text(remote_text)
+
+    combined: list[tuple[str, str, str]] = []
+    seen = set()
+    for k, v in local_map.items():
+        combined.append((k, v, "local"))
+        seen.add(k)
+    for k, v in example_map.items():
+        if k not in seen:
+            combined.append((k, v, "example"))
+            seen.add(k)
+
+    missing_on_server = []
+    different_on_server = []
+    same_count = 0
+
+    for k, lv, src in combined:
+        sec = is_secret_env_key(k)
+        if k not in remote_map or (remote_map[k] == "" and lv != ""):
+            missing_on_server.append({"key": k, "local_value": lv, "source": src, "is_secret": sec})
+        elif remote_map[k] != lv:
+            different_on_server.append({
+                "key": k,
+                "local_value": lv,
+                "remote_value": remote_map[k],
+                "source": src,
+                "is_secret": sec,
+            })
+        else:
+            same_count += 1
+
+    remote_only = [
+        {"key": k, "remote_value": v, "is_secret": is_secret_env_key(k)}
+        for k, v in remote_map.items()
+        if k not in seen
+    ]
+    return {
+        "missing_on_server": missing_on_server,
+        "different_on_server": different_on_server,
+        "same_count": same_count,
+        "remote_only": remote_only,
+        "local_count": len(combined),
+        "remote_count": len(remote_map),
+    }
+
+
+def _format_env_value(value: str) -> str:
+    val = str(value if value is not None else "")
+    if val == "":
+        return ""
+    if any(ch in val for ch in (" ", "\t", "#", "$", '"', "'", "\n", "\r")):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    return val
+
+
+def merge_env_content(remote_text: str, updates: dict[str, str]) -> str:
+    """Update or append keys in remote .env content while preserving comments and formatting."""
+    if not updates:
+        return remote_text or ""
+    clean_updates = {str(k).strip(): str(v if v is not None else "") for k, v in updates.items() if str(k).strip()}
+    lines = (remote_text or "").splitlines()
+    applied = set()
+    out_lines = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            export_prefix = ""
+            body = stripped
+            if body.startswith("export "):
+                export_prefix = "export "
+                body = body[7:].strip()
+            k, _, _ = body.partition("=")
+            k = k.strip()
+            if k in clean_updates:
+                out_lines.append(f"{export_prefix}{k}={_format_env_value(clean_updates[k])}")
+                applied.add(k)
+                continue
+        out_lines.append(raw_line)
+
+    missing_keys = [k for k in clean_updates if k not in applied]
+    if missing_keys:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        for k in missing_keys:
+            out_lines.append(f"{k}={_format_env_value(clean_updates[k])}")
+
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
 
 
 # ── Share / Expose & Cloudflare Tunnel ──────────────────────────────────────

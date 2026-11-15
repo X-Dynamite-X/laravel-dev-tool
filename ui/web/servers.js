@@ -17,6 +17,7 @@ const Servers = (() => {
     siteTab: "actions",
     provisionStatus: null,
     releases: null,
+    preflight: null,
     loaded: false,
   };
   let logTimer = null;
@@ -28,9 +29,21 @@ const Servers = (() => {
   // What every remote task needs to know about a site.
   const sitePayload = (site) => ({ path: site.path, php: site.php, type: site.type || "laravel", pm2: site.pm2 ? site.pm2.id : null, unit: site.unit || "" });
 
+  function mapSiteTypeToStack(type) {
+    const t0 = String(type || "laravel").toLowerCase();
+    if (t0 === "laravel") return "laravel";
+    if (t0 === "django" || t0 === "fastapi" || t0 === "python") return "python";
+    if (t0 === "vite" || t0 === "react" || t0 === "vue" || t0 === "static") return "static";
+    if (t0 === "docker") return "docker";
+    return "node_ssr";
+  }
+
   const DEPLOY_STEPS = {
     laravel: "<code>git pull</code>, <code>composer install --no-dev</code>, <code>migrate --force</code>, <code>optimize</code> and <code>queue:restart</code>",
     django: "<code>git pull</code>, <code>pip install -r requirements.txt</code>, <code>migrate</code>, <code>collectstatic</code>, then restarts the app",
+    fastapi: "<code>git pull</code>, <code>pip install -r requirements.txt</code>, then restarts systemd / uvicorn",
+    docker: "builds & recreates containers via <code>docker compose up -d --build</code>",
+    static: "installs deps, builds static assets, swaps atomic symlink cleanly",
     node: "<code>git pull</code>, installs dependencies (npm ci / pnpm / yarn / bun), <code>run build</code>, then restarts the app",
   };
 
@@ -393,15 +406,19 @@ const Servers = (() => {
     if (S.sites.error) return `<div class="card error-card"><h3>${icon("alert")}Couldn't scan sites</h3><p class="muted">${esc(S.sites.error)}</p></div>`;
 
     const toolbar = `
-      <div class="sites-toolbar" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+      <div class="sites-toolbar" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:10px;flex-wrap:wrap;">
         <span class="muted">${(S.sites && S.sites.length) ? `${S.sites.length} ${t("srv_sites_found", "site(s) found")}` : ""}</span>
-        <button class="btn primary sm" data-forge-new-site>${icon("plus")} ${t("srv_new_remote_site", "New Site (Forge)")}</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn sm" data-universal-preflight>${icon("shield")} ${t("srv_preflight_btn", "Pre-Flight Check")}</button>
+          <button class="btn primary sm" data-forge-new-site>${icon("rocket")} ${t("srv_deploy_any_app", "Deploy Any App")}</button>
+        </div>
       </div>`;
 
-    if (!S.sites.length) return `${toolbar}<div class="empty"><div class="empty-icon">${icon("globe")}</div><h2>No sites found</h2><p>Laravel, Next.js, Nuxt and Django projects are discovered from nginx configs, pm2 processes and folders under /var/www, /srv and home directories.</p><button class="btn" data-srv-tab="files">${icon("folder")}Browse files</button></div>`;
+    if (!S.sites.length) return `${toolbar}<div class="empty"><div class="empty-icon">${icon("globe")}</div><h2>No sites found</h2><p>Laravel, Next.js, Nuxt, Vite, Python, and Docker projects are discovered from nginx configs, pm2 processes, and folders under /var/www, /srv and home directories.</p><button class="btn" data-srv-tab="files">${icon("folder")}Browse files</button></div>`;
     return `${toolbar}<div class="site-list">${S.sites.map((site, idx) => {
       const chips = [];
       if (site.down) chips.push(`<span class="chip warn">Maintenance</span>`);
+      if (site.is_atomic) chips.push(`<span class="chip ok">Atomic</span>`);
       if (site.type && site.type !== "laravel") chips.push(typeChip(site));
       if (site.php) chips.push(`<span class="chip php">PHP ${esc(site.php)}</span>`);
       const running = site.pm2 ? site.pm2.status === "online" : site.unit ? site.unit_status === "active" : null;
@@ -485,7 +502,7 @@ const Servers = (() => {
     const laravel = (site.type || "laravel") === "laravel";
     const tabs = laravel
       ? ["actions", "deployments", "workers", "cron", "ssl", "database", "env", "logs"]
-      : ["actions", "env", "logs"];
+      : ["actions", "deployments", "ssl", "database", "env", "logs"];
     const tabLabels = {
       actions: t("srv_actions", "Actions"),
       deployments: t("srv_deployments", "Deployments"),
@@ -545,20 +562,111 @@ const Servers = (() => {
     }
     if (S.siteTab === "deployments") {
       pane.innerHTML = `<div class="connecting"><span class="status-icon running"></span>${t("srv_loading_releases", "Loading releases…")}</div>`;
-      LD.call("forge_list_releases", { server: S.current, path: site.path }).then((res) => {
+      Promise.all([
+        LD.call("forge_list_releases", { server: S.current, path: site.path }),
+        LD.call("deploy_recipe_get", { server: S.current, path: site.path, site_name: site.name }).catch(() => ({ entry: {} })),
+      ]).then(([res, recRes]) => {
         if (S.siteTab !== "deployments") return;
         const rels = res.releases || [];
         const cur = res.current || "";
+        const entry = (recRes && recRes.entry) || {};
+        const recipe = entry.recipe || {};
+        const stack = entry.stack || mapSiteTypeToStack(site.type);
+        const layout = entry.deploy_layout === "atomic" ? "inplace" : (entry.deploy_layout || "inplace");
+        const sourceMode = entry.source_mode || "git";
+        const defaultHealth = recipe.health_path != null ? recipe.health_path : (stack === "laravel" ? "/up" : "/");
+        const defaultPort = entry.port || site.port || (stack === "python" ? 8000 : 3000);
+        const localSites = state.sites || [];
+        const matchedLocal = localSites.find((s) => s.path === entry.local_path || s.name === entry.site_name);
+        const localOpts = `<option value="">— ${t("srv_select_local", "Select local site or custom folder")} —</option>`
+          + localSites.map((s) => `<option value="${esc(s.name)}" ${(matchedLocal && matchedLocal.name === s.name) ? "selected" : ""}>${esc(s.name)} (${esc(s.type || "app")})</option>`).join("");
+
         pane.innerHTML = `
           <div class="card">
-            <h3>${icon("rocket")} ${t("srv_atomic_deploy_title", "Zero-Downtime Deployment")}</h3>
-            <p class="muted" style="margin-top:0">${t("srv_atomic_deploy_desc", "Clones the release in isolation, builds assets, runs migrations, clears opcache, and flips symlink atomically.")}</p>
-            <div style="display:grid;grid-template-columns:1fr 120px auto;gap:8px;align-items:end;margin-top:12px;">
-              <label class="field" style="margin:0;"><span>${t("srv_repo_label", "Git Repository URL")}</span><input id="fd-repo" class="input sm" placeholder="git@github.com:owner/repo.git" spellcheck="false" value="${esc(site.repo || "")}"></label>
-              <label class="field" style="margin:0;"><span>${t("srv_branch_label", "Branch")}</span><input id="fd-branch" class="input sm" value="${esc(site.branch || "main")}" spellcheck="false"></label>
-              <button class="btn primary sm" data-forge-do-deploy>${icon("rocket")} ${t("srv_deploy_btn", "Deploy Now")}</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <h3 style="margin:0">${icon("rocket")} ${t("srv_universal_deploy_title", "Universal Zero-Downtime Deployment")}</h3>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn sm ghost" data-universal-preflight>${icon("shield")} ${t("srv_preflight_btn", "Pre-Flight Check")}</button>
+                <button class="btn sm ghost" data-universal-env-sync>${icon("env")} ${t("srv_env_sync_btn", "Sync .env")}</button>
+              </div>
+            </div>
+            <p class="muted" style="margin-top:0">${t("srv_universal_deploy_desc", "Deploy from Git or directly from your machine using isolated atomic releases, automatic health verification, and instant rollback.")}</p>
+
+            <div class="grid-3" style="margin-top:10px;">
+              <label class="field" style="margin:0;"><span>${t("srv_stack_label", "App Stack")}</span>
+                <select id="fd-stack" class="input sm">
+                  <option value="laravel" ${stack === "laravel" ? "selected" : ""}>Laravel / PHP</option>
+                  <option value="node_ssr" ${stack === "node_ssr" ? "selected" : ""}>Node SSR (Next / Nuxt / Nest / Express)</option>
+                  <option value="static" ${stack === "static" ? "selected" : ""}>Static SPA (Vite / React / Vue)</option>
+                  <option value="python" ${stack === "python" ? "selected" : ""}>Python (Django / FastAPI)</option>
+                  <option value="docker" ${stack === "docker" ? "selected" : ""}>Docker / Compose</option>
+                </select>
+              </label>
+              <label class="field" style="margin:0;"><span>${t("srv_source_mode_label", "Deploy Source")}</span>
+                <select id="fd-source-mode" class="input sm">
+                  <option value="git" ${sourceMode === "git" ? "selected" : ""}>${t("srv_src_git", "Git Pull on Server")}</option>
+                  <option value="local_source" ${sourceMode === "local_source" ? "selected" : ""}>${t("srv_src_local_upload", "Upload Local Folder (Build on VPS)")}</option>
+                  <option value="local_artifact" ${sourceMode === "local_artifact" ? "selected" : ""}>${t("srv_src_local_artifact", "Build Locally -> Upload Artifact")}</option>
+                </select>
+              </label>
+              <label class="field" style="margin:0;"><span>${t("srv_layout_label", "Deploy Layout")}</span>
+                <select id="fd-layout" class="input sm">
+                  <option value="inplace" ${layout === "inplace" ? "selected" : ""}>${t("srv_layout_inplace", "Direct Folder (/var/www/project)")}</option>
+                  <option value="atomic" ${layout === "atomic" ? "selected" : ""}>${t("srv_layout_atomic", "Atomic Releases (releases/current)")}</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="fd-git-box" style="display:${sourceMode === "git" ? "grid" : "none"};grid-template-columns:1fr 120px;gap:8px;margin-top:10px;">
+              <label class="field" style="margin:0;"><span>${t("srv_repo_label", "Git Repository URL")}</span><input id="fd-repo" class="input sm" placeholder="git@github.com:owner/repo.git" spellcheck="false" value="${esc(entry.repo_url || site.repo || "")}"></label>
+              <label class="field" style="margin:0;"><span>${t("srv_branch_label", "Branch")}</span><input id="fd-branch" class="input sm" value="${esc(entry.branch || site.branch || "main")}" spellcheck="false"></label>
+            </div>
+
+            <div id="fd-local-box" style="display:${sourceMode === "git" ? "none" : "block"};margin-top:10px;">
+              <div class="grid-2" style="gap:8px;">
+                <label class="field" style="margin:0;"><span>${t("srv_local_site_label", "Local Workspace Site")}</span><select id="fd-local-site" class="input sm">${localOpts}</select></label>
+                <label class="field" style="margin:0;"><span>${t("srv_local_path_label", "Or Custom Local Path")}</span>
+                  <div style="display:flex;gap:6px;">
+                    <input id="fd-local-path" class="input sm" placeholder="/path/to/project" spellcheck="false" value="${esc(entry.local_path || "")}">
+                    <button type="button" class="btn sm" id="fd-inspect-btn">${t("srv_inspect_btn", "Inspect")}</button>
+                  </div>
+                </label>
+              </div>
+              <div id="fd-artifact-cmd-wrap" style="display:${sourceMode === "local_artifact" ? "block" : "none"};margin-top:8px;">
+                <label class="field" style="margin:0;"><span>${t("srv_local_build_cmd", "Local Build Command (runs on your machine before upload)")}</span>
+                  <input id="fd-local-build" class="input sm mono" placeholder="npm run build" spellcheck="false" value="${esc(recipe.build_cmd || "npm run build")}">
+                </label>
+              </div>
+            </div>
+
+            <div class="grid-3" style="margin-top:10px;align-items:end;">
+              <label class="field" style="margin:0;"><span>${t("srv_port_label", "App Port")}</span><input id="fd-port" class="input sm mono" type="number" min="80" max="65535" value="${esc(String(defaultPort))}"></label>
+              <label class="field" style="margin:0;"><span>${t("srv_health_path_label", "Health Check URL")}</span><input id="fd-health-path" class="input sm mono" value="${esc(defaultHealth)}" placeholder="/up or /" spellcheck="false"></label>
+              <label class="checkbox" style="margin:0 0 6px 0;"><input type="checkbox" id="fd-auto-rollback" ${recipe.auto_rollback !== false ? "checked" : ""}><span>${t("srv_auto_rollback_label", "Auto-rollback on failure")}</span></label>
+            </div>
+
+            <details style="margin-top:12px;">
+              <summary class="muted" style="cursor:pointer;font-size:13px;">${t("srv_recipe_summary", "Customize Pipeline Recipe (Build / Migrate / Start / Shared)")}</summary>
+              <div class="grid-2" style="gap:8px;margin-top:10px;">
+                <label class="field" style="margin:0;"><span>Install Command</span><input id="fd-rec-install" class="input sm mono" value="${esc(recipe.install_cmd || "")}" placeholder="Auto per stack"></label>
+                <label class="field" style="margin:0;"><span>Build Command</span><input id="fd-rec-build" class="input sm mono" value="${esc(recipe.build_cmd || "")}" placeholder="Auto per stack"></label>
+                <label class="field" style="margin:0;"><span>Migrate Command</span><input id="fd-rec-migrate" class="input sm mono" value="${esc(recipe.migrate_cmd || "")}" placeholder="Optional"></label>
+                <label class="field" style="margin:0;"><span>Start / Entry Command</span><input id="fd-rec-start" class="input sm mono" value="${esc(recipe.start_cmd || "")}" placeholder="pm2 / uvicorn / docker"></label>
+                <label class="field" style="margin:0;"><span>Public Output Dir</span><input id="fd-rec-public" class="input sm mono" value="${esc(recipe.public_dir || "")}" placeholder="public or dist"></label>
+                <label class="field" style="margin:0;"><span>Shared Paths (comma-sep)</span><input id="fd-rec-shared" class="input sm mono" value="${esc((recipe.shared_paths || []).join(", "))}" placeholder="storage, uploads"></label>
+              </div>
+              <label class="checkbox" style="margin-top:8px;">
+                <input type="checkbox" id="fd-save-repo-recipe">
+                <span>${t("srv_save_repo_recipe", "Also write .laravel-dev-deploy.json inside local project folder")}</span>
+              </label>
+            </details>
+
+            <div class="btn-row" style="margin-top:14px;">
+              <button class="btn primary sm" data-universal-site-deploy>${icon("rocket")} ${t("srv_deploy_btn", "Deploy Now")}</button>
+              <button class="btn sm" data-universal-save-recipe>${icon("check")} ${t("srv_save_recipe_btn", "Save Recipe")}</button>
             </div>
           </div>
+
           <div class="card" style="margin-top:16px;">
             <h3>${icon("history")} ${t("srv_rollback_title", "Release History & Rollback")}</h3>
             ${cur ? `<div style="margin-bottom:12px;">${t("srv_active_release", "Active Release")}: <span class="chip ok">${esc(cur)}</span></div>` : ""}
@@ -575,8 +683,54 @@ const Servers = (() => {
                     </tr>
                   `).join("")}
                 </tbody>
-              </table>` : `<p class="muted">No atomic releases detected yet. Use Deploy Now to create the first release.</p>`}
+              </table>` : `<p class="muted">Direct directory mode (<span class="mono">${esc(site.path)}</span>) — project files live directly in the site folder without duplicate release copies.</p>`}
           </div>`;
+
+        const srcSel = $("#fd-source-mode", pane);
+        srcSel?.addEventListener("change", () => {
+          const mode = srcSel.value;
+          $("#fd-git-box", pane).style.display = mode === "git" ? "grid" : "none";
+          $("#fd-local-box", pane).style.display = mode === "git" ? "none" : "block";
+          $("#fd-artifact-cmd-wrap", pane).style.display = mode === "local_artifact" ? "block" : "none";
+        });
+        $("#fd-local-site", pane)?.addEventListener("change", async (ev) => {
+          const val = ev.target.value;
+          if (!val) return;
+          try {
+            const det = await LD.call("deploy_inspect_local", { local_site: val });
+            if (det && det.ok) {
+              $("#fd-local-path", pane).value = det.path || "";
+              if (det.stack) $("#fd-stack", pane).value = det.stack;
+              if (det.port) $("#fd-port", pane).value = det.port;
+              if (det.health_path) $("#fd-health-path", pane).value = det.health_path;
+              if (det.install_cmd) $("#fd-rec-install", pane).value = det.install_cmd;
+              if (det.build_cmd) $("#fd-rec-build", pane).value = det.build_cmd;
+              if (det.local_build_cmd) $("#fd-local-build", pane).value = det.local_build_cmd;
+              if (det.start_cmd) $("#fd-rec-start", pane).value = det.start_cmd;
+              if (det.public_dir) $("#fd-rec-public", pane).value = det.public_dir;
+            }
+          } catch {}
+        });
+        $("#fd-inspect-btn", pane)?.addEventListener("click", async () => {
+          const localSite = $("#fd-local-site", pane)?.value || "";
+          const localPath = $("#fd-local-path", pane)?.value?.trim() || "";
+          try {
+            const det = await LD.call("deploy_inspect_local", { local_site: localSite, local_path: localPath });
+            if (!det || !det.ok) return toast("error", "Inspection failed", det?.error || "Folder not found");
+            $("#fd-local-path", pane).value = det.path || localPath;
+            if (det.stack) $("#fd-stack", pane).value = det.stack;
+            if (det.port) $("#fd-port", pane).value = det.port;
+            if (det.health_path) $("#fd-health-path", pane).value = det.health_path;
+            if (det.install_cmd) $("#fd-rec-install", pane).value = det.install_cmd;
+            if (det.build_cmd) $("#fd-rec-build", pane).value = det.build_cmd;
+            if (det.local_build_cmd) $("#fd-local-build", pane).value = det.local_build_cmd;
+            if (det.start_cmd) $("#fd-rec-start", pane).value = det.start_cmd;
+            if (det.public_dir) $("#fd-rec-public", pane).value = det.public_dir;
+            toast("success", `Detected ${det.framework || det.stack}`, `Suggested port ${det.port}`);
+          } catch (err) {
+            toast("error", "Inspection failed", err.message);
+          }
+        });
       }).catch((err) => {
         pane.innerHTML = `<div class="card error-card"><p>${esc(err.message)}</p></div>`;
       });
@@ -596,11 +750,12 @@ const Servers = (() => {
       return;
     }
     if (S.siteTab === "cron") {
+      const cronDir = site.is_atomic ? `${site.path}/current` : site.path;
       pane.innerHTML = `
         <div class="card">
           <h3>${icon("clock")} ${t("srv_cron_title", "Laravel Scheduler (Cron)")}</h3>
           <p class="muted" style="margin-top:0">${t("srv_cron_desc", "Executes the Laravel scheduled console commands every minute.")}</p>
-          <pre class="log-view" style="height:auto;min-height:0;padding:8px 12px;margin:12px 0;">* * * * * cd ${esc(site.path)}/current && php artisan schedule:run >> /dev/null 2>&1</pre>
+          <pre class="log-view" style="height:auto;min-height:0;padding:8px 12px;margin:12px 0;">* * * * * cd ${esc(cronDir)} && php artisan schedule:run >> /dev/null 2>&1</pre>
           <div class="btn-row">
             <button class="btn primary sm" data-forge-cron="enable">${icon("play")} ${t("srv_cron_enable_btn", "Enable Scheduler")}</button>
             <button class="btn sm danger" data-forge-cron="disable">${icon("stop")} ${t("srv_cron_disable_btn", "Disable Scheduler")}</button>
@@ -628,6 +783,58 @@ const Servers = (() => {
       const localSites = (state.sites || []).map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
       pane.innerHTML = `
         <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <h3 style="margin:0;">${icon("database")} ${t("srv_db_conn_title", "Database Connection & Server Provisioning")}</h3>
+              <p class="muted" style="margin:4px 0 0">${t("srv_db_conn_desc", "Enter existing database credentials or create/sync the database and user directly on the server.")}</p>
+            </div>
+            <button class="btn sm" id="sdb-open-mgr-btn">${icon("database")} ${t("srv_db_open_mgr", "Open in Database Manager")}</button>
+          </div>
+          <div id="sdb-env-badge" class="muted mono" style="font-size:11px;margin-top:6px;">Loading .env database settings…</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:12px;">
+            <label class="field" style="margin:0;"><span>${t("srv_db_engine_label", "Database Engine")}</span>
+              <select id="sdb-driver" class="input sm">
+                <option value="mysql">MySQL / MariaDB</option>
+                <option value="pgsql">PostgreSQL</option>
+              </select>
+            </label>
+            <label class="field" style="margin:0;"><span>${t("srv_db_host_label", "DB Host")}</span>
+              <input id="sdb-host" class="input sm mono" value="127.0.0.1" placeholder="127.0.0.1">
+            </label>
+            <label class="field" style="margin:0;"><span>${t("srv_db_port_label", "DB Port")}</span>
+              <input id="sdb-port" class="input sm mono" value="3306" placeholder="3306">
+            </label>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px;">
+            <label class="field" style="margin:0;">
+              <span style="display:flex;justify-content:space-between;align-items:center;">
+                <span>${t("srv_db_name_req", "Database Name")}</span>
+                <select id="sdb-existing-dbs" class="input sm" style="width:auto;height:22px;padding:0 6px;font-size:11px;">
+                  <option value="">${t("srv_db_pick_existing", "— Pick existing on server —")}</option>
+                </select>
+              </span>
+              <input id="sdb-name" class="input sm mono" placeholder="my_app_db" spellcheck="false">
+            </label>
+            <label class="field" style="margin:0;"><span>${t("srv_db_user_label", "Database Username")}</span>
+              <input id="sdb-user" class="input sm mono" placeholder="my_app_user" spellcheck="false">
+            </label>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;margin-top:10px;">
+            <label class="field" style="margin:0;"><span>${t("srv_db_pass_label", "Database Password")}</span>
+              <input id="sdb-pass" class="input sm mono" type="password" placeholder="Enter password or click Generate" spellcheck="false">
+            </label>
+            <div class="btn-row" style="margin:0;">
+              <button type="button" class="btn sm" id="sdb-toggle-pass">${t("srv_db_show_pass", "Show")}</button>
+              <button type="button" class="btn sm" id="sdb-gen-pass">${icon("key")} ${t("srv_db_gen_pass", "Generate")}</button>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:14px;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn primary sm" data-sdb-save="create">${icon("check")} ${t("srv_db_create_and_save", "Create / Sync on Server & Save .env")}</button>
+            <button type="button" class="btn sm" data-sdb-save="env_only">${icon("file")} ${t("srv_db_save_env_only", "Save Credentials to .env Only")}</button>
+          </div>
+        </div>
+
+        <div class="card">
           <h3>${icon("database")} ${t("srv_db_pull_title", "Pull Production Database to Local")}</h3>
           <p class="muted" style="margin-top:0">${t("srv_db_pull_desc", "Dumps the remote database via SSH and imports it directly into your local development database.")}</p>
           <div class="notice" style="margin:12px 0;">${icon("shield")} <span>${t("srv_db_safety_notice", "Safety First: A complete local database snapshot will be created automatically before importing.")}</span></div>
@@ -639,6 +846,120 @@ const Servers = (() => {
             <button class="btn primary sm" data-forge-pull-db>${icon("download")} ${t("srv_db_pull_btn", "Pull Database Now")}</button>
           </div>
         </div>`;
+
+      (async () => {
+        try {
+          const info = await LD.call("server_db_info", { server: S.current, path: site.path });
+          if (!pane.isConnected) return;
+          const drvEl = $("#sdb-driver", pane);
+          const hostEl = $("#sdb-host", pane);
+          const portEl = $("#sdb-port", pane);
+          const nameEl = $("#sdb-name", pane);
+          const userEl = $("#sdb-user", pane);
+          const passEl = $("#sdb-pass", pane);
+          const badgeEl = $("#sdb-env-badge", pane);
+          const pickerEl = $("#sdb-existing-dbs", pane);
+          if (!drvEl) return;
+          drvEl.value = info.driver === "pgsql" ? "pgsql" : "mysql";
+          hostEl.value = info.host || "127.0.0.1";
+          portEl.value = info.port || (drvEl.value === "pgsql" ? "5432" : "3306");
+          nameEl.value = info.database || "";
+          userEl.value = info.user || "";
+          passEl.value = info.password || "";
+          badgeEl.textContent = info.env_path ? `.env file: ${info.env_path}` : "";
+
+          const syncDbPicker = () => {
+            const list = drvEl.value === "pgsql" ? (info.pgsql_databases || []) : (info.mysql_databases || []);
+            pickerEl.innerHTML = `<option value="">${t("srv_db_pick_existing", "— Pick existing on server —")} (${list.length})</option>` +
+              list.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
+          };
+          syncDbPicker();
+          drvEl.addEventListener("change", () => {
+            portEl.value = drvEl.value === "pgsql" ? "5432" : "3306";
+            syncDbPicker();
+          });
+          pickerEl.addEventListener("change", () => {
+            if (pickerEl.value) {
+              nameEl.value = pickerEl.value;
+              if (!userEl.value) userEl.value = pickerEl.value.slice(0, 28);
+            }
+          });
+        } catch (err) {
+          const badgeEl = $("#sdb-env-badge", pane);
+          if (badgeEl) badgeEl.textContent = `Could not load .env database info: ${err.message}`;
+        }
+      })();
+
+      $("#sdb-toggle-pass", pane)?.addEventListener("click", (ev) => {
+        const inp = $("#sdb-pass", pane);
+        if (!inp) return;
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        ev.currentTarget.textContent = show ? t("srv_db_hide_pass", "Hide") : t("srv_db_show_pass", "Show");
+      });
+      $("#sdb-gen-pass", pane)?.addEventListener("click", () => {
+        const inp = $("#sdb-pass", pane);
+        if (!inp) return;
+        const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        let out = "";
+        for (let i = 0; i < 20; i++) out += chars[Math.floor(Math.random() * chars.length)];
+        inp.value = out;
+        inp.type = "text";
+        const btn = $("#sdb-toggle-pass", pane);
+        if (btn) btn.textContent = t("srv_db_hide_pass", "Hide");
+      });
+      $$("[data-sdb-save]", pane).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const mode = btn.dataset.sdbSave;
+          const driver = $("#sdb-driver", pane).value;
+          const host = $("#sdb-host", pane).value.trim() || "127.0.0.1";
+          const port = $("#sdb-port", pane).value.trim() || (driver === "pgsql" ? "5432" : "3306");
+          const database = $("#sdb-name", pane).value.trim();
+          const user = $("#sdb-user", pane).value.trim() || database.slice(0, 28);
+          const password = $("#sdb-pass", pane).value;
+          if (!database) return toast("error", "Database name required", "Enter a database name first.");
+          btn.disabled = true;
+          try {
+            const res = await LD.call("server_db_configure", {
+              server: S.current,
+              path: site.path,
+              driver,
+              host,
+              port,
+              database,
+              user,
+              password,
+              mode,
+            });
+            if (res.password && !$("#sdb-pass", pane).value) {
+              $("#sdb-pass", pane).value = res.password;
+            }
+            if (res.user && !$("#sdb-user", pane).value) {
+              $("#sdb-user", pane).value = res.user;
+            }
+            toast(
+              "success",
+              mode === "create" ? "Database provisioned & .env updated" : "Database credentials saved to .env",
+              `${res.database} (${res.user}@${res.host}:${res.port})`
+            );
+          } catch (err) {
+            toast("error", "Database configuration failed", err.message);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+      $("#sdb-open-mgr-btn", pane)?.addEventListener("click", async () => {
+        try {
+          toast("success", "Opening the database through SSH…");
+          const target = await LD.call("server_db", { id: S.current, path: site.path });
+          closeDrawer();
+          setView("database");
+          Database.open(target.conn, target.database);
+        } catch (err) {
+          toast("error", "Couldn't open the database", err.message);
+        }
+      });
       return;
     }
     const django = site.type === "django";
@@ -679,7 +1000,7 @@ const Servers = (() => {
       <div class="card deploy-card">
         <h3>${icon("rocket")}Deploy</h3>
         <p class="muted" style="margin-top:0">Runs ${DEPLOY_STEPS[site.type] || DEPLOY_STEPS.node}.</p>
-        ${!laravel && !site.pm2 && !site.unit ? `<div class="notice">${icon("alert")}<span>No pm2 process or systemd unit runs this app, so deploy can't restart it.</span></div>` : ""}
+        ${!laravel && !site.pm2 && !site.unit && !site.is_atomic && !["static", "vite", "react", "vue", "docker"].includes(site.type || "") ? `<div class="notice">${icon("alert")}<span>No pm2 process or systemd unit runs this app, so deploy can't restart it.</span></div>` : ""}
         <button class="btn primary" data-rsa="deploy">${icon("rocket")}Deploy now</button>
       </div>
 
@@ -910,7 +1231,248 @@ const Servers = (() => {
     });
   }
 
-  /* ── forge remote site modal ─────────────────────────── */
+  function collectDrawerDeployPayload() {
+    const pane = $("#rsite-tab");
+    const stack = $("#fd-stack", pane)?.value || mapSiteTypeToStack(S.site?.type);
+    const source_mode = $("#fd-source-mode", pane)?.value || "git";
+    const deploy_layout = $("#fd-layout", pane)?.value || "inplace";
+    const repo_url = $("#fd-repo", pane)?.value?.trim() || "";
+    const branch = $("#fd-branch", pane)?.value?.trim() || "main";
+    const local_site = $("#fd-local-site", pane)?.value || "";
+    const local_path = $("#fd-local-path", pane)?.value?.trim() || "";
+    const port = +($("#fd-port", pane)?.value || (stack === "python" ? 8000 : 3000));
+    const health_path = $("#fd-health-path", pane)?.value?.trim() ?? (stack === "laravel" ? "/up" : "/");
+    const auto_rollback = !!$("#fd-auto-rollback", pane)?.checked;
+    const local_build_cmd = $("#fd-local-build", pane)?.value?.trim() || "";
+    const sharedRaw = $("#fd-rec-shared", pane)?.value || "";
+    const shared_paths = sharedRaw.split(",").map((x) => x.trim()).filter(Boolean);
+    const public_dir = $("#fd-rec-public", pane)?.value?.trim() || "";
+    const recipe = {
+      install_cmd: $("#fd-rec-install", pane)?.value?.trim() || "",
+      build_cmd: $("#fd-rec-build", pane)?.value?.trim() || "",
+      migrate_cmd: $("#fd-rec-migrate", pane)?.value?.trim() || "",
+      start_cmd: $("#fd-rec-start", pane)?.value?.trim() || "",
+      public_dir,
+      shared_paths,
+      health_path,
+      auto_rollback,
+    };
+    return {
+      path: S.site.path,
+      site_name: S.site.name,
+      domain: (S.site.domains && S.site.domains[0]) || S.site.name,
+      php: S.site.php || "8.3",
+      stack,
+      source_mode,
+      deploy_layout,
+      repo_url,
+      branch,
+      local_site,
+      local_path,
+      port,
+      public_dir,
+      health_path,
+      auto_rollback,
+      local_build_cmd,
+      save_to_repo: !!$("#fd-save-repo-recipe", pane)?.checked,
+      recipe,
+    };
+  }
+
+  async function startUniversalDeploy(payload) {
+    const full = { server: S.current, sudo: S.info?.sudo, ...payload };
+    try {
+      const task = await LD.call("deploy_universal_start", full);
+      state.activeTask = task.id;
+      openActivity();
+      return task;
+    } catch (err) {
+      if (err.message === "SUDO_PASSWORD_REQUIRED") {
+        if (await askSudo()) return startUniversalDeploy(payload);
+        return null;
+      }
+      toast("error", "Couldn't start deploy", err.message);
+      return null;
+    }
+  }
+
+  /* ── pre-flight modal ─────────────────────────────────── */
+  async function openPreFlightModal(prefStack = "", prefPath = "/var/www") {
+    openModal(`
+      <div class="modal">
+        <div class="modal-header">
+          <h2>${icon("shield")} ${t("srv_preflight_title", "VPS Pre-Flight & Readiness Check")}</h2>
+          <p>${esc(server()?.name || "")} · <span class="mono">${esc(prefPath)}</span></p>
+        </div>
+        <div class="modal-body" id="pf-modal-body">
+          <div class="connecting"><span class="status-icon running"></span>${t("srv_preflight_scanning", "Scanning tools, RAM, swap, ports and permissions…")}</div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>${t("close", "Close")}</button>
+        </div>
+      </div>`, async (root) => {
+      $("[data-dismiss]", root).addEventListener("click", closeModal);
+      const body = $("#pf-modal-body", root);
+      try {
+        const res = await LD.call("remote_preflight", { server: S.current, stack: prefStack, path: prefPath });
+        S.preflight = res;
+        const tools = res.tools || {};
+        const sys = res.sys || {};
+        const installable = ["node", "npm", "pm2", "composer", "python3", "docker", "certbot", "nginx", "git"];
+        const isInstalled = (v) => Boolean(v && (typeof v === "object" ? v.installed : v));
+        const toolVer = (v) => (v && typeof v === "object" ? (v.version || (v.installed ? "Installed" : "")) : String(v || ""));
+        const missingList = installable.filter((k) => !isInstalled(tools[k]) && k !== "npm");
+        const toolChips = Object.entries(tools).map(([k, v]) => {
+          const ok = isInstalled(v);
+          return `
+          <div class="pf-tool-item ${ok ? "ok" : "missing"}">
+            <span class="mono">${esc(k)}</span>
+            <span class="chip ${ok ? "ok" : "warn"}">${ok ? esc(toolVer(v).slice(0, 18)) : t("srv_missing", "Missing")}</span>
+          </div>`;
+        }).join("");
+        const checkRows = (res.checks || []).map((c) => {
+          const ok = c.status === "ok" || c.status === "pass";
+          return `
+          <div class="notice ${!ok ? "danger" : ""}" style="margin:6px 0;padding:8px 10px;">
+            ${icon(ok ? "check" : "alert")}
+            <span><b>${esc(c.label || c.id)}:</b> ${esc(c.detail || "")}</span>
+          </div>`;
+        }).join("");
+
+        body.innerHTML = `
+          <div class="grid-3" style="margin-bottom:12px;">
+            <div class="card" style="padding:10px;"><div class="muted">RAM</div><strong>${esc(sys.ram_mb || "?")} MB</strong> <span class="muted">(Swap: ${esc(sys.swap_mb || 0)} MB)</span></div>
+            <div class="card" style="padding:10px;"><div class="muted">Disk Free</div><strong>${esc(sys.disk_free || "?")}</strong></div>
+            <div class="card" style="padding:10px;"><div class="muted">${t("srv_suggested_port", "Suggested Free Port")}</div><strong class="mono">${esc(res.suggested_port || 3000)}</strong></div>
+          </div>
+          ${checkRows}
+          ${(res.recommendations || []).length ? `<div class="card" style="margin-top:10px;padding:10px;"><strong>${t("srv_recommendations", "Recommendations")}</strong><ul style="margin:6px 0 0 18px;padding:0;">${res.recommendations.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>` : ""}
+          <h4 style="margin:14px 0 6px 0;">${t("srv_installed_tools", "Detected Server Runtimes & Tools")}</h4>
+          <div class="pf-tools-grid">${toolChips}</div>
+          ${missingList.length ? `
+            <div class="card" style="margin-top:12px;padding:12px;">
+              <strong>${t("srv_install_missing_tools", "Install Missing Tools on VPS")}</strong>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;margin:8px 0;">
+                ${missingList.map((tl) => `<label class="checkbox"><input type="checkbox" name="pf_tool" value="${esc(tl)}"><span class="mono">${esc(tl)}</span></label>`).join("")}
+              </div>
+              <button type="button" class="btn primary sm" id="pf-install-btn">${icon("download")} ${t("srv_install_selected_btn", "Install Selected Tools")}</button>
+            </div>` : ""}`;
+
+        $("#pf-install-btn", body)?.addEventListener("click", async () => {
+          const picked = Array.from(body.querySelectorAll('input[name="pf_tool"]:checked')).map((x) => x.value);
+          if (!picked.length) return toast("error", "Select at least one tool");
+          closeModal();
+          await runRemote("forge-install-tools", { tools: picked });
+        });
+      } catch (err) {
+        body.innerHTML = `<div class="card error-card"><p>${esc(err.message)}</p></div>`;
+      }
+    });
+  }
+
+  /* ── side-by-side .env sync modal ─────────────────────── */
+  async function openEnvSyncModal(site) {
+    const localSites = state.sites || [];
+    const localOpts = `<option value="">— ${t("srv_paste_env", "Select local site or paste .env below")} —</option>`
+      + localSites.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+
+    openModal(`
+      <div class="modal">
+        <div class="modal-header">
+          <h2>${icon("env")} ${t("srv_env_sync_title", "Sync .env Side-by-Side")}</h2>
+          <p>${esc(site.name)} · <span class="mono">${esc(site.path)}</span></p>
+        </div>
+        <div class="modal-body">
+          <div class="grid-2" style="gap:8px;align-items:end;">
+            <label class="field" style="margin:0;"><span>${t("srv_local_site_label", "Local Project Source")}</span>
+              <select id="es-local-site" class="input sm">${localOpts}</select>
+            </label>
+            <button type="button" class="btn sm primary" id="es-compare-btn">${icon("refresh")} ${t("srv_compare_env_btn", "Compare .env")}</button>
+          </div>
+          <details style="margin-top:8px;">
+            <summary class="muted" style="cursor:pointer;font-size:12px;">${t("srv_paste_local_env", "Or paste local .env content manually")}</summary>
+            <textarea id="es-raw-text" class="input mono sm" rows="4" style="margin-top:6px;" placeholder="APP_URL=https://example.com&#10;STRIPE_KEY=sk_live_..."></textarea>
+          </details>
+          <div id="es-diff-box" style="margin-top:12px;">
+            <p class="muted">${t("srv_env_diff_hint", "Choose a local project or paste .env, then click Compare to preview missing/changed variables before syncing. A backup is saved automatically on the server.")}</p>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>${t("cancel", "Cancel")}</button>
+          <button type="button" class="btn primary" id="es-push-btn" disabled>${icon("upload")} ${t("srv_push_env_btn", "Push Selected Keys")}</button>
+        </div>
+      </div>`, (root) => {
+      $("[data-dismiss]", root).addEventListener("click", closeModal);
+      const diffBox = $("#es-diff-box", root);
+      const pushBtn = $("#es-push-btn", root);
+
+      async function runDiff() {
+        const local_site = $("#es-local-site", root).value;
+        const local_env_text = $("#es-raw-text", root).value;
+        diffBox.innerHTML = `<div class="connecting"><span class="status-icon running"></span>${t("srv_comparing_env", "Comparing local & remote .env…")}</div>`;
+        try {
+          const res = await LD.call("deploy_env_diff", { server: S.current, path: site.path, local_site, local_env_text });
+          if (!res.ok) throw new Error(res.error || "Compare failed");
+          const missing = res.missing_on_server || [];
+          const diff = res.different_on_server || [];
+          if (!missing.length && !diff.length) {
+            diffBox.innerHTML = `<div class="notice">${icon("check")}<span>${t("srv_env_in_sync", "All local keys already match")} (${res.same_count || 0} keys).</span></div>`;
+            pushBtn.disabled = true;
+            return;
+          }
+          diffBox.innerHTML = `
+            <div class="muted" style="margin-bottom:8px;">Remote file: <span class="mono">${esc(res.remote_env_path || ".env")}</span> · Same: ${res.same_count || 0}</div>
+            <table class="files" style="width:100%;">
+              <thead><tr><th></th><th>Key</th><th>Status</th><th>Value to Push</th></tr></thead>
+              <tbody>
+                ${missing.map((m) => `
+                  <tr>
+                    <td><input type="checkbox" class="es-pick" data-key="${esc(m.key)}" checked></td>
+                    <td class="mono">${esc(m.key)}</td>
+                    <td><span class="chip ok">Missing</span></td>
+                    <td><input class="input sm mono es-val" data-key="${esc(m.key)}" value="${esc(m.value)}"></td>
+                  </tr>`).join("")}
+                ${diff.map((d) => `
+                  <tr>
+                    <td><input type="checkbox" class="es-pick" data-key="${esc(d.key)}"></td>
+                    <td class="mono">${esc(d.key)}</td>
+                    <td><span class="chip warn">Different</span><div class="muted" style="font-size:11px;">VPS: ${esc(String(d.remote_value || "").slice(0, 24))}</div></td>
+                    <td><input class="input sm mono es-val" data-key="${esc(d.key)}" value="${esc(d.local_value)}"></td>
+                  </tr>`).join("")}
+              </tbody>
+            </table>`;
+          pushBtn.disabled = false;
+        } catch (err) {
+          diffBox.innerHTML = `<div class="card error-card"><p>${esc(err.message)}</p></div>`;
+          pushBtn.disabled = true;
+        }
+      }
+
+      $("#es-compare-btn", root).addEventListener("click", runDiff);
+      $("#es-local-site", root).addEventListener("change", () => { if ($("#es-local-site", root).value) runDiff(); });
+      pushBtn.addEventListener("click", async () => {
+        const updates = {};
+        diffBox.querySelectorAll(".es-pick:checked").forEach((cb) => {
+          const k = cb.dataset.key;
+          const valInp = Array.from(diffBox.querySelectorAll(".es-val")).find((x) => x.dataset.key === k);
+          if (k && valInp) updates[k] = valInp.value;
+        });
+        if (!Object.keys(updates).length) return toast("error", "No keys selected");
+        try {
+          pushBtn.disabled = true;
+          const r = await LD.call("deploy_env_sync", { server: S.current, path: site.path, updates });
+          toast("success", "Synced .env to server", `Updated ${r.updated_count} key(s) with backup.`);
+          closeModal();
+          if (S.siteTab === "env") renderSite();
+        } catch (err) {
+          pushBtn.disabled = false;
+          toast("error", "Sync failed", err.message);
+        }
+      });
+    });
+  }
+
+  /* ── universal deploy any app wizard modal ─────────────── */
   async function forgeSiteModal() {
     let ghRepos = [];
     let cfZones = [];
@@ -923,97 +1485,363 @@ const Servers = (() => {
       if (c && c.zones) cfZones = c.zones;
     } catch {}
 
-    const repoOptions = `<option value="">— Manual URL —</option>` + ghRepos.map((r) => `<option value="${esc(r.clone_url || r.html_url)}">${esc(r.full_name)}</option>`).join("");
+    const localSites = state.sites || [];
+    const localOptions = `<option value="">— ${t("srv_select_local_opt", "Pick local project")} —</option>`
+      + localSites.map((s) => `<option value="${esc(s.name)}">${esc(s.name)} (${esc(s.type || "app")})</option>`).join("");
+    const repoOptions = `<option value="">— Manual URL —</option>` + ghRepos.map((r) => `<option value="${esc(r.ssh_url || r.clone_url || r.html_url)}">${esc(r.full_name)}</option>`).join("");
     const zoneOptions = `<option value="">— None (Manage DNS elsewhere) —</option>` + cfZones.map((z) => `<option value="${esc(z.id)}">${esc(z.name)}</option>`).join("");
 
     openModal(`
       <form class="modal" id="forge-site-form" novalidate>
         <div class="modal-header">
-          <h2>${icon("zap")} ${t("srv_create_site_title", "Create Remote Site")}</h2>
-          <p>${t("srv_provision_desc", "Creates /var/www/<domain> isolated atomic releases, Nginx vhost, and database.")}</p>
+          <h2>${icon("rocket")} ${t("srv_deploy_any_app", "Deploy Any App to VPS")}</h2>
+          <p>${t("srv_universal_wizard_desc", "Deploy Laravel, Node SSR (Next/Nuxt/Nest), Static SPAs (Vite/React), Python (Django/FastAPI), or Docker apps with zero-downtime releases.")}</p>
         </div>
         <div class="modal-body">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;">
+            <span id="uds-pf-summary" class="muted" style="font-size:12px;">${t("srv_pf_hint", "Optional: run pre-flight to verify server tools, RAM & free port.")}</span>
+            <button type="button" class="btn sm ghost" id="uds-pf-btn">${icon("shield")} ${t("srv_preflight_btn", "Pre-Flight Check")}</button>
+          </div>
+
           <div class="grid-2">
-            <label class="field"><span>${t("srv_domain_label", "Domain Name")}</span><input name="domain" placeholder="app.example.com" required spellcheck="false"></label>
-            <label class="field"><span>${t("srv_php_label", "PHP Version")}</span>
+            <label class="field"><span>${t("srv_stack_label", "Application Stack")}</span>
+              <select name="stack" id="uds-stack" class="input sm">
+                <option value="laravel" selected>Laravel / PHP</option>
+                <option value="node_ssr">Node SSR (Next / Nuxt / Nest / Express)</option>
+                <option value="static">Static SPA (Vite / React / Vue / HTML)</option>
+                <option value="python">Python (Django / FastAPI)</option>
+                <option value="docker">Docker / Docker Compose</option>
+              </select>
+            </label>
+            <label class="field"><span>${t("srv_source_mode_label", "Deployment Source")}</span>
+              <select name="source_mode" id="uds-source-mode" class="input sm">
+                <option value="git" selected>${t("srv_src_git", "Git Repository (Pull on Server)")}</option>
+                <option value="local_source">${t("srv_src_local_upload", "Upload Local Project (Build on VPS)")}</option>
+                <option value="local_artifact">${t("srv_src_local_artifact", "Build Locally -> Upload Artifact")}</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="uds-git-section">
+            <label class="field"><span>${t("srv_repo_label", "Git Repository URL")}</span>
+              <div style="display:flex;gap:8px;">
+                <select id="fs-repo-picker" class="input sm" style="width:190px;">${repoOptions}</select>
+                <input name="repo_url" placeholder="git@github.com:owner/repo.git" style="flex:1;" spellcheck="false">
+              </div>
+            </label>
+            <div class="grid-2" style="align-items:center;">
+              <label class="field"><span>${t("srv_branch_label", "Branch")}</span><input name="branch" value="main" spellcheck="false"></label>
+              <label class="checkbox" style="margin-top:14px;"><input type="checkbox" name="setup_deploy_key" checked><span>${t("srv_setup_deploy_key", "Auto-register SSH Deploy Key on GitHub")}</span></label>
+            </div>
+          </div>
+
+          <div id="uds-local-section" style="display:none;">
+            <div class="grid-2">
+              <label class="field"><span>${t("srv_local_site_label", "Local Workspace Site")}</span>
+                <select name="local_site" id="uds-local-site" class="input sm">${localOptions}</select>
+              </label>
+              <label class="field"><span>${t("srv_local_path_label", "Or Custom Local Folder")}</span>
+                <div style="display:flex;gap:6px;">
+                  <input name="local_path" id="uds-local-path" class="input sm" placeholder="/home/user/projects/myapp" spellcheck="false">
+                  <button type="button" class="btn sm" id="uds-inspect-btn">${t("srv_inspect_btn", "Inspect")}</button>
+                </div>
+              </label>
+            </div>
+            <div id="uds-local-artifact-wrap" style="display:none;">
+              <label class="field"><span>${t("srv_local_build_cmd", "Local Build Command")}</span>
+                <input name="local_build_cmd" id="uds-local-build" class="input sm mono" placeholder="npm run build" value="npm run build" spellcheck="false">
+              </label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <label class="field"><span>${t("srv_domain_label", "Domain Name")}</span><input name="domain" id="uds-domain" placeholder="app.example.com" required spellcheck="false"></label>
+            <label class="field"><span>${t("srv_remote_path_label", "Server Deploy Path")}</span><input name="path" id="uds-path" placeholder="/var/www/app.example.com" spellcheck="false"></label>
+          </div>
+
+          <div class="grid-3">
+            <label class="field"><span>${t("srv_layout_label", "Deploy Layout")}</span>
+              <select name="deploy_layout" class="input sm">
+                <option value="inplace" selected>${t("srv_layout_inplace", "Direct Folder (/var/www/project)")}</option>
+                <option value="atomic">${t("srv_layout_atomic", "Atomic Releases (releases/current)")}</option>
+              </select>
+            </label>
+            <label class="field" id="uds-php-wrap"><span>${t("srv_php_label", "PHP Version")}</span>
               <select name="php" class="input sm">
                 <option value="8.3" selected>PHP 8.3</option>
                 <option value="8.4">PHP 8.4</option>
                 <option value="8.2">PHP 8.2</option>
               </select>
             </label>
-          </div>
-          <div class="grid-2">
-            <label class="field"><span>${t("srv_db_engine_label", "Database Engine")}</span>
-              <select name="db_engine" class="input sm">
-                <option value="mysql" selected>MySQL / MariaDB</option>
-                <option value="pgsql">PostgreSQL</option>
-                <option value="none">None</option>
-              </select>
+            <label class="field" id="uds-port-wrap" style="display:none;"><span>${t("srv_port_label", "App Internal Port")}</span>
+              <input name="port" id="uds-port" class="input sm mono" type="number" value="3000" min="80" max="65535">
             </label>
-            <label class="field"><span>${t("srv_db_name_label", "Database Name (Optional)")}</span><input name="db_name" placeholder="Leave blank to auto-name" spellcheck="false"></label>
+            <label class="field" id="uds-public-wrap" style="display:none;"><span>${t("srv_public_dir_label", "Static Output Dir")}</span>
+              <input name="public_dir" id="uds-public-dir" class="input sm mono" value="dist" placeholder="dist or build">
+            </label>
+            <label class="field"><span>${t("srv_health_path_label", "Health Check Path")}</span>
+              <input name="health_path" id="uds-health" class="input sm mono" value="/up" placeholder="/up or /">
+            </label>
           </div>
-          <label class="field"><span>${t("srv_repo_label", "Git Repository URL")}</span>
-            <div style="display:flex;gap:8px;">
-              <select id="fs-repo-picker" class="input sm" style="width:200px;">${repoOptions}</select>
-              <input name="repo_url" placeholder="git@github.com:owner/repo.git" style="flex:1;" spellcheck="false">
+
+          <div id="uds-db-wrap" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-top:6px;">
+            <div class="grid-2" style="gap:10px;">
+              <label class="field" style="margin:0;"><span>${t("srv_db_engine_label", "Database Engine")}</span>
+                <select name="db_engine" id="uds-db-engine" class="input sm">
+                  <option value="mysql" selected>MySQL / MariaDB</option>
+                  <option value="pgsql">PostgreSQL</option>
+                  <option value="none">None (Skip Database)</option>
+                </select>
+              </label>
+              <label class="field" id="uds-db-mode-wrap" style="margin:0;"><span>${t("srv_db_mode_label", "Database Setup Mode")}</span>
+                <select name="db_mode" id="uds-db-mode" class="input sm">
+                  <option value="create" selected>${t("srv_db_mode_create", "Create / Sync Database & User on Server")}</option>
+                  <option value="existing">${t("srv_db_mode_existing", "Use Existing Credentials (.env only)")}</option>
+                </select>
+              </label>
             </div>
-          </label>
-          <div class="grid-2">
-            <label class="field"><span>${t("srv_branch_label", "Branch")}</span><input name="branch" value="main" spellcheck="false"></label>
-            <label class="field"><span>${t("srv_cf_zone_label", "Cloudflare DNS Zone")}</span><select name="cf_zone" class="input sm">${zoneOptions}</select></label>
+            <div id="uds-db-details" style="margin-top:10px;">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                <label class="field" style="margin:0;">
+                  <span style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>${t("srv_db_name_label", "Database Name")}</span>
+                    <select id="uds-existing-dbs" class="input sm" style="width:auto;height:22px;padding:0 6px;font-size:11px;">
+                      <option value="">${t("srv_db_pick_existing", "— Pick existing on server —")}</option>
+                    </select>
+                  </span>
+                  <input name="db_name" id="uds-db-name" class="input sm mono" placeholder="Leave blank to auto-name" spellcheck="false">
+                </label>
+                <label class="field" style="margin:0;"><span>${t("srv_db_user_label", "Database Username")}</span>
+                  <input name="db_user" id="uds-db-user" class="input sm mono" placeholder="Leave blank to match DB name" spellcheck="false">
+                </label>
+              </div>
+              <div style="display:grid;grid-template-columns:1.4fr 0.8fr 0.6fr;gap:10px;margin-top:8px;">
+                <label class="field" style="margin:0;">
+                  <span style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>${t("srv_db_pass_label", "Database Password")}</span>
+                    <button type="button" class="btn xs" id="uds-gen-pass" style="padding:1px 6px;font-size:10px;">${icon("key")} ${t("srv_db_gen_pass", "Generate")}</button>
+                  </span>
+                  <input name="db_pass" id="uds-db-pass" class="input sm mono" placeholder="Auto-generate or keep existing" spellcheck="false">
+                </label>
+                <label class="field" style="margin:0;"><span>${t("srv_db_host_label", "DB Host")}</span>
+                  <input name="db_host" id="uds-db-host" class="input sm mono" value="127.0.0.1" placeholder="127.0.0.1">
+                </label>
+                <label class="field" style="margin:0;"><span>${t("srv_db_port_label", "DB Port")}</span>
+                  <input name="db_port" id="uds-db-port" class="input sm mono" value="3306" placeholder="3306">
+                </label>
+              </div>
+            </div>
           </div>
-          <label class="checkbox" style="margin-top:8px;">
-            <input type="checkbox" name="cf_proxied" checked>
-            <span>${t("srv_cf_proxied", "Cloudflare Proxy (CDN + DDoS)")}</span>
-          </label>
+
+          <div class="grid-2" style="align-items:center;">
+            <label class="field"><span>${t("srv_cf_zone_label", "Cloudflare DNS Zone")}</span><select name="cf_zone" class="input sm">${zoneOptions}</select></label>
+            <div style="display:flex;flex-direction:column;gap:4px;margin-top:10px;">
+              <label class="checkbox"><input type="checkbox" name="create_site" checked><span>${t("srv_create_nginx_site", "Configure Nginx vhost & directories")}</span></label>
+              <label class="checkbox"><input type="checkbox" name="auto_rollback" checked><span>${t("srv_auto_rollback_label", "Auto-rollback on failed health check")}</span></label>
+              <label class="checkbox"><input type="checkbox" name="cf_proxied" checked><span>${t("srv_cf_proxied", "Cloudflare Proxy (CDN + DDoS)")}</span></label>
+            </div>
+          </div>
+
+          <details style="margin-top:8px;">
+            <summary class="muted" style="cursor:pointer;font-size:13px;">${t("srv_recipe_summary", "Customize Pipeline Recipe (Install / Build / Migrate / Start)")}</summary>
+            <div class="grid-2" style="gap:8px;margin-top:8px;">
+              <label class="field" style="margin:0;"><span>Install Command</span><input name="install_cmd" id="uds-install-cmd" class="input sm mono" placeholder="Auto"></label>
+              <label class="field" style="margin:0;"><span>Build Command</span><input name="build_cmd" id="uds-build-cmd" class="input sm mono" placeholder="Auto"></label>
+              <label class="field" style="margin:0;"><span>Migrate Command</span><input name="migrate_cmd" id="uds-migrate-cmd" class="input sm mono" placeholder="Optional"></label>
+              <label class="field" style="margin:0;"><span>Start Command</span><input name="start_cmd" id="uds-start-cmd" class="input sm mono" placeholder="Optional"></label>
+            </div>
+          </details>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" data-dismiss>${t("cancel", "Cancel")}</button>
-          <button type="submit" class="btn primary">${icon("plus")} ${t("srv_create_site_btn", "Create Site")}</button>
+          <button type="submit" class="btn primary">${icon("rocket")} ${t("srv_deploy_btn", "Deploy Now")}</button>
         </div>
       </form>`, (root) => {
       const form = $("#forge-site-form", root);
+      const stackSel = $("#uds-stack", form);
+      const srcSel = $("#uds-source-mode", form);
+      const domainInp = $("#uds-domain", form);
+      const pathInp = $("#uds-path", form);
+      let pathEdited = false;
+
+      const dbEngineSel = $("#uds-db-engine", form);
+      const dbDetailsEl = $("#uds-db-details", form);
+      const dbModeWrapEl = $("#uds-db-mode-wrap", form);
+      let serverDbInfo = null;
+
+      function syncDbVisibility() {
+        const eng = dbEngineSel.value;
+        const active = eng !== "none";
+        dbDetailsEl.style.display = active ? "block" : "none";
+        dbModeWrapEl.style.display = active ? "block" : "none";
+        if (active) {
+          $("#uds-db-port", form).value = eng === "pgsql" ? "5432" : "3306";
+          const picker = $("#uds-existing-dbs", form);
+          if (picker && serverDbInfo) {
+            const list = eng === "pgsql" ? (serverDbInfo.pgsql_databases || []) : (serverDbInfo.mysql_databases || []);
+            picker.innerHTML = `<option value="">${t("srv_db_pick_existing", "— Pick existing on server —")} (${list.length})</option>` +
+              list.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
+          }
+        }
+      }
+
+      function syncVisibility() {
+        const st = stackSel.value;
+        const sm = srcSel.value;
+        $("#uds-git-section", form).style.display = sm === "git" ? "block" : "none";
+        $("#uds-local-section", form).style.display = sm === "git" ? "none" : "block";
+        $("#uds-local-artifact-wrap", form).style.display = sm === "local_artifact" ? "block" : "none";
+        $("#uds-php-wrap", form).style.display = st === "laravel" ? "block" : "none";
+        $("#uds-port-wrap", form).style.display = (st === "node_ssr" || st === "python" || st === "docker") ? "block" : "none";
+        $("#uds-public-wrap", form).style.display = st === "static" ? "block" : "none";
+        if (st === "static" && !dbEngineSel.dataset.edited) {
+          dbEngineSel.value = "none";
+        } else if ((st === "laravel" || st === "python") && dbEngineSel.value === "none" && !dbEngineSel.dataset.edited) {
+          dbEngineSel.value = "mysql";
+        }
+        syncDbVisibility();
+        if (st === "python" && $("#uds-port", form).value === "3000") $("#uds-port", form).value = "8000";
+        if (st === "node_ssr" && $("#uds-port", form).value === "8000") $("#uds-port", form).value = "3000";
+        if (!$("#uds-health", form).dataset.edited) {
+          $("#uds-health", form).value = st === "laravel" ? "/up" : "/";
+        }
+      }
+
+      async function inspectLocalSelection() {
+        const local_site = $("#uds-local-site", form).value;
+        const local_path = $("#uds-local-path", form).value.trim();
+        if (!local_site && !local_path) return;
+        try {
+          const det = await LD.call("deploy_inspect_local", { local_site, local_path });
+          if (!det || !det.ok) return toast("error", "Inspection failed", det?.error || "Folder not found");
+          $("#uds-local-path", form).value = det.path || local_path;
+          if (det.stack) stackSel.value = det.stack;
+          if (det.port) $("#uds-port", form).value = det.port;
+          if (det.public_dir) $("#uds-public-dir", form).value = det.public_dir;
+          if (det.health_path && !$("#uds-health", form).dataset.edited) $("#uds-health", form).value = det.health_path;
+          if (det.install_cmd) $("#uds-install-cmd", form).value = det.install_cmd;
+          if (det.build_cmd) $("#uds-build-cmd", form).value = det.build_cmd;
+          if (det.local_build_cmd) $("#uds-local-build", form).value = det.local_build_cmd;
+          if (det.start_cmd) $("#uds-start-cmd", form).value = det.start_cmd;
+          if (!domainInp.value && det.name) {
+            domainInp.value = `${det.name.toLowerCase().replace(/[^a-z0-9-]/g, "-")}.local`;
+            if (!pathEdited) pathInp.value = `/var/www/${domainInp.value}`;
+          }
+          syncVisibility();
+          toast("success", `Detected ${det.framework || det.stack}`, `Suggested port ${det.port}`);
+        } catch (err) {
+          toast("error", "Inspection failed", err.message);
+        }
+      }
+
+      syncVisibility();
+      (async () => {
+        try {
+          serverDbInfo = await LD.call("server_db_info", { server: S.current, path: "" });
+          if (form.isConnected) syncDbVisibility();
+        } catch {}
+      })();
       $("[data-dismiss]", form).addEventListener("click", closeModal);
+      stackSel.addEventListener("change", syncVisibility);
+      srcSel.addEventListener("change", syncVisibility);
+      dbEngineSel.addEventListener("change", () => {
+        dbEngineSel.dataset.edited = "1";
+        syncDbVisibility();
+      });
+      $("#uds-existing-dbs", form).addEventListener("change", (ev) => {
+        const val = ev.target.value;
+        if (val) {
+          $("#uds-db-name", form).value = val;
+          if (!$("#uds-db-user", form).value) $("#uds-db-user", form).value = val.slice(0, 28);
+        }
+      });
+      $("#uds-gen-pass", form).addEventListener("click", () => {
+        const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        let out = "";
+        for (let i = 0; i < 20; i++) out += chars[Math.floor(Math.random() * chars.length)];
+        $("#uds-db-pass", form).value = out;
+      });
+      $("#uds-health", form).addEventListener("input", () => { $("#uds-health", form).dataset.edited = "1"; });
+      pathInp.addEventListener("input", () => { pathEdited = true; });
+      domainInp.addEventListener("input", () => {
+        if (!pathEdited) pathInp.value = domainInp.value.trim() ? `/var/www/${domainInp.value.trim()}` : "";
+      });
       $("#fs-repo-picker", form).addEventListener("change", (e) => {
         if (e.target.value) form.elements.repo_url.value = e.target.value;
       });
+      $("#uds-local-site", form).addEventListener("change", inspectLocalSelection);
+      $("#uds-inspect-btn", form).addEventListener("click", inspectLocalSelection);
+      $("#uds-pf-btn", form).addEventListener("click", async () => {
+        const sum = $("#uds-pf-summary", form);
+        sum.textContent = "Checking VPS readiness…";
+        try {
+          const pf = await LD.call("remote_preflight", {
+            server: S.current,
+            stack: stackSel.value,
+            path: pathInp.value.trim() || "/var/www",
+          });
+          S.preflight = pf;
+          const sys = pf.sys || {};
+          if (pf.suggested_port) $("#uds-port", form).value = pf.suggested_port;
+          const warnCnt = (pf.checks || []).filter((c) => c.status !== "ok" && c.status !== "pass").length;
+          sum.innerHTML = `RAM: <b>${esc(sys.ram_mb || "?")} MB</b> · Free port: <b class="mono">${esc(pf.suggested_port || 3000)}</b> · ${warnCnt ? `<span class="chip warn">${warnCnt} notice(s)</span>` : `<span class="chip ok">Ready</span>`}`;
+        } catch (err) {
+          sum.textContent = `Check failed: ${err.message}`;
+        }
+      });
+
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const f = form.elements;
         const domain = f.domain.value.trim();
-        if (!domain) return toast("error", "Domain required", "Please enter a valid domain name.");
-        const php = f.php.value;
-        const db_engine = f.db_engine.value;
-        const db_name = f.db_name.value.trim();
-        const repo_url = f.repo_url.value.trim();
-        const branch = f.branch.value.trim() || "main";
-        const cf_zone = f.cf_zone.value;
-        const cf_proxied = f.cf_proxied.checked;
+        const stack = f.stack.value;
+        const source_mode = f.source_mode.value;
+        const remotePath = f.path.value.trim() || (domain ? `/var/www/${domain}` : "");
+        if (!domain && !remotePath) return toast("error", "Domain or Path required", "Enter a domain name or remote deployment path.");
+        if (source_mode === "git" && !f.repo_url.value.trim()) return toast("error", "Repository required", "Enter a Git repository URL.");
+        if (source_mode !== "git" && !f.local_site.value && !f.local_path.value.trim()) {
+          return toast("error", "Local source required", "Pick a local workspace site or enter a folder path.");
+        }
 
+        const payload = {
+          domain,
+          path: remotePath,
+          stack,
+          source_mode,
+          deploy_layout: f.deploy_layout.value,
+          repo_url: f.repo_url.value.trim(),
+          branch: f.branch.value.trim() || "main",
+          local_site: f.local_site.value,
+          local_path: f.local_path.value.trim(),
+          local_build_cmd: f.local_build_cmd.value.trim(),
+          port: +f.port.value || (stack === "python" ? 8000 : 3000),
+          public_dir: f.public_dir.value.trim() || "dist",
+          php: f.php.value,
+          create_site: f.create_site.checked,
+          db_engine: f.db_engine.value,
+          db_mode: f.db_mode ? f.db_mode.value : "create",
+          db_name: f.db_name.value.trim(),
+          db_user: f.db_user ? f.db_user.value.trim() : "",
+          db_pass: f.db_pass ? f.db_pass.value : "",
+          db_host: f.db_host ? f.db_host.value.trim() || "127.0.0.1" : "127.0.0.1",
+          db_port: f.db_port ? f.db_port.value.trim() : "",
+          cf_zone: f.cf_zone.value,
+          cf_proxied: f.cf_proxied.checked,
+          setup_deploy_key: f.setup_deploy_key.checked,
+          health_path: f.health_path.value.trim() || "/",
+          auto_rollback: f.auto_rollback.checked,
+          recipe: {
+            install_cmd: f.install_cmd.value.trim(),
+            build_cmd: f.build_cmd.value.trim(),
+            migrate_cmd: f.migrate_cmd.value.trim(),
+            start_cmd: f.start_cmd.value.trim(),
+            public_dir: f.public_dir.value.trim() || (stack === "laravel" ? "public" : "dist"),
+            health_path: f.health_path.value.trim() || "/",
+            auto_rollback: f.auto_rollback.checked,
+          },
+        };
         closeModal();
-
-        // 1. Cloudflare DNS setup if zone selected
-        if (cf_zone) {
-          try {
-            toast("success", "Creating Cloudflare DNS record…");
-            await LD.call("forge_dns_setup", { zone_id: cf_zone, domain, server_ip: server().host, proxied: cf_proxied });
-          } catch (err) {
-            toast("error", "Cloudflare DNS failed", err.message);
-          }
-        }
-
-        // 2. Deploy key on server and GitHub if repo is provided
-        if (repo_url) {
-          try {
-            const m = repo_url.match(/[:/]([^/]+\/[^/.]+)(\.git)?$/);
-            const ghRepo = m ? m[1] : "";
-            await LD.call("forge_deploy_key", { server: S.current, domain, github_repo: ghRepo });
-          } catch {}
-        }
-
-        // 3. Create site task
-        await runRemote("forge-site-create", { domain, php, db_engine, db_name, repo_url, branch });
+        await startUniversalDeploy(payload);
         loadSites();
       });
     });
@@ -1035,6 +1863,31 @@ const Servers = (() => {
       return runRemote("forge-provision", {});
     }
     if (d("[data-forge-new-site]")) return forgeSiteModal();
+    if (d("[data-universal-preflight]")) {
+      return openPreFlightModal(S.site ? mapSiteTypeToStack(S.site.type) : "", S.site ? S.site.path : "/var/www");
+    }
+    if (d("[data-universal-env-sync]")) {
+      if (S.site) return openEnvSyncModal(S.site);
+      return;
+    }
+    if (d("[data-universal-save-recipe]")) {
+      if (!S.site) return;
+      const p = collectDrawerDeployPayload();
+      try {
+        await LD.call("deploy_recipe_save", { server: S.current, ...p });
+        toast("success", "Deploy recipe saved");
+      } catch (err) {
+        toast("error", "Couldn't save recipe", err.message);
+      }
+      return;
+    }
+    if (d("[data-universal-site-deploy]")) {
+      if (!S.site) return;
+      const p = collectDrawerDeployPayload();
+      if (p.source_mode === "git" && !p.repo_url) return toast("error", "Repository required", "Enter a Git repository URL or switch to Local upload.");
+      if (p.source_mode !== "git" && !p.local_site && !p.local_path) return toast("error", "Local folder required", "Select a local workspace site or enter its folder path.");
+      return startUniversalDeploy({ ...p, create_site: false });
+    }
     if (d("[data-forge-do-deploy]")) {
       const repo = $("#fd-repo")?.value?.trim() || "";
       const branch = $("#fd-branch")?.value?.trim() || "main";
@@ -1048,7 +1901,7 @@ const Servers = (() => {
         confirm: window.t("srv_rollback_btn", "Rollback"),
         message: `Rollback ${esc(S.site.name)} to release <b>${esc(rel)}</b>?`
       }))) return;
-      return runRemote("forge-rollback", { path: S.site.path, release: rel, php: S.site.php || "8.3" });
+      return runRemote("forge-universal-rollback", { path: S.site.path, release: rel, php: S.site.php || "8.3" });
     }
     if (d("[data-forge-save-worker]")) {
       const queue = $("#fw-queue")?.value?.trim() || "default";
@@ -1112,7 +1965,22 @@ const Servers = (() => {
     if ((el = d("[data-srv-url]"))) { e.stopPropagation(); return api("open", { target: "url", url: el.dataset.srvUrl }); }
     if ((el = d("[data-srv-deploy]"))) {
       e.stopPropagation();
-      const site = S.sites[+el.dataset.srvDeploy];
+      const idx = +el.dataset.srvDeploy;
+      const site = S.sites[idx];
+      try {
+        const rec = await LD.call("deploy_recipe_get", { server: S.current, path: site.path, site_name: site.name });
+        const entry = rec?.entry || {};
+        if (entry.repo_url || entry.local_path) {
+          const layoutMode = entry.deploy_layout === "atomic" ? "inplace" : (entry.deploy_layout || "inplace");
+          if (!(await confirmModal({ title: `Deploy ${site.name}?`, confirm: window.t("srv_deploy_btn", "Deploy Now"), message: `Runs ${esc(entry.stack || mapSiteTypeToStack(site.type))} deployment in <b>${esc(site.path)}</b> on ${esc(server().name)}.` }))) return;
+          return startUniversalDeploy({ ...entry, deploy_layout: layoutMode, server: S.current, path: site.path, domain: (site.domains && site.domains[0]) || entry.domain || site.name, site_name: site.name, create_site: false });
+        }
+      } catch {}
+      if (site.is_atomic) {
+        openSite(idx);
+        S.siteTab = "deployments";
+        return renderSite();
+      }
       if (!(await confirmModal({ title: `Deploy ${site.name}?`, confirm: "Deploy", message: `Runs ${DEPLOY_STEPS[site.type] || DEPLOY_STEPS.node} in <b>${esc(site.path)}</b> on ${esc(server().name)}.` }))) return;
       return runRemote("remote-deploy", sitePayload(site));
     }
@@ -1182,7 +2050,9 @@ const Servers = (() => {
           }
         case "log": S.siteTab = "logs"; return renderSite();
         case "log-refresh": return loadLog(true);
-        case "deploy": return runRemote("remote-deploy", sitePayload(site));
+        case "deploy":
+          if (site.is_atomic) { S.siteTab = "deployments"; return renderSite(); }
+          return runRemote("remote-deploy", sitePayload(site));
         case "restart": return runRemote("remote-restart", sitePayload(site));
         case "install": case "build": return runRemote("remote-app", { ...sitePayload(site), op: el.dataset.rsa });
         case "pull": return runRemote("remote-git", { path: site.path, op: "pull" });

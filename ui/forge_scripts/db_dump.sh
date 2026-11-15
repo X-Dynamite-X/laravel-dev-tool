@@ -11,12 +11,12 @@ if [ -z "$APP_DIR" ]; then
 fi
 
 ENV_FILE=""
-if [ -f "$APP_DIR/shared/.env" ]; then
+if [ -f "$APP_DIR/.env" ]; then
+  ENV_FILE="$APP_DIR/.env"
+elif [ -f "$APP_DIR/shared/.env" ]; then
   ENV_FILE="$APP_DIR/shared/.env"
 elif [ -f "$APP_DIR/current/.env" ]; then
   ENV_FILE="$APP_DIR/current/.env"
-elif [ -f "$APP_DIR/.env" ]; then
-  ENV_FILE="$APP_DIR/.env"
 else
   echo "Error: Could not find .env file in $APP_DIR" >&2
   exit 1

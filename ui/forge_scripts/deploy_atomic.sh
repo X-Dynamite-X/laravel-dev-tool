@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ui/forge_scripts/deploy_atomic.sh - Zero-downtime atomic deployment for Laravel apps
 set -euo pipefail
+{
+exec </dev/null
 
 APP_DIR="${1:-}"
 REPO_URL="${2:-}"
@@ -11,6 +13,18 @@ if [ -z "$APP_DIR" ] || [ -z "$REPO_URL" ]; then
   echo "Error: APP_DIR and REPO_URL are required." >&2
   echo "Usage: deploy_atomic.sh <APP_DIR> <REPO_URL> [BRANCH] [PHP_VERSION]" >&2
   exit 1
+fi
+
+export GIT_TERMINAL_PROMPT=0
+DOMAIN_HOST="$(basename "$APP_DIR")"
+KEY_FILE="$HOME/.ssh/ld_${DOMAIN_HOST//./_}"
+if [ -f "$KEY_FILE" ]; then
+  export GIT_SSH_COMMAND="ssh -i \"$KEY_FILE\" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+  if [[ "$REPO_URL" =~ ^https?://github\.com/([^/]+/[^/.]+)(\.git)?$ ]]; then
+    REPO_URL="git@github.com:${BASH_REMATCH[1]}.git"
+  fi
+else
+  export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new}"
 fi
 
 if [ ! -d "$APP_DIR/shared" ]; then
@@ -45,7 +59,12 @@ ln -sfn "$APP_DIR/shared/storage" "$REL_DIR/storage"
 
 cd "$REL_DIR"
 
-# 3. Generate APP_KEY if missing in .env
+# 3. Ensure CACHE_STORE is present for Laravel 11+ & generate APP_KEY if missing in .env
+if [ -f "$REL_DIR/.env" ]; then
+  if ! grep -q '^CACHE_STORE=' "$REL_DIR/.env" 2>/dev/null; then
+    echo "CACHE_STORE=redis" >> "$REL_DIR/.env"
+  fi
+fi
 if grep -qE '^APP_KEY=\s*$' "$REL_DIR/.env" 2>/dev/null; then
   echo "==> Generating application key..."
   "$PHP_BIN" artisan key:generate --force
@@ -95,3 +114,5 @@ echo "==> Pruning old releases (keeping latest 5)..."
 find "$APP_DIR/releases" -mindepth 1 -maxdepth 1 -type d | sort -r | tail -n +6 | xargs -r rm -rf
 
 echo "==> Deployment successful! Active release: $RELEASE_ID 🎉"
+exit 0
+}

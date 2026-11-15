@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ui/forge_scripts/create_site.sh - Create a remote site with directory structure, Nginx vhost, and database
 set -euo pipefail
+{
+exec </dev/null
 
 DOMAIN="${1:-}"
 PHP_VERSION="${2:-8.3}"
@@ -115,9 +117,12 @@ if [ -n "$DB_NAME" ] && [ -n "$DB_USER" ] && [ -n "$DB_PASS" ]; then
   if [ "$DB_ENGINE" = "mysql" ] || [ "$DB_ENGINE" = "mariadb" ]; then
     if command -v mysql >/dev/null 2>&1; then
       mysql -e "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" || true
-      mysql -e "CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';" || true
-      mysql -e "ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';" || true
-      mysql -e "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost'; FLUSH PRIVILEGES;" || true
+      for db_host_target in localhost 127.0.0.1; do
+        mysql -e "CREATE USER IF NOT EXISTS '$DB_USER'@'$db_host_target' IDENTIFIED BY '$DB_PASS';" || true
+        mysql -e "ALTER USER '$DB_USER'@'$db_host_target' IDENTIFIED BY '$DB_PASS';" || true
+        mysql -e "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'$db_host_target';" || true
+      done
+      mysql -e "FLUSH PRIVILEGES;" || true
       echo "==> MySQL database $DB_NAME and user $DB_USER ready."
     fi
   elif [ "$DB_ENGINE" = "pgsql" ] || [ "$DB_ENGINE" = "postgresql" ]; then
@@ -155,6 +160,7 @@ DB_USERNAME=${DB_USER:-laravel}
 DB_PASSWORD=${DB_PASS:-secret}
 
 BROADCAST_DRIVER=log
+CACHE_STORE=redis
 CACHE_DRIVER=redis
 FILESYSTEM_DISK=local
 QUEUE_CONNECTION=redis
@@ -172,3 +178,5 @@ ENV
 fi
 
 echo "==> Site $DOMAIN setup complete! 🚀"
+exit 0
+}

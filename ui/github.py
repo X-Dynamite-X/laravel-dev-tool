@@ -2304,6 +2304,9 @@ class GitHubClient:
         }
         res = self._request(f"/repos/{owner.strip()}/{repo.strip()}/keys", method="POST", data=data)
         if not res.get("ok"):
+            err_msg = str(res.get("error") or "").lower()
+            if res.get("status_code") == 422 and ("already in use" in err_msg or "validation failed" in err_msg):
+                return {"ok": True, "already_exists": True, "title": title}
             return res
         return {"ok": True, "id": (res.get("data") or {}).get("id"), "title": title}
 
@@ -2925,6 +2928,537 @@ class GitHubClient:
             "site_name": dest.name,
             "repo_full_name": repo_part,
         }
+
+    # ── CI/CD Workflows, Actions Secrets/Variables & Environments ────────────
+
+    @staticmethod
+    def _validate_env_key_name(name: str, kind: str = "key") -> str:
+        clean = (name or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean):
+            raise ValueError(f"Invalid {kind} name '{name}': use letters, digits, and underscores only (cannot start with a digit).")
+        if clean.upper().startswith("GITHUB_"):
+            raise ValueError(f"{kind.capitalize()} name '{clean}' cannot start with 'GITHUB_' (reserved by GitHub Actions).")
+        return clean
+
+    @staticmethod
+    def _seal_secret(public_key_b64: str, secret_value: str) -> str:
+        """Encrypt a secret value using GitHub's Libsodium X25519 SealedBox public key."""
+        try:
+            from nacl import encoding, public
+        except ImportError as exc:
+            raise RuntimeError(
+                "PyNaCl (python3-nacl) is required to encrypt GitHub Actions Secrets. "
+                "Install it with: sudo apt install python3-nacl (or pip install pynacl)."
+            ) from exc
+        pub = public.PublicKey(public_key_b64.encode("utf-8"), encoding.Base64Encoder())
+        box = public.SealedBox(pub)
+        encrypted = box.encrypt((secret_value or "").encode("utf-8"))
+        return base64.b64encode(encrypted).decode("utf-8")
+
+    def _actions_scope_prefix(self, owner: str, repo: str, env_name: str = "") -> str:
+        o, r = _split_repo(owner, repo)
+        env_clean = (env_name or "").strip()
+        if env_clean:
+            enc_env = urllib.parse.quote(env_clean, safe="")
+            return f"/repos/{o}/{r}/environments/{enc_env}"
+        return f"/repos/{o}/{r}/actions"
+
+    def get_repo_capabilities(self, owner: str, repo: str) -> dict[str, Any]:
+        """Inspect user permissions & token scopes on a repository to guard write controls."""
+        o, r = _split_repo(owner, repo)
+        repo_res = self.get_repo(o, r)
+        if not repo_res.get("ok"):
+            return repo_res
+        meta = repo_res.get("repo") or {}
+        perms = meta.get("permissions") or {}
+        admin = bool(perms.get("admin"))
+        maintain = bool(perms.get("maintain"))
+        push = bool(perms.get("push"))
+        role = "admin" if admin else "maintain" if maintain else "write" if push else "read"
+
+        status = self.get_status()
+        scopes = status.get("scopes") or []
+        token_raw = (self.load_credentials().get("token") or "").strip()
+        is_classic = token_raw.startswith(("ghp_", "gho_")) or bool(scopes)
+
+        can_push_code = bool(admin or maintain or push)
+        missing_scopes = []
+        if is_classic:
+            has_workflow_scope = "workflow" in scopes
+            if can_push_code and not has_workflow_scope:
+                missing_scopes.append("workflow")
+            if not any(s in scopes for s in ("repo", "public_repo")):
+                missing_scopes.append("repo")
+        else:
+            has_workflow_scope = True  # Fine-grained PATs do not emit X-OAuth-Scopes
+
+        can_manage_secrets = bool(admin or maintain)
+        can_manage_variables = bool(admin or maintain)
+
+        # Lightweight probe for Actions Secrets/Variables access when user has admin/maintain
+        if can_manage_secrets:
+            probe = self._request(f"/repos/{o}/{r}/actions/secrets?per_page=1", method="GET")
+            if not probe.get("ok") and probe.get("status_code") in (403, 404):
+                can_manage_secrets = False
+
+        if can_manage_variables:
+            probe_v = self._request(f"/repos/{o}/{r}/actions/variables?per_page=1", method="GET")
+            if not probe_v.get("ok") and probe_v.get("status_code") in (403, 404):
+                can_manage_variables = False
+
+        can_edit_workflows = bool(can_push_code and has_workflow_scope)
+        reason = ""
+        if not can_push_code:
+            reason = "You have read-only access to this repository. Push or Admin permissions are required."
+        elif not can_manage_secrets:
+            reason = "Admin or Maintainer permissions (with Actions/Secrets token access) are required to manage Actions Secrets & Variables."
+        elif "workflow" in missing_scopes:
+            reason = "Your classic GitHub token is missing the 'workflow' scope needed to create/update .github/workflows/*.yml files."
+
+        return {
+            "ok": True,
+            "role": role,
+            "permissions": perms,
+            "scopes": scopes,
+            "is_classic_token": is_classic,
+            "can_push_code": can_push_code,
+            "can_edit_workflows": can_edit_workflows,
+            "can_manage_secrets": can_manage_secrets,
+            "can_manage_variables": can_manage_variables,
+            "can_manage_environments": bool(admin),
+            "missing_scopes": missing_scopes,
+            "read_only_reason": reason,
+        }
+
+    def list_repo_secrets(self, owner: str, repo: str, env_name: str = "") -> dict[str, Any]:
+        """List Actions secrets for a repository or a deployment environment (metadata only)."""
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        res = self._request(f"{prefix}/secrets?per_page=100", method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        secrets = [
+            {"name": s.get("name", ""), "created_at": s.get("created_at", ""), "updated_at": s.get("updated_at", "")}
+            for s in (d.get("secrets") or [])
+            if isinstance(s, dict)
+        ]
+        return {"ok": True, "secrets": secrets, "total_count": d.get("total_count", len(secrets)), "env": env_name or ""}
+
+    def upsert_repo_secret(self, owner: str, repo: str, name: str, value: str, env_name: str = "") -> dict[str, Any]:
+        """Encrypt with Libsodium SealedBox and create or update a repository or environment Actions secret."""
+        clean_name = self._validate_env_key_name(name, "secret")
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        pk_res = self._request(f"{prefix}/secrets/public-key", method="GET")
+        if not pk_res.get("ok"):
+            return pk_res
+        pk_data = pk_res.get("data") or {}
+        key_id = str(pk_data.get("key_id") or "")
+        pub_key = str(pk_data.get("key") or "")
+        if not key_id or not pub_key:
+            return {"ok": False, "error": "Failed to retrieve GitHub Actions public encryption key."}
+        try:
+            sealed = self._seal_secret(pub_key, value)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        put_res = self._request(
+            f"{prefix}/secrets/{urllib.parse.quote(clean_name, safe='')}",
+            method="PUT",
+            data={"encrypted_value": sealed, "key_id": key_id},
+        )
+        if not put_res.get("ok"):
+            return put_res
+        return {"ok": True, "name": clean_name, "env": env_name or ""}
+
+    def delete_repo_secret(self, owner: str, repo: str, name: str, env_name: str = "") -> dict[str, Any]:
+        """Delete a repository or environment Actions secret."""
+        clean_name = self._validate_env_key_name(name, "secret")
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        return self._request(f"{prefix}/secrets/{urllib.parse.quote(clean_name, safe='')}", method="DELETE")
+
+    def list_repo_variables(self, owner: str, repo: str, env_name: str = "") -> dict[str, Any]:
+        """List plain Actions variables for a repository or deployment environment."""
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        res = self._request(f"{prefix}/variables?per_page=100", method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        variables = [
+            {
+                "name": v.get("name", ""),
+                "value": v.get("value", ""),
+                "created_at": v.get("created_at", ""),
+                "updated_at": v.get("updated_at", ""),
+            }
+            for v in (d.get("variables") or [])
+            if isinstance(v, dict)
+        ]
+        return {"ok": True, "variables": variables, "total_count": d.get("total_count", len(variables)), "env": env_name or ""}
+
+    def upsert_repo_variable(self, owner: str, repo: str, name: str, value: str, env_name: str = "") -> dict[str, Any]:
+        """Create or update a plain Actions variable (PATCH existing or POST new)."""
+        clean_name = self._validate_env_key_name(name, "variable")
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        payload = {"name": clean_name, "value": str(value if value is not None else "")}
+        enc_name = urllib.parse.quote(clean_name, safe="")
+        patch_res = self._request(f"{prefix}/variables/{enc_name}", method="PATCH", data=payload)
+        if patch_res.get("ok"):
+            return {"ok": True, "name": clean_name, "value": payload["value"], "updated": True, "env": env_name or ""}
+        if patch_res.get("status_code") == 404:
+            post_res = self._request(f"{prefix}/variables", method="POST", data=payload)
+            if post_res.get("ok"):
+                return {"ok": True, "name": clean_name, "value": payload["value"], "created": True, "env": env_name or ""}
+            return post_res
+        return patch_res
+
+    def delete_repo_variable(self, owner: str, repo: str, name: str, env_name: str = "") -> dict[str, Any]:
+        """Delete a repository or environment Actions variable."""
+        clean_name = self._validate_env_key_name(name, "variable")
+        prefix = self._actions_scope_prefix(owner, repo, env_name)
+        return self._request(f"{prefix}/variables/{urllib.parse.quote(clean_name, safe='')}", method="DELETE")
+
+    def list_environments(self, owner: str, repo: str) -> dict[str, Any]:
+        """List GitHub deployment environments (e.g. production, staging)."""
+        o, r = _split_repo(owner, repo)
+        res = self._request(f"/repos/{o}/{r}/environments?per_page=50", method="GET")
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        envs = [
+            {
+                "id": e.get("id"),
+                "name": e.get("name", ""),
+                "html_url": e.get("html_url", ""),
+                "updated_at": e.get("updated_at", ""),
+            }
+            for e in (d.get("environments") or [])
+            if isinstance(e, dict)
+        ]
+        return {"ok": True, "environments": envs, "total_count": d.get("total_count", len(envs))}
+
+    def upsert_environment(self, owner: str, repo: str, env_name: str) -> dict[str, Any]:
+        """Create or update a deployment environment on GitHub."""
+        o, r = _split_repo(owner, repo)
+        clean_env = (env_name or "").strip()
+        if not clean_env:
+            return {"ok": False, "error": "Environment name is required."}
+        enc_env = urllib.parse.quote(clean_env, safe="")
+        res = self._request(f"/repos/{o}/{r}/environments/{enc_env}", method="PUT", data={})
+        if not res.get("ok"):
+            return res
+        d = res.get("data") or {}
+        return {"ok": True, "name": d.get("name", clean_env), "id": d.get("id")}
+
+    def delete_environment(self, owner: str, repo: str, env_name: str) -> dict[str, Any]:
+        """Delete a deployment environment on GitHub."""
+        o, r = _split_repo(owner, repo)
+        clean_env = (env_name or "").strip()
+        if not clean_env:
+            return {"ok": False, "error": "Environment name is required."}
+        return self._request(f"/repos/{o}/{r}/environments/{urllib.parse.quote(clean_env, safe='')}", method="DELETE")
+
+    def inspect_repo_cicd(self, owner: str, repo: str, ref: str = "") -> dict[str, Any]:
+        """Detect stack from remote repo files and list existing workflow YAMLs."""
+        o, r = _split_repo(owner, repo)
+        branch_ref = (ref or "").strip()
+        if not branch_ref:
+            meta_res = self.get_repo(o, r)
+            branch_ref = (meta_res.get("repo") or {}).get("default_branch") or "main"
+
+        tree_res = self.get_repo_tree(o, r, ref=branch_ref, recursive=False)
+        root_names: set[str] = set()
+        if tree_res.get("ok"):
+            root_names = {str(it.get("path") or "") for it in (tree_res.get("tree") or [])}
+
+        stack = "static"
+        framework = "html"
+        health_path = "/"
+        if "artisan" in root_names:
+            stack, framework, health_path = "laravel", "laravel", "/up"
+        elif "docker-compose.yml" in root_names or "docker-compose.yaml" in root_names or "compose.yml" in root_names or "Dockerfile" in root_names:
+            stack, framework, health_path = "docker", "docker", "/"
+        elif "package.json" in root_names:
+            stack, framework, health_path = "node_ssr", "node", "/"
+            pkg_res = self.get_repo_contents(o, r, "package.json", ref=branch_ref)
+            if pkg_res.get("ok") and pkg_res.get("content"):
+                low = pkg_res["content"].lower()
+                if '"nuxt"' in low:
+                    stack, framework = "node_ssr", "nuxt"
+                elif '"next"' in low:
+                    stack, framework = "node_ssr", "next"
+                elif '"vite"' in low or '"react-scripts"' in low:
+                    stack, framework = "static", "vite"
+        elif "manage.py" in root_names:
+            stack, framework = "python", "django"
+        elif "requirements.txt" in root_names or "pyproject.toml" in root_names:
+            stack, framework = "python", "fastapi"
+
+        workflows = []
+        wf_dir = self.get_repo_contents(o, r, ".github/workflows", ref=branch_ref)
+        if wf_dir.get("ok") and wf_dir.get("kind") == "dir":
+            workflows = [
+                {"name": e.get("name"), "path": e.get("path"), "sha": e.get("sha")}
+                for e in (wf_dir.get("entries") or [])
+                if e.get("type") == "file"
+            ]
+
+        yaml_preview = self.build_cicd_workflow_yaml(
+            stack=stack,
+            branch=branch_ref,
+            strategy="ci_build_upload",
+            environment="",
+            health_path=health_path,
+        )
+        return {
+            "ok": True,
+            "ref": branch_ref,
+            "stack": stack,
+            "framework": framework,
+            "workflows": workflows,
+            "default_yaml": yaml_preview,
+        }
+
+    @staticmethod
+    def build_cicd_workflow_yaml(
+        stack: str = "laravel",
+        branch: str = "main",
+        strategy: str = "ci_build_upload",
+        environment: str = "",
+        health_path: str = "/",
+        php_version: str = "8.3",
+        node_version: str = "20",
+        framework: str = "",
+    ) -> str:
+        """Generate a production GitHub Actions CI/CD deploy workflow tailored to the app stack."""
+        s = (stack or "laravel").strip().lower()
+        br = (branch or "main").strip()
+        strat = (strategy or "ci_build_upload").strip()
+        env_line = f"    environment: {environment.strip()}\n" if (environment or "").strip() else ""
+        hp = (health_path or "/").strip()
+
+        if strat == "vps_git_pull":
+            remote_cmd = (
+                'APP="${{ vars.DEPLOY_PATH }}"; mkdir -p "$APP"; '
+                f'REPO_URL="${{{{ vars.GIT_REPO_URL }}}}"; [ -z "$REPO_URL" ] && REPO_URL="https://github.com/${{{{ github.repository }}}}.git"; '
+                'PREV=""; [ -d "$APP/.git" ] && PREV="$(git -C "$APP" rev-parse HEAD 2>/dev/null || true)"; '
+                f'if [ -d "$APP/.git" ]; then cd "$APP" && git fetch --depth 1 origin "{br}" && git reset --hard "origin/{br}"; '
+                f'else [ -f "$APP/.env" ] && cp -p "$APP/.env" "$APP/.env.keep_$$" || true; '
+                f'git clone --depth 1 --branch "{br}" "$REPO_URL" "$APP/.tmp_clone_$$" && cp -a "$APP/.tmp_clone_$$/." "$APP/" && rm -rf "$APP/.tmp_clone_$$"; '
+                '[ -f "$APP/.env.keep_$$" ] && mv -f "$APP/.env.keep_$$" "$APP/.env" || true; cd "$APP"; fi; '
+            )
+            if s == "laravel":
+                remote_cmd += (
+                    'mkdir -p storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache; '
+                    'composer install --no-dev --optimize-autoloader --no-interaction; '
+                    'if [ -f package.json ]; then npm ci || npm install; npm run build || true; fi; '
+                    'php artisan migrate --force || true; php artisan optimize || true; '
+                )
+            elif s in ("node_ssr", "static"):
+                remote_cmd += 'if [ -f package-lock.json ]; then npm ci; else npm install; fi; npm run build; '
+            elif s == "python":
+                remote_cmd += (
+                    'python3 -m venv "$APP/.venv"; '
+                    '[ -f requirements.txt ] && "$APP/.venv/bin/pip" install -r requirements.txt; '
+                    '[ -f manage.py ] && "$APP/.venv/bin/python" manage.py migrate --noinput || true; '
+                )
+            elif s == "docker":
+                remote_cmd += 'docker compose up -d --build --remove-orphans; '
+
+            reload_cmd = _build_ci_reload_snippet(s, php_version, escape_dollars=False)
+            health_cmd = _build_ci_health_snippet(s, hp, escape_dollars=False)
+            return f"""name: Laravel Dev CI/CD Deploy
+
+on:
+  push:
+    branches: ["{br}"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+{env_line}    steps:
+      - name: Configure SSH & Deploy on VPS
+        env:
+          SSH_KEY: ${{{{ secrets.VPS_SSH_KEY }}}}
+          VPS_HOST: ${{{{ secrets.VPS_HOST }}}}
+          VPS_USER: ${{{{ secrets.VPS_USER }}}}
+          VPS_PORT: ${{{{ secrets.VPS_PORT }}}}
+        run: |
+          set -euo pipefail
+          PORT="${{VPS_PORT:-22}}"
+          install -m 700 -d ~/.ssh
+          printf '%s\\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" bash -s <<'REMOTE_EOF'
+          set -euo pipefail
+          export APP_PORT="${{{{ vars.PORT || '3000' }}}}"
+          {remote_cmd}
+          {reload_cmd}
+          {health_cmd}
+          REMOTE_EOF
+"""
+
+        # Default strategy: ci_build_upload (builds on GitHub Runner -> uploads tarball over SSH directly to $DEPLOY_PATH)
+        setup_steps = ""
+        build_steps = ""
+        if s == "laravel":
+            setup_steps = f"""      - name: Setup PHP {php_version}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "{php_version}"
+          extensions: mbstring, xml, curl, zip
+      - name: Setup Node {node_version}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "{node_version}"
+          cache: npm
+"""
+            build_steps = """      - name: Install Dependencies & Build
+        run: |
+          composer install --no-dev --optimize-autoloader --prefer-dist --no-interaction
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npm run build || true
+          fi
+"""
+        elif s in ("node_ssr", "static"):
+            setup_steps = f"""      - name: Setup Node {node_version}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "{node_version}"
+          cache: npm
+"""
+            build_steps = """      - name: Install & Build
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile && pnpm run build
+          elif [ -f yarn.lock ]; then
+            yarn install --frozen-lockfile && yarn build
+          else
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npm run build
+          fi
+"""
+        elif s == "python":
+            setup_steps = """      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+"""
+            build_steps = """      - name: Validate Python Project
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+"""
+
+        reload_cmd = _build_ci_reload_snippet(s, php_version, escape_dollars=True)
+        health_cmd = _build_ci_health_snippet(s, hp, escape_dollars=True)
+        remote_post_extract = ""
+        if s == "laravel":
+            remote_post_extract = (
+                'cd "\\$APP" && mkdir -p storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache && '
+                'php artisan migrate --force || true && php artisan optimize || true; '
+            )
+        elif s == "node_ssr":
+            remote_post_extract = 'cd "\\$APP" && if [ -f package.json ] && [ ! -d node_modules ] && [ ! -d .output/server/node_modules ]; then npm install --omit=dev || true; fi; '
+        elif s == "python":
+            remote_post_extract = (
+                'python3 -m venv "\\$APP/.venv"; cd "\\$APP"; '
+                '[ -f requirements.txt ] && "\\$APP/.venv/bin/pip" install -r requirements.txt; '
+                '[ -f manage.py ] && "\\$APP/.venv/bin/python" manage.py migrate --noinput || true; '
+            )
+        elif s == "docker":
+            remote_post_extract = 'cd "\\$APP" && docker compose up -d --build --remove-orphans; '
+
+        tar_excludes = "--exclude=.git --exclude=.env --exclude=storage --exclude=.venv --exclude=__pycache__"
+        if s in ("node_ssr", "static"):
+            tar_excludes += " --exclude=node_modules"
+
+        return f"""name: Laravel Dev CI/CD Deploy
+
+on:
+  push:
+    branches: ["{br}"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+{env_line}    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+{setup_steps}{build_steps}      - name: Package Release Artifact
+        run: tar -czf /tmp/release.tar.gz {tar_excludes} .
+
+      - name: Upload & Deploy on VPS
+        env:
+          SSH_KEY: ${{{{ secrets.VPS_SSH_KEY }}}}
+          VPS_HOST: ${{{{ secrets.VPS_HOST }}}}
+          VPS_USER: ${{{{ secrets.VPS_USER }}}}
+          VPS_PORT: ${{{{ secrets.VPS_PORT }}}}
+          DEPLOY_PATH: ${{{{ vars.DEPLOY_PATH }}}}
+          APP_PORT: ${{{{ vars.PORT || '3000' }}}}
+          APP_DOMAIN: ${{{{ vars.APP_DOMAIN }}}}
+        run: |
+          set -euo pipefail
+          PORT="${{VPS_PORT:-22}}"
+          install -m 700 -d ~/.ssh
+          printf '%s\\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \\
+            "mkdir -p '$DEPLOY_PATH'"
+          scp -i ~/.ssh/deploy_key -P "$PORT" -o StrictHostKeyChecking=accept-new \\
+            /tmp/release.tar.gz "$VPS_USER@$VPS_HOST:$DEPLOY_PATH/.release.tar.gz"
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" bash -s <<REMOTE_EOF
+          set -euo pipefail
+          APP="$DEPLOY_PATH"
+          tar -xzf "\\$APP/.release.tar.gz" -C "\\$APP" && rm -f "\\$APP/.release.tar.gz"
+          {remote_post_extract}
+          {reload_cmd}
+          {health_cmd}
+          REMOTE_EOF
+"""
+
+
+def _build_ci_reload_snippet(stack: str, php_version: str = "8.3", escape_dollars: bool = False) -> str:
+    d = "\\$" if escape_dollars else "$"
+    if stack == "laravel":
+        return (
+            f'cd "{d}APP" && php artisan queue:restart || true; '
+            f'sudo -n systemctl reload "php{php_version}-fpm" || sudo -n systemctl reload php-fpm || true;'
+        )
+    if stack == "node_ssr":
+        return (
+            f'APP_SLUG="{d}(basename "{d}APP" | tr -c "A-Za-z0-9_-" "_")"; '
+            f'export PORT="${{APP_PORT:-3000}}"; '
+            f'if command -v pm2 >/dev/null 2>&1; then '
+            f'pm2 reload "{d}APP_SLUG" --update-env || pm2 start npm --name "{d}APP_SLUG" --cwd "{d}APP" -- start; pm2 save || true; fi;'
+        )
+    if stack == "python":
+        return (
+            f'APP_SLUG="{d}(basename "{d}APP" | tr -c "A-Za-z0-9_-" "_")"; '
+            f'sudo -n systemctl restart "laravel-dev-{d}{{APP_SLUG}}.service" || true;'
+        )
+    if stack == "docker":
+        return f'cd "{d}APP" && docker compose up -d --build --remove-orphans;'
+    return 'sudo -n systemctl reload nginx || true;'
+
+
+def _build_ci_health_snippet(stack: str, health_path: str = "/", escape_dollars: bool = False) -> str:
+    hp = (health_path or "/").strip()
+    if not hp or stack == "static":
+        return ""
+    d = "\\$" if escape_dollars else "$"
+    target = f'http://127.0.0.1:${{APP_PORT:-3000}}{hp}' if stack in ("node_ssr", "python", "docker") else f'http://127.0.0.1{hp}'
+    return (
+        f'sleep 2; if ! curl -fsS --max-time 8 "{target}" >/dev/null 2>&1; then '
+        'echo "Health check failed!"; '
+        f'[ -n "{d}{{PREV:-}}" ] && [ -d "{d}APP/.git" ] && git -C "{d}APP" reset --hard "{d}PREV" || true; exit 1; fi;'
+    )
 
 
 # ── Terminal Output Helpers ──────────────────────────────────────────────────

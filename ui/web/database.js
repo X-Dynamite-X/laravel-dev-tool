@@ -1585,6 +1585,7 @@ const Database = (() => {
 
       const payload = () => ({
         id: existing.id,
+        copy_from_id: existing.copy_from_id || "",
         name: f.name.value,
         driver: f.driver.value,
         color: f.color.value,
@@ -2760,7 +2761,7 @@ const Database = (() => {
       "-",
       ...(c.source === "saved" ? [{ label: "Edit connection…", icon: "edit", run: () => connModal(c) }] : []),
       ...(c.source === "site" ? [{ label: "Edit project .env", icon: "file", run: () => { setView("sites"); openDrawer(c.site, "env"); } }] : []),
-      ...(c.source !== "saved" ? [{ label: "Save as connection…", icon: "plus", run: () => connModal({ ...c, id: undefined, name: `${c.name} copy`, source: "saved" }) }] : []),
+      ...(c.source !== "saved" ? [{ label: "Save as connection…", icon: "plus", run: () => connModal({ ...c, id: undefined, copy_from_id: c.id, name: `${c.name} copy`, source: "saved" }) }] : []),
       { label: "Disconnect", icon: "power", disabled: !c.open, run: async () => {
         await LD.call("db_close", { id: c.id });
         c.open = false;

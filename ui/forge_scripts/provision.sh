@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ui/forge_scripts/provision.sh - Server provisioning script (idempotent)
 set -euo pipefail
+{
+exec </dev/null
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Error: Provisioning must run as root (or via sudo)."
@@ -104,3 +106,5 @@ cat <<EOF > /etc/laravel-dev-provisioned.json
 EOF
 
 echo "==> Server Provisioning Complete! 🎉"
+exit 0
+}

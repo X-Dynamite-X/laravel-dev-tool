@@ -771,6 +771,9 @@ const GitHub = (() => {
                       <button type="button" class="btn xs primary btn-open-repo-ws" data-repo="${esc(r.full_name)}">
                         ${icon("code")}<span>${esc(ghStr("gh_explore", "Explore"))}</span>
                       </button>
+                      <button type="button" class="btn xs ghost btn-open-repo-cicd" data-repo="${esc(r.full_name)}" title="CI/CD, Secrets &amp; VPS Linker">
+                        ${icon("rocket")}<span>CI/CD &amp; VPS</span>
+                      </button>
                       <button type="button" class="btn xs ghost btn-clone-repo" data-repo="${esc(r.full_name)}">
                         ${icon("download")}<span>${esc(ghStr("gh_clone", "Clone"))}</span>
                       </button>
@@ -977,9 +980,14 @@ const GitHub = (() => {
             </select>
           </div>
 
-          <button class="btn sm" id="trigger-workflow-btn">
-            ${icon("play")}<span>Run Workflow</span>
-          </button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button class="btn sm ghost" id="actions-open-cicd-btn" ${S.selectedRepo ? "" : "disabled"}>
+              ${icon("rocket")}<span>${esc(ghStr("gh_cicd_setup_btn", "Configure CI/CD & VPS"))}</span>
+            </button>
+            <button class="btn sm" id="trigger-workflow-btn">
+              ${icon("play")}<span>Run Workflow</span>
+            </button>
+          </div>
         </div>
 
         ${S.workflows.length ? `
@@ -1366,6 +1374,23 @@ const GitHub = (() => {
         S.tab = "repos";
         window.GitHubExplorer?.openRepo?.(repoFull, "code");
       });
+    });
+
+    $$(".btn-open-repo-cicd", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        const repoFull = btn.dataset.repo;
+        if (!repoFull) return;
+        S.selectedRepo = repoFull;
+        S.tab = "repos";
+        window.GitHubExplorer?.openRepo?.(repoFull, "cicd");
+      });
+    });
+
+    $("#actions-open-cicd-btn", root)?.addEventListener("click", () => {
+      if (!S.selectedRepo) return;
+      S.tab = "repos";
+      window.GitHubExplorer?.openRepo?.(S.selectedRepo, "cicd");
     });
 
     $$(".btn-open-pr-ws", root).forEach((btn) => {

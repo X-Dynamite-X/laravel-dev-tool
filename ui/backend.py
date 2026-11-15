@@ -7,7 +7,11 @@ import datetime
 import json
 import os
 import re
+import secrets
+import shlex
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -26,7 +30,7 @@ import ai_assistant
 from database import DatabaseManager, DBError, friendly_error, spec_from_env
 from remote import AUTH_MODES, HOST_RE, Remote, RemoteError, USER_RE
 from sites import BASE_DIR, CONFIG_DIR, NAME_RE, PROCESSES, UI_DIR, require
-from tasks import TaskRunner
+from tasks import TaskError, TaskRunner
 from vault import VaultManager, VaultError
 
 
@@ -305,16 +309,22 @@ class Backend:
             title, argv, env, data = self.remote.build_task(action, params)
             site_name = params.get("site_name") or params.get("name") or params.get("domain")
             task = self.runner.start(title, argv, site=site_name, env_extra=env, stdin_data=data)
-            if action in ("remote-deploy", "remote-rollback", "forge-deploy", "forge-rollback") and site_name:
+            if action in ("remote-deploy", "remote-rollback", "forge-deploy", "forge-rollback", "forge-universal-deploy", "forge-universal-rollback") and site_name:
                 def on_task_finish(t):
                     try:
+                        hist_status = "rolled_back" if t.code == 42 else t.status
+                        hist_msg = (
+                            "Health check failed; automatically rolled back to previous release."
+                            if t.code == 42 else
+                            (f"Exit code: {t.code}" if t.code != 0 else "Completed successfully")
+                        )
                         laravel_dev.record_deploy_history(
                             CONFIG_DIR,
                             site_name,
                             action="rollback" if "rollback" in action else "deploy",
                             server_id=params.get("server", ""),
-                            status=t.status,
-                            message=f"Exit code: {t.code}" if t.code != 0 else "Completed successfully",
+                            status=hist_status,
+                            message=hist_msg,
                         )
                     except Exception:
                         pass
@@ -1307,6 +1317,18 @@ KEY_FILE="$HOME/.ssh/{key_name}"
 if [ ! -f "$KEY_FILE" ]; then
   ssh-keygen -t ed25519 -N "" -f "$KEY_FILE" -C "laravel-dev-{domain}" >/dev/null
 fi
+if [ -n "{domain}" ] && ! grep -q "Host gh-{domain}" ~/.ssh/config 2>/dev/null; then
+  cat << 'EOF' >> ~/.ssh/config
+
+Host gh-{domain}
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/{key_name}
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+EOF
+  chmod 600 ~/.ssh/config
+fi
 cat "$KEY_FILE.pub"
 """
         code, pubkey, err = self.remote.run(server, script)
@@ -1316,7 +1338,7 @@ cat "$KEY_FILE.pub"
         gh_res = None
         if github_repo and "/" in github_repo:
             owner, repo = github_repo.split("/", 1)
-            gh_res = self.gh.add_deploy_key(owner, repo, f"Laravel Dev Tool ({server['name']})", pubkey, read_only=True)
+            gh_res = self.gh.add_deploy_key(owner, repo, f"Laravel Dev Tool ({server['name']} · {domain})", pubkey, read_only=True)
         return {"ok": True, "public_key": pubkey, "github_result": gh_res}
 
     def api_forge_dns_setup(self, p):
@@ -1394,6 +1416,311 @@ cat "$KEY_FILE.pub"
 
         return {"ok": True, "message": f"Successfully pulled remote DB to local '{local_site_name}'!", "snapshot": snap_res.get("snapshot")}
 
+    # ── universal multi-stack deploy & pre-flight ──────────────────────────
+
+    def _resolve_local_project_path(self, p):
+        local_path = (p.get("local_path") or "").strip()
+        if local_path:
+            expanded = str(Path(local_path).expanduser())
+            if not Path(expanded).is_dir():
+                raise ValueError(f"Local directory not found: {local_path}")
+            return expanded, os.path.basename(expanded.rstrip("/"))
+        site_name = (p.get("local_site") or p.get("site_name") or "").strip()
+        if site_name:
+            for s in sites.list_sites():
+                if s.get("name") == site_name:
+                    return s["path"], s["name"]
+            raise ValueError(f"Local site '{site_name}' not found")
+        return "", ""
+
+    def api_remote_preflight(self, p):
+        server_id = (p.get("server") or p.get("id") or "").strip()
+        stack = (p.get("stack") or "").strip()
+        target_path = (p.get("path") or "/var/www").strip()
+        preferred_port = int(p.get("port") or (8000 if stack == "python" else 3000))
+        return self.remote.preflight(server_id, stack=stack, target_path=target_path, preferred_port=preferred_port)
+
+    def api_remote_install_tools(self, p):
+        return self.start_action("forge-install-tools", p)
+
+    def api_deploy_inspect_local(self, p):
+        local_path, site_name = self._resolve_local_project_path(p)
+        if not local_path:
+            return {"ok": False, "error": "Select a local site or enter a valid local directory path."}
+        info = laravel_dev.inspect_project_stack(local_path)
+        saved = laravel_dev.get_deploy_target(CONFIG_DIR, site_name) if site_name else {}
+        info["saved_target"] = saved
+        return info
+
+    def api_deploy_recipe_get(self, p):
+        server_id = (p.get("server") or "").strip()
+        remote_path = (p.get("path") or "").strip()
+        site_name = (p.get("site_name") or "").strip()
+        entry = {}
+        if server_id and remote_path:
+            entry = laravel_dev.get_deploy_recipe_by_remote(CONFIG_DIR, server_id, remote_path)
+        if not entry and site_name:
+            entry = laravel_dev.get_deploy_target(CONFIG_DIR, site_name)
+        return {"ok": True, "entry": entry}
+
+    def api_deploy_recipe_save(self, p):
+        server_id = (p.get("server") or "").strip()
+        remote_path = (p.get("path") or "").strip()
+        if not server_id or not remote_path:
+            return {"ok": False, "error": "server and path are required."}
+        saved = laravel_dev.save_deploy_recipe_for_remote(CONFIG_DIR, server_id, remote_path, p)
+        if p.get("save_to_repo") and p.get("local_path") and Path(p["local_path"]).is_dir():
+            recipe_file = {
+                "stack": p.get("stack") or saved.get("stack") or "laravel",
+                "port": int(p.get("port") or saved.get("port") or 3000),
+                **(p.get("recipe") or {}),
+            }
+            laravel_dev.save_local_deploy_recipe_file(p["local_path"], recipe_file)
+        return {"ok": True, "entry": saved}
+
+    def api_deploy_env_diff(self, p):
+        server_id = (p.get("server") or "").strip()
+        remote_path = (p.get("path") or "").strip()
+        if not server_id or not remote_path:
+            return {"ok": False, "error": "server and path are required."}
+        local_path, _ = self._resolve_local_project_path(p)
+        local_text = ""
+        example_text = ""
+        if local_path:
+            lp = Path(local_path)
+            if (lp / ".env").is_file():
+                local_text = (lp / ".env").read_text(encoding="utf-8", errors="replace")
+            for ex_name in (".env.example", ".env.sample", ".env.dist"):
+                if (lp / ex_name).is_file():
+                    example_text = (lp / ex_name).read_text(encoding="utf-8", errors="replace")
+                    break
+        elif p.get("local_env_text"):
+            local_text = str(p.get("local_env_text"))
+
+        remote_text, resolved_path = self.remote.read_env_raw(server_id, remote_path)
+        diff = laravel_dev.diff_env_content(local_text, example_text, remote_text)
+        return {"ok": True, "remote_env_path": resolved_path, **diff}
+
+    def api_deploy_env_sync(self, p):
+        server_id = (p.get("server") or "").strip()
+        remote_path = (p.get("path") or "").strip()
+        updates = p.get("updates") or {}
+        if not server_id or not remote_path:
+            return {"ok": False, "error": "server and path are required."}
+        if not isinstance(updates, dict) or not updates:
+            return {"ok": False, "error": "No .env keys selected to sync."}
+        remote_text, resolved_path = self.remote.read_env_raw(server_id, remote_path)
+        merged = laravel_dev.merge_env_content(remote_text, updates)
+        self.remote.write_env_with_backup(server_id, resolved_path, merged)
+        return {"ok": True, "remote_env_path": resolved_path, "updated_count": len(updates)}
+
+    def api_deploy_universal_start(self, p):
+        import forge
+        server_id = (p.get("server") or "").strip()
+        server = self.remote.get(server_id)
+        domain = (p.get("domain") or "").strip()
+        stack = forge.validate_stack(p.get("stack") or "laravel")
+        source_mode = (p.get("source_mode") or "git").strip()
+        deploy_layout = (p.get("deploy_layout") or "inplace").strip()
+        app_dir = (p.get("path") or p.get("app_dir") or (f"/var/www/{domain}" if domain else "")).strip()
+        if not app_dir:
+            raise ValueError("Remote path or domain is required")
+        if not (app_dir.startswith("/") or app_dir.startswith("~/")):
+            raise ValueError(f"Invalid application path: '{app_dir}'")
+
+        local_path, resolved_site = self._resolve_local_project_path(p) if source_mode != "git" else ("", "")
+        if source_mode != "git" and not local_path:
+            raise ValueError("Select a local project or folder when deploying from your machine")
+
+        repo_url = (p.get("repo_url") or "").strip()
+        branch = (p.get("branch") or "main").strip()
+        port = int(p.get("port") or (8000 if stack == "python" else 3000))
+        php = (p.get("php") or "8.3").strip()
+        public_dir = (p.get("public_dir") or ("public" if stack == "laravel" else "dist")).strip()
+        health_path = str(p.get("health_path") if p.get("health_path") is not None else ("/up" if stack == "laravel" else "/")).strip()
+        auto_rollback = bool(p.get("auto_rollback", True))
+        recipe = forge.validate_recipe(p.get("recipe"), stack=stack)
+        if not recipe.get("public_dir") and public_dir:
+            recipe["public_dir"] = public_dir
+        release_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+
+        # Persist deploy configuration & recipe for future quick re-deploys
+        site_key = (p.get("site_name") or resolved_site or domain or os.path.basename(app_dir.rstrip("/"))).strip()
+        laravel_dev.save_deploy_recipe_for_remote(
+            CONFIG_DIR,
+            server_id,
+            app_dir,
+            {
+                "site_name": site_key,
+                "branch": branch,
+                "php": php,
+                "stack": stack,
+                "deploy_layout": deploy_layout,
+                "source_mode": source_mode,
+                "local_path": local_path,
+                "domain": domain,
+                "port": port,
+                "github_repo": p.get("github_repo") or "",
+                "recipe": recipe,
+            },
+        )
+
+        steps = []
+        cf_zone = (p.get("cf_zone") or "").strip()
+        setup_deploy_key = bool(p.get("setup_deploy_key"))
+        if cf_zone or (setup_deploy_key and repo_url):
+            def prep_network_and_key(log):
+                if cf_zone and domain:
+                    log(f"==> Creating Cloudflare DNS A record for {domain}...\n")
+                    try:
+                        dns_res = self.cf.create_dns_record(cf_zone, "A", domain, server["host"], proxied=bool(p.get("cf_proxied", True)))
+                        if dns_res.get("ok"):
+                            log("==> Cloudflare DNS record ready.\n")
+                        else:
+                            log(f"Warning: Cloudflare DNS returned: {dns_res.get('error')}\n")
+                    except Exception as exc:
+                        log(f"Warning: Cloudflare DNS skipped ({exc})\n")
+                if setup_deploy_key and repo_url and domain:
+                    m_gh = re.search(r"[:/]([^/]+/[^/.]+)(?:\.git)?$", repo_url)
+                    gh_repo = m_gh.group(1) if m_gh else ""
+                    if gh_repo:
+                        log(f"==> Registering SSH Deploy Key for {gh_repo}...\n")
+                        try:
+                            dk_res = self.api_forge_deploy_key({"server": server_id, "domain": domain, "github_repo": gh_repo})
+                            gh_out = (dk_res or {}).get("github_result") or {}
+                            if gh_out.get("ok"):
+                                log("==> SSH Deploy Key ready on GitHub.\n")
+                            elif gh_out.get("error"):
+                                log(f"Warning: GitHub Deploy Key note: {gh_out.get('error')}\n")
+                        except Exception as exc:
+                            log(f"Warning: Deploy key setup skipped ({exc})\n")
+
+            steps.append(("py", prep_network_and_key))
+
+        if p.get("create_site") and domain:
+            _, argv_c, env_c, data_c = forge.build_forge_task(
+                self.remote,
+                "forge-universal-site-create",
+                {
+                    "server": server_id,
+                    "domain": domain,
+                    "stack": stack,
+                    "app_dir": app_dir,
+                    "port": port,
+                    "public_dir": public_dir,
+                    "php": php,
+                    "db_engine": p.get("db_engine", "none"),
+                    "db_name": p.get("db_name", ""),
+                    "db_user": p.get("db_user", ""),
+                    "db_pass": p.get("db_pass", ""),
+                    "db_host": p.get("db_host", "127.0.0.1"),
+                    "db_port": p.get("db_port", ""),
+                    "db_mode": p.get("db_mode", "create"),
+                    "deploy_layout": deploy_layout,
+                    "sudo": p.get("sudo") or "password",
+                },
+            )
+            steps.append(("run", argv_c, None, env_c, data_c))
+        elif p.get("db_engine", "none") not in ("none", "") and (p.get("db_name") or p.get("db_user") or p.get("db_pass")):
+            def sync_db_step(log):
+                db_eng = p.get("db_engine", "mysql")
+                db_m = p.get("db_mode", "create")
+                log(f"==> Configuring database ({db_eng} · {db_m})...\n")
+                try:
+                    res = self.api_server_db_configure({
+                        "server": server_id,
+                        "path": app_dir,
+                        "driver": db_eng,
+                        "host": p.get("db_host") or "127.0.0.1",
+                        "port": p.get("db_port") or ("5432" if db_eng == "pgsql" else "3306"),
+                        "database": p.get("db_name") or "",
+                        "user": p.get("db_user") or "",
+                        "password": p.get("db_pass") or "",
+                        "mode": "env_only" if db_m == "existing" else "create",
+                    })
+                    log(f"==> Database {res.get('database')} ({res.get('user')}) configured.\n")
+                except Exception as exc:
+                    log(f"Warning: Database step note: {exc}\n")
+
+            steps.append(("py", sync_db_step))
+
+        env_updates = p.get("env_updates")
+        if isinstance(env_updates, dict) and env_updates:
+            def sync_env_step(log):
+                log(f"==> Syncing {len(env_updates)} .env key(s) to server...\n")
+                rem_txt, rem_path = self.remote.read_env_raw(server_id, app_dir)
+                merged = laravel_dev.merge_env_content(rem_txt, env_updates)
+                self.remote.write_env_with_backup(server_id, rem_path, merged)
+                log(f"==> Saved {rem_path}\n")
+
+            steps.append(("py", sync_env_step))
+
+        if source_mode == "local_artifact":
+            local_build_cmd = (p.get("local_build_cmd") or recipe.get("build_cmd") or "").strip()
+            if local_build_cmd:
+                build_env = os.environ.copy()
+                node_prelude = apps.NODE_PRELUDE if hasattr(apps, "NODE_PRELUDE") else ""
+                cmd_full = f"{node_prelude}{local_build_cmd}"
+                steps.append(("run", ["bash", "-lc", cmd_full], local_path, build_env, None))
+
+        if source_mode in ("local_source", "local_artifact"):
+            target_extract_dir = f"{app_dir.rstrip('/')}/releases/{release_id}" if deploy_layout == "atomic" else app_dir
+            def upload_step(log):
+                self.remote.upload_release_archive(
+                    server_id,
+                    local_path,
+                    target_extract_dir,
+                    mode=source_mode,
+                    log_fn=log,
+                )
+
+            steps.append(("py", upload_step))
+
+        title_d, argv_d, env_d, data_d = forge.build_forge_task(
+            self.remote,
+            "forge-universal-deploy",
+            {
+                "server": server_id,
+                "path": app_dir,
+                "stack": stack,
+                "source_mode": source_mode,
+                "deploy_layout": deploy_layout,
+                "repo_url": repo_url,
+                "branch": branch,
+                "release_id": release_id,
+                "port": port,
+                "php": php,
+                "health_path": health_path,
+                "auto_rollback": auto_rollback,
+                "recipe": recipe,
+            },
+        )
+        steps.append(("run", argv_d, None, env_d, data_d))
+
+        task = self.runner.start_steps(title_d, steps, site=site_key)
+
+        def on_universal_done(t):
+            try:
+                hist_status = "rolled_back" if t.code == 42 else t.status
+                hist_msg = (
+                    "Health check failed; automatically rolled back to previous healthy release."
+                    if t.code == 42 else
+                    (f"Exit code: {t.code}" if t.code != 0 else "Deployed & health check passed")
+                )
+                laravel_dev.record_deploy_history(
+                    CONFIG_DIR,
+                    site_key,
+                    action="deploy",
+                    server_id=server_id,
+                    status=hist_status,
+                    message=hist_msg,
+                )
+            except Exception:
+                pass
+
+        task.on_done = on_universal_done
+        return task.summary()
+
     def _transfer(self, label, work):
         def run():
             try:
@@ -1449,6 +1776,13 @@ cat "$KEY_FILE.pub"
                 spec = {"driver": "sqlite", "file": str(Path(site["path"]) / "db.sqlite3")}
             if spec is None:
                 continue
+            if (
+                spec.get("driver") in ("mysql", "mariadb", "pgsql")
+                and (spec.get("host") or "127.0.0.1") in ("127.0.0.1", "localhost")
+                and settings.get("DB_TYPE") in ("mysql", "mariadb", "pgsql")
+            ):
+                spec["_fallback_user"] = settings.get("DB_USER") or ""
+                spec["_fallback_password"] = settings.get("DB_PASSWORD") or ""
             spec.update({"id": f"site:{site['name']}", "name": site["name"], "source": "site", "site": site["name"], "type": site["type"]})
             specs.append(spec)
         self._auto_cache = (time.time(), specs)
@@ -1548,24 +1882,269 @@ cat "$KEY_FILE.pub"
                 return {"conn": spec["id"], "database": spec.get("database") or ("main" if spec["driver"] == "sqlite" else "")}
         raise ValueError("No database settings found in this project's .env (DB_CONNECTION / DB_DATABASE or DATABASE_URL).")
 
+    def _ensure_remote_db_ready(self, server_id: str, project: str, env_path: str, env_text: str, spec: dict) -> dict:
+        """Verify remote DB credentials over 127.0.0.1 and self-heal if needed (e.g. missing @'127.0.0.1' or password out of sync)."""
+        driver = spec.get("driver") or "mysql"
+        host = spec.get("host") or "127.0.0.1"
+        if driver not in ("mysql", "mariadb", "pgsql") or host not in ("127.0.0.1", "localhost"):
+            return spec
+        db_name = re.sub(r"[^a-zA-Z0-9_]", "", spec.get("database") or "")
+        db_user = re.sub(r"[^a-zA-Z0-9_]", "", spec.get("user") or "")
+        db_pass = spec.get("password") or ""
+        if not db_name:
+            return spec
+        try:
+            if driver in ("mysql", "mariadb"):
+                # If user is empty or root with empty password (which fails over TCP when auth_socket is active),
+                # or if the user's password in MySQL was desynced or lacked @'127.0.0.1', ensure it works via root/sudo mysql.
+                need_env_sync = False
+                if not db_user or (db_user == "root" and not db_pass):
+                    db_user = db_name[:28] or "app_user"
+                    db_pass = secrets.token_urlsafe(16).replace("-", "a").replace("_", "b")[:20]
+                    need_env_sync = True
+                elif not db_pass:
+                    db_pass = secrets.token_urlsafe(16).replace("-", "a").replace("_", "b")[:20]
+                    need_env_sync = True
+                safe_pass = db_pass.replace("\\", "\\\\").replace("'", "\\'")
+                check_and_fix = (
+                    f"if ! MYSQL_PWD={shlex.quote(db_pass)} mysql -h 127.0.0.1 -u {shlex.quote(db_user)} -e 'SELECT 1' {shlex.quote(db_name)} >/dev/null 2>&1; then "
+                    f"SQL=\"CREATE DATABASE IF NOT EXISTS \\`{db_name}\\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; "
+                    f"CREATE USER IF NOT EXISTS '{db_user}'@'localhost' IDENTIFIED BY '{safe_pass}'; "
+                    f"CREATE USER IF NOT EXISTS '{db_user}'@'127.0.0.1' IDENTIFIED BY '{safe_pass}'; "
+                    f"ALTER USER '{db_user}'@'localhost' IDENTIFIED BY '{safe_pass}'; "
+                    f"ALTER USER '{db_user}'@'127.0.0.1' IDENTIFIED BY '{safe_pass}'; "
+                    f"GRANT ALL PRIVILEGES ON \\`{db_name}\\`.* TO '{db_user}'@'localhost'; "
+                    f"GRANT ALL PRIVILEGES ON \\`{db_name}\\`.* TO '{db_user}'@'127.0.0.1'; "
+                    f"FLUSH PRIVILEGES;\"; "
+                    f"mysql -u root -e \"$SQL\" >/dev/null 2>&1 || sudo -n mysql -u root -e \"$SQL\" >/dev/null 2>&1 || true; "
+                    f"fi"
+                )
+                self.remote.exec(server_id, check_and_fix, timeout=12)
+                if need_env_sync and env_path:
+                    updates = {
+                        "DB_CONNECTION": driver,
+                        "DB_HOST": "127.0.0.1",
+                        "DB_PORT": str(spec.get("port") or "3306"),
+                        "DB_DATABASE": db_name,
+                        "DB_USERNAME": db_user,
+                        "DB_PASSWORD": f'"{db_pass}"',
+                    }
+                    merged = laravel_dev.merge_env_content(env_text or "", updates)
+                    self.remote.write_env_with_backup(server_id, env_path, merged)
+                    spec = dict(spec, user=db_user, password=db_pass, host="127.0.0.1")
+        except Exception:
+            pass
+        return spec
+
     def api_server_db(self, p):
         """Open the database a server site uses, through an SSH tunnel."""
         server_id, project = p.get("id", ""), (p.get("path") or "").rstrip("/")
         if not project.startswith("/"):
             raise ValueError("Invalid project path")
         server = self.remote.get(server_id)
-        _, text, _ = self.remote.read_env(server_id, project, ".env")
+        text, env_path = self.remote.read_env_raw(server_id, project)
+        if not text:
+            _, text, _ = self.remote.read_env(server_id, project, ".env")
         spec = spec_from_env(envfile.to_dict(text or ""), project)
         if spec is None:
             raise ValueError("No database settings found in the server's .env (DB_CONNECTION / DATABASE_URL).")
         if spec["driver"] == "sqlite":
             raise ValueError("This site uses SQLite on the server — download the database file to open it.")
+        spec = self._ensure_remote_db_ready(server_id, project, env_path, text, spec)
         conn_id = f"r{abs(hash((server_id, project))) % 10**10}"
         spec.update({"id": conn_id, "name": f"{os.path.basename(project)} · {server['name']}", "server": server_id,
                      "source": "server", "server_name": server["name"]})
         self.db.close_connection(conn_id)
         self.db.add_ephemeral(spec)
         return {"conn": conn_id, "database": spec.get("database") or ""}
+
+    def api_server_db_info(self, p):
+        """Return current .env database configuration for a remote site plus existing databases on the server."""
+        server_id = (p.get("server") or p.get("id") or "").strip()
+        project = (p.get("path") or "").strip().rstrip("/")
+        if not server_id:
+            raise ValueError("Server ID is required")
+        env_dict = {}
+        env_path = ""
+        spec = None
+        if project and project.startswith("/"):
+            text, env_path = self.remote.read_env_raw(server_id, project)
+            env_dict = envfile.to_dict(text or "")
+            spec = spec_from_env(env_dict, project)
+
+        driver = (spec.get("driver") if spec else (env_dict.get("DB_CONNECTION") or "mysql")).lower()
+        if driver not in ("mysql", "mariadb", "pgsql", "sqlite"):
+            driver = "mysql"
+        default_port = "5432" if driver == "pgsql" else "3306"
+        host = (spec.get("host") if spec else env_dict.get("DB_HOST")) or "127.0.0.1"
+        port = str((spec.get("port") if spec else env_dict.get("DB_PORT")) or default_port)
+        default_db = re.sub(r"[^a-zA-Z0-9_]", "_", os.path.basename(project).split(".")[0])[:32] if project else ""
+        database = (spec.get("database") if spec else env_dict.get("DB_DATABASE")) or default_db
+        user = (spec.get("user") if spec else (env_dict.get("DB_USERNAME") or env_dict.get("DB_USER"))) or database[:28]
+        password = (spec.get("password") if spec else env_dict.get("DB_PASSWORD")) or ""
+        if password.strip().lower() in ("null", "(null)"):
+            password = ""
+
+        # List existing databases on the server for quick selection
+        mysql_dbs = []
+        pgsql_dbs = []
+        try:
+            list_cmd = (
+                "echo '__MYSQL__'; "
+                "(mysql -u root -N -B -e 'SHOW DATABASES;' 2>/dev/null || sudo -n mysql -u root -N -B -e 'SHOW DATABASES;' 2>/dev/null || true); "
+                "echo '__PGSQL__'; "
+                "(sudo -n -u postgres psql -t -A -c 'SELECT datname FROM pg_database WHERE datistemplate = false;' 2>/dev/null || true)"
+            )
+            code, out, _ = self.remote.exec(server_id, list_cmd, timeout=10)
+            mode = ""
+            sys_dbs = {"information_schema", "performance_schema", "mysql", "sys", "postgres"}
+            for raw_line in (out or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line == "__MYSQL__":
+                    mode = "mysql"
+                    continue
+                if line == "__PGSQL__":
+                    mode = "pgsql"
+                    continue
+                if line in sys_dbs:
+                    continue
+                if mode == "mysql":
+                    mysql_dbs.append(line)
+                elif mode == "pgsql":
+                    pgsql_dbs.append(line)
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "env_path": env_path,
+            "driver": driver,
+            "host": host,
+            "port": port,
+            "database": database,
+            "user": user,
+            "password": password,
+            "mysql_databases": mysql_dbs,
+            "pgsql_databases": pgsql_dbs,
+        }
+
+    def api_server_db_configure(self, p):
+        """Create/sync a database & user on the remote server and/or save credentials to the project's .env."""
+        server_id = (p.get("server") or p.get("id") or "").strip()
+        project = (p.get("path") or "").strip().rstrip("/")
+        if not server_id:
+            raise ValueError("Server ID is required")
+        driver = (p.get("driver") or "mysql").strip().lower()
+        if driver not in ("mysql", "mariadb", "pgsql"):
+            raise ValueError("Unsupported database engine (choose mysql, mariadb, or pgsql)")
+        host = (p.get("host") or "127.0.0.1").strip()
+        port = str(p.get("port") or ("5432" if driver == "pgsql" else "3306")).strip()
+        if not port.isdigit() or not (0 < int(port) < 65536):
+            raise ValueError("Port must be a number between 1 and 65535")
+
+        raw_db = (p.get("database") or "").strip()
+        raw_user = (p.get("user") or "").strip() or raw_db[:28]
+        password = p.get("password") if p.get("password") is not None else ""
+        mode = (p.get("mode") or "create").strip().lower()  # "create" or "env_only"
+
+        if not raw_db:
+            raise ValueError("Database name is required")
+        if not re.match(r"^[A-Za-z0-9_$-]{1,64}$", raw_db):
+            raise ValueError("Invalid database name (use letters, numbers, or underscores)")
+        if not raw_user or not re.match(r"^[A-Za-z0-9_$-]{1,32}$", raw_user):
+            raise ValueError("Invalid database username (use letters, numbers, or underscores)")
+
+        if mode == "create" and not password:
+            password = secrets.token_urlsafe(16).replace("-", "a").replace("_", "b")[:20]
+
+        provisioned_on_server = False
+        if mode == "create" and host in ("127.0.0.1", "localhost", ""):
+            if driver in ("mysql", "mariadb"):
+                safe_pass = password.replace("\\", "\\\\").replace("'", "\\'")
+                sql = (
+                    f"CREATE DATABASE IF NOT EXISTS `{raw_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; "
+                    f"CREATE USER IF NOT EXISTS '{raw_user}'@'localhost' IDENTIFIED BY '{safe_pass}'; "
+                    f"CREATE USER IF NOT EXISTS '{raw_user}'@'127.0.0.1' IDENTIFIED BY '{safe_pass}'; "
+                    f"ALTER USER '{raw_user}'@'localhost' IDENTIFIED BY '{safe_pass}'; "
+                    f"ALTER USER '{raw_user}'@'127.0.0.1' IDENTIFIED BY '{safe_pass}'; "
+                    f"GRANT ALL PRIVILEGES ON `{raw_db}`.* TO '{raw_user}'@'localhost'; "
+                    f"GRANT ALL PRIVILEGES ON `{raw_db}`.* TO '{raw_user}'@'127.0.0.1'; "
+                    f"FLUSH PRIVILEGES;"
+                )
+                cmd = f"mysql -u root -e {shlex.quote(sql)} || sudo -n mysql -u root -e {shlex.quote(sql)}"
+                code, out, err = self.remote.exec(server_id, cmd, timeout=20)
+                if code != 0:
+                    raise ValueError(f"Failed to create/update MySQL database on server: {(err or out or '').strip()}")
+                provisioned_on_server = True
+            elif driver == "pgsql":
+                safe_pass = password.replace("'", "''")
+                pg_cmd = (
+                    f"sudo -n -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='{raw_user}'\" | grep -q 1 "
+                    f"&& sudo -n -u postgres psql -c \"ALTER USER \\\"{raw_user}\\\" WITH PASSWORD '{safe_pass}';\" "
+                    f"|| sudo -n -u postgres psql -c \"CREATE USER \\\"{raw_user}\\\" WITH PASSWORD '{safe_pass}';\"; "
+                    f"sudo -n -u postgres psql -tAc \"SELECT 1 FROM pg_database WHERE datname='{raw_db}'\" | grep -q 1 "
+                    f"|| sudo -n -u postgres psql -c \"CREATE DATABASE \\\"{raw_db}\\\" OWNER \\\"{raw_user}\\\";\"; "
+                    f"sudo -n -u postgres psql -c \"GRANT ALL PRIVILEGES ON DATABASE \\\"{raw_db}\\\" TO \\\"{raw_user}\\\";\""
+                )
+                code, out, err = self.remote.exec(server_id, pg_cmd, timeout=20)
+                if code != 0:
+                    raise ValueError(f"Failed to create/update PostgreSQL database on server: {(err or out or '').strip()}")
+                provisioned_on_server = True
+
+        saved_env_path = ""
+        conn_id = ""
+        if project and project.startswith("/"):
+            rem_txt, rem_path = self.remote.read_env_raw(server_id, project)
+            # Remove stale DATABASE_URL if present so DB_* takes clean precedence, or update it
+            cleaned_lines = [
+                ln for ln in (rem_txt or "").splitlines()
+                if not re.match(r"^\s*DATABASE_URL\s*=", ln)
+            ]
+            cleaned_txt = "\n".join(cleaned_lines) + ("\n" if cleaned_lines else "")
+            updates = {
+                "DB_CONNECTION": driver,
+                "DB_HOST": host,
+                "DB_PORT": port,
+                "DB_DATABASE": raw_db,
+                "DB_USERNAME": raw_user,
+                "DB_PASSWORD": f'"{password}"' if password else "",
+            }
+            merged = laravel_dev.merge_env_content(cleaned_txt, updates)
+            self.remote.write_env_with_backup(server_id, rem_path, merged)
+            saved_env_path = rem_path
+
+            server = self.remote.get(server_id)
+            conn_id = f"r{abs(hash((server_id, project))) % 10**10}"
+            spec = {
+                "id": conn_id,
+                "name": f"{os.path.basename(project)} · {server['name']}",
+                "driver": driver,
+                "host": host,
+                "port": port,
+                "user": raw_user,
+                "password": password,
+                "database": raw_db,
+                "server": server_id,
+                "source": "server",
+                "server_name": server["name"],
+            }
+            self.db.close_connection(conn_id)
+            self.db.add_ephemeral(spec)
+
+        return {
+            "ok": True,
+            "driver": driver,
+            "host": host,
+            "port": port,
+            "database": raw_db,
+            "user": raw_user,
+            "password": password,
+            "provisioned": provisioned_on_server,
+            "env_path": saved_env_path,
+            "conn": conn_id,
+        }
 
     def _db_job(self, kind, label, work):
         def run():
@@ -3601,4 +4180,308 @@ cat "$KEY_FILE.pub"
         if hasattr(self.shell, "get_github_browser_status"):
             return self.shell.get_github_browser_status()
         return {"ok": True, "supported": False, "embedded": False, "active": False, "url": "", "repo": ""}
+
+    # ── GitHub CI/CD, Actions Secrets/Variables, Environments & VPS Linker ─
+
+    def api_gh_repo_capabilities(self, p):
+        return self.gh.get_repo_capabilities(p.get("owner", ""), p.get("repo", ""))
+
+    def api_gh_cicd_inspect(self, p):
+        return self.gh.inspect_repo_cicd(p.get("owner", ""), p.get("repo", ""), ref=str(p.get("ref") or ""))
+
+    def api_gh_cicd_preview_yaml(self, p):
+        yaml_text = self.gh.build_cicd_workflow_yaml(
+            stack=str(p.get("stack") or "laravel"),
+            branch=str(p.get("branch") or "main"),
+            strategy=str(p.get("strategy") or "ci_build_upload"),
+            environment=str(p.get("environment") or ""),
+            health_path=str(p.get("health_path") if p.get("health_path") is not None else "/"),
+            php_version=str(p.get("php_version") or "8.3"),
+            node_version=str(p.get("node_version") or "20"),
+        )
+        return {"ok": True, "yaml": yaml_text}
+
+    def api_gh_secrets_list(self, p):
+        return self.gh.list_repo_secrets(p.get("owner", ""), p.get("repo", ""), env_name=str(p.get("env") or ""))
+
+    def api_gh_secret_upsert(self, p):
+        return self.gh.upsert_repo_secret(
+            p.get("owner", ""), p.get("repo", ""),
+            p.get("name", ""), p.get("value", ""),
+            env_name=str(p.get("env") or ""),
+        )
+
+    def api_gh_secret_delete(self, p):
+        return self.gh.delete_repo_secret(
+            p.get("owner", ""), p.get("repo", ""),
+            p.get("name", ""), env_name=str(p.get("env") or ""),
+        )
+
+    def api_gh_variables_list(self, p):
+        return self.gh.list_repo_variables(p.get("owner", ""), p.get("repo", ""), env_name=str(p.get("env") or ""))
+
+    def api_gh_variable_upsert(self, p):
+        return self.gh.upsert_repo_variable(
+            p.get("owner", ""), p.get("repo", ""),
+            p.get("name", ""), p.get("value", ""),
+            env_name=str(p.get("env") or ""),
+        )
+
+    def api_gh_variable_delete(self, p):
+        return self.gh.delete_repo_variable(
+            p.get("owner", ""), p.get("repo", ""),
+            p.get("name", ""), env_name=str(p.get("env") or ""),
+        )
+
+    def api_gh_environments_list(self, p):
+        return self.gh.list_environments(p.get("owner", ""), p.get("repo", ""))
+
+    def api_gh_environment_upsert(self, p):
+        return self.gh.upsert_environment(p.get("owner", ""), p.get("repo", ""), p.get("env", ""))
+
+    def api_gh_environment_delete(self, p):
+        return self.gh.delete_environment(p.get("owner", ""), p.get("repo", ""), p.get("env", ""))
+
+    def api_gh_env_bulk_parse(self, p):
+        """Parse .env text or a local project's .env into classified Secret vs Variable candidates."""
+        raw_text = str(p.get("env_text") or "")
+        if not raw_text and p.get("local_site"):
+            for s in sites.list_sites():
+                if s.get("name") == p.get("local_site"):
+                    env_file = Path(s["path"]) / ".env"
+                    if env_file.is_file():
+                        raw_text = env_file.read_text(encoding="utf-8", errors="replace")
+                    break
+        parsed = laravel_dev.parse_env_text(raw_text)
+        items = [
+            {
+                "key": k,
+                "value": v,
+                "kind": "secret" if laravel_dev.is_secret_env_key(k) else "variable",
+            }
+            for k, v in parsed.items()
+        ]
+        return {"ok": True, "items": items}
+
+    def api_gh_env_bulk_import(self, p):
+        """Bulk-upload classified Env Keys to GitHub Actions Secrets and Variables."""
+        owner = str(p.get("owner") or "")
+        repo = str(p.get("repo") or "")
+        env_name = str(p.get("env") or "")
+        items = p.get("items") or []
+        if not owner or not repo:
+            return {"ok": False, "error": "owner and repo are required."}
+        if env_name:
+            self.gh.upsert_environment(owner, repo, env_name)
+        secrets_saved, vars_saved, errors = [], [], []
+        for it in items:
+            key = str(it.get("key") or "").strip()
+            val = str(it.get("value") if it.get("value") is not None else "")
+            kind = str(it.get("kind") or "variable").lower()
+            if not key or kind == "skip":
+                continue
+            try:
+                if kind == "secret":
+                    res = self.gh.upsert_repo_secret(owner, repo, key, val, env_name=env_name)
+                    if res.get("ok"):
+                        secrets_saved.append(key)
+                    else:
+                        errors.append(f"{key}: {res.get('error') or 'Secret upload failed'}")
+                else:
+                    res = self.gh.upsert_repo_variable(owner, repo, key, val, env_name=env_name)
+                    if res.get("ok"):
+                        vars_saved.append(key)
+                    else:
+                        errors.append(f"{key}: {res.get('error') or 'Variable upload failed'}")
+            except Exception as exc:
+                errors.append(f"{key}: {exc}")
+        return {
+            "ok": len(errors) == 0 or bool(secrets_saved or vars_saved),
+            "secrets_saved": secrets_saved,
+            "variables_saved": vars_saved,
+            "errors": errors,
+        }
+
+    def _resolve_ssh_connection_details(self, server: dict) -> tuple[str, str, str]:
+        """Resolve an SSH alias from ~/.ssh/config into reachable hostname, user, and port for CI."""
+        host = str(server.get("host") or "").strip()
+        user = str(server.get("user") or "").strip() or "root"
+        port = str(server.get("port") or "").strip() or "22"
+        if shutil.which("ssh") and host:
+            try:
+                res = subprocess.run(
+                    ["ssh", "-G", host],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if res.returncode == 0:
+                    cfg = {}
+                    for ln in res.stdout.splitlines():
+                        parts = ln.split(None, 1)
+                        if len(parts) == 2:
+                            cfg[parts[0].lower()] = parts[1].strip()
+                    if not re.match(r"^\d+\.\d+\.\d+\.\d+$", host) and "." not in host and cfg.get("hostname"):
+                        host = cfg["hostname"]
+                    if not server.get("user") and cfg.get("user"):
+                        user = cfg["user"]
+                    if not server.get("port") and cfg.get("port"):
+                        port = cfg["port"]
+            except Exception:
+                pass
+        return host, user, port
+
+    def api_gh_vps_bind(self, p):
+        """1-Click link a GitHub repository to a saved SSH VPS server with CI/CD & Secrets."""
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        server_id = str(p.get("server_id") or "").strip()
+        domain = str(p.get("domain") or "").strip()
+        deploy_path = str(p.get("deploy_path") or (f"/var/www/{domain}" if domain else f"/var/www/{repo}")).strip()
+        stack = str(p.get("stack") or "laravel").strip()
+        branch = str(p.get("branch") or "main").strip()
+        port = str(int(p.get("port") or (8000 if stack == "python" else 3000)))
+        health_path = str(p.get("health_path") if p.get("health_path") is not None else ("/up" if stack == "laravel" else "/")).strip()
+        strategy = str(p.get("strategy") or "ci_build_upload").strip()
+        environment = str(p.get("environment") or "").strip()
+        workflow_path = str(p.get("workflow_path") or ".github/workflows/laravel-dev-deploy.yml").strip()
+        custom_yaml = str(p.get("workflow_yaml") or "").strip()
+        scaffold_remote = bool(p.get("scaffold_remote", True))
+
+        if not owner or not repo or not server_id:
+            return {"ok": False, "error": "owner, repo, and server_id are required."}
+
+        caps = self.gh.get_repo_capabilities(owner, repo)
+        if not caps.get("ok"):
+            return caps
+        if not caps.get("can_manage_secrets") or not caps.get("can_edit_workflows"):
+            return {
+                "ok": False,
+                "error": caps.get("read_only_reason") or "Missing GitHub permissions to configure CI/CD Secrets or Workflows.",
+                "capabilities": caps,
+            }
+
+        server = self.remote.get(server_id)
+        vps_host, vps_user, vps_port = self._resolve_ssh_connection_details(server)
+        key_tag = f"# laravel-dev-ci:{owner}/{repo}"
+        steps_log = []
+
+        # 1. Generate ephemeral ed25519 SSH keypair & install public key on VPS authorized_keys
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_path = Path(tmpdir) / "ci_deploy_key"
+            kg = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", f"laravel-dev-ci:{owner}/{repo}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if kg.returncode != 0 or not key_path.is_file():
+                return {"ok": False, "error": f"ssh-keygen failed: {kg.stderr or kg.stdout}"}
+            private_key = key_path.read_text(encoding="utf-8")
+            public_key = (key_path.with_suffix(".pub")).read_text(encoding="utf-8").strip()
+
+        self.remote.authorized_keys_add(server_id, public_key, comment=key_tag)
+        steps_log.append(f"Installed SSH public key on {server['name']} (~/.ssh/authorized_keys)")
+
+        # 2. Optionally ensure VPS deploy folder structure exists
+        if scaffold_remote:
+            scaffold_cmd = 'mkdir -p "$1"' + (' "$1/storage/logs" "$1/bootstrap/cache"' if stack == "laravel" else "")
+            self.remote.run(self.remote.get(server_id), scaffold_cmd, deploy_path, timeout=30)
+            steps_log.append(f"Prepared application directory on VPS at {deploy_path}")
+
+        # 3. Create environment if specified
+        if environment:
+            env_res = self.gh.upsert_environment(owner, repo, environment)
+            if not env_res.get("ok"):
+                return {"ok": False, "error": f"Failed to create environment '{environment}': {env_res.get('error')}", "steps": steps_log}
+            steps_log.append(f"Ready GitHub Environment: {environment}")
+
+        # 4. Upload encrypted Secrets
+        secret_pairs = {
+            "VPS_HOST": vps_host,
+            "VPS_USER": vps_user,
+            "VPS_PORT": vps_port,
+            "VPS_SSH_KEY": private_key,
+        }
+        for sname, sval in secret_pairs.items():
+            sres = self.gh.upsert_repo_secret(owner, repo, sname, sval, env_name=environment)
+            if not sres.get("ok"):
+                return {"ok": False, "error": f"Failed saving Secret {sname}: {sres.get('error')}", "steps": steps_log}
+        steps_log.append("Encrypted & saved Secrets: VPS_HOST, VPS_USER, VPS_PORT, VPS_SSH_KEY")
+
+        # 5. Upload Actions Variables
+        var_pairs = {
+            "DEPLOY_PATH": deploy_path,
+            "APP_DOMAIN": domain or repo,
+            "APP_STACK": stack,
+            "PORT": port,
+            "HEALTH_CHECK_URL": health_path,
+        }
+        if strategy == "vps_git_pull":
+            var_pairs["GIT_REPO_URL"] = f"git@github.com:{owner}/{repo}.git"
+            try:
+                self.api_forge_deploy_key({"server": server_id, "domain": domain or repo, "github_repo": f"{owner}/{repo}"})
+                steps_log.append("Registered read-only SSH Deploy Key for GitHub pulls on VPS")
+            except Exception:
+                pass
+
+        for vname, vval in var_pairs.items():
+            vres = self.gh.upsert_repo_variable(owner, repo, vname, str(vval), env_name=environment)
+            if not vres.get("ok"):
+                return {"ok": False, "error": f"Failed saving Variable {vname}: {vres.get('error')}", "steps": steps_log}
+        steps_log.append("Saved Actions Variables: DEPLOY_PATH, APP_DOMAIN, APP_STACK, PORT")
+
+        # 6. Commit or update .github/workflows/laravel-dev-deploy.yml
+        yaml_content = custom_yaml or self.gh.build_cicd_workflow_yaml(
+            stack=stack,
+            branch=branch,
+            strategy=strategy,
+            environment=environment,
+            health_path=health_path,
+        )
+        existing = self.gh.get_repo_contents(owner, repo, workflow_path, ref=branch)
+        existing_sha = existing.get("sha", "") if existing.get("ok") and existing.get("kind") == "file" else ""
+        commit_res = self.gh.update_or_create_file(
+            owner,
+            repo,
+            workflow_path,
+            yaml_content,
+            message=p.get("commit_message") or f"Configure CI/CD deploy workflow for {vps_host}",
+            branch=branch,
+            sha=existing_sha,
+        )
+        if not commit_res.get("ok"):
+            return {
+                "ok": False,
+                "error": f"Secrets & Variables were saved, but committing {workflow_path} failed: {commit_res.get('error')}",
+                "steps": steps_log,
+            }
+        steps_log.append(f"Committed {workflow_path} on branch '{branch}'")
+
+        # 7. Link mapping in deployments.json so Servers & GitHub tabs stay in sync
+        laravel_dev.save_deploy_recipe_for_remote(
+            CONFIG_DIR,
+            server_id,
+            deploy_path,
+            {
+                "site_name": repo,
+                "branch": branch,
+                "stack": stack,
+                "deploy_layout": "inplace",
+                "source_mode": "git",
+                "domain": domain,
+                "port": int(port),
+                "github_repo": f"{owner}/{repo}",
+            },
+        )
+
+        return {
+            "ok": True,
+            "steps": steps_log,
+            "workflow_path": workflow_path,
+            "commit_sha": commit_res.get("commit_sha", ""),
+            "html_url": commit_res.get("html_url", ""),
+            "vps_host": vps_host,
+        }
 

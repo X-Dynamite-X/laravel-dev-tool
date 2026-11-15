@@ -48,7 +48,7 @@ install_dependencies() {
         nginx mariadb-server
         php php-cli php-fpm php-mysql php-xml php-mbstring php-curl php-zip
         composer
-        python3 python3-gi gir1.2-gtk-3.0 python3-pymysql python3-cryptography
+        python3 python3-gi gir1.2-gtk-3.0 python3-pymysql python3-cryptography python3-nacl
         ssh-askpass
         zenity
       )
@@ -81,7 +81,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb
         php php-fpm composer
-        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator python-pymysql python-psycopg2 python-cryptography
+        python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator python-pymysql python-psycopg2 python-cryptography python-pynacl
         x11-ssh-askpass
         zenity
       )
@@ -99,7 +99,7 @@ install_dependencies() {
         bash sudo curl ca-certificates git unzip acl
         nginx mariadb-server
         php php-cli php-fpm php-mysqlnd php-xml php-mbstring php-json php-curl php-zip composer
-        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography python3-psycopg2
+        python3 python3-gobject gtk3 webkit2gtk3 python3-PyMySQL python3-cryptography python3-psycopg2 python3-pynacl
         openssh-askpass
         zenity
       )

@@ -537,19 +537,60 @@ class Session:
         try:
             if self.driver in ("mysql", "mariadb"):
                 pymysql = _mysql()
-                self.raw = pymysql.connect(host=host, port=port, user=spec.get("user") or "root",
-                                           password=spec.get("password") or "", database=database or None,
-                                           charset="utf8mb4", connect_timeout=8, autocommit=True,
-                                           read_timeout=None, local_infile=False)
+                db_user = spec.get("user") or "root"
+                db_pass = spec.get("password") or ""
+                try:
+                    self.raw = pymysql.connect(host=host, port=port, user=db_user,
+                                               password=db_pass, database=database or None,
+                                               charset="utf8mb4", connect_timeout=8, autocommit=True,
+                                               read_timeout=None, local_infile=False)
+                except Exception as first_exc:
+                    fb_user = spec.get("_fallback_user")
+                    fb_pass = spec.get("_fallback_password")
+                    if (fb_user is not None or fb_pass is not None) and (
+                        (fb_user or db_user) != db_user or (fb_pass or "") != db_pass
+                    ):
+                        try:
+                            self.raw = pymysql.connect(
+                                host=host, port=port, user=fb_user or db_user,
+                                password=fb_pass or "", database=database or None,
+                                charset="utf8mb4", connect_timeout=8, autocommit=True,
+                                read_timeout=None, local_infile=False
+                            )
+                        except Exception:
+                            raise first_exc
+                    else:
+                        raise
             elif self.driver == "pgsql":
                 self.pg_flavor, module = _pg()
-                kwargs = dict(host=host, port=port, user=spec.get("user") or "postgres",
-                              password=spec.get("password") or "", connect_timeout=8)
-                if self.pg_flavor == "psycopg2":
-                    self.raw = module.connect(dbname=database or spec.get("database") or "postgres", **kwargs)
-                    self.raw.autocommit = True
-                else:
-                    self.raw = module.connect(dbname=database or spec.get("database") or "postgres", autocommit=True, **kwargs)
+                db_user = spec.get("user") or "postgres"
+                db_pass = spec.get("password") or ""
+                kwargs = dict(host=host, port=port, user=db_user,
+                              password=db_pass, connect_timeout=8)
+                try:
+                    if self.pg_flavor == "psycopg2":
+                        self.raw = module.connect(dbname=database or spec.get("database") or "postgres", **kwargs)
+                        self.raw.autocommit = True
+                    else:
+                        self.raw = module.connect(dbname=database or spec.get("database") or "postgres", autocommit=True, **kwargs)
+                except Exception as first_exc:
+                    fb_user = spec.get("_fallback_user")
+                    fb_pass = spec.get("_fallback_password")
+                    if (fb_user is not None or fb_pass is not None) and (
+                        (fb_user or db_user) != db_user or (fb_pass or "") != db_pass
+                    ):
+                        kwargs["user"] = fb_user or db_user
+                        kwargs["password"] = fb_pass or ""
+                        try:
+                            if self.pg_flavor == "psycopg2":
+                                self.raw = module.connect(dbname=database or spec.get("database") or "postgres", **kwargs)
+                                self.raw.autocommit = True
+                            else:
+                                self.raw = module.connect(dbname=database or spec.get("database") or "postgres", autocommit=True, **kwargs)
+                        except Exception:
+                            raise first_exc
+                    else:
+                        raise
             elif self.driver == "sqlite":
                 path = spec.get("file") or ""
                 if not path or not Path(path).is_file():
@@ -655,20 +696,34 @@ def friendly_error(exc):
 
 # ── connection specs found in projects ───────────────────────────────────────
 
+def _clean_env_pass(val):
+    v = val if val is not None else ""
+    if v.strip().lower() in ("null", "(null)"):
+        return ""
+    return v
+
+
 def spec_from_env(env, base_path=""):
     """Turn a project's .env values into a connection spec (or None)."""
+    driver = (env.get("DB_CONNECTION") or "").lower()
+    has_explicit_db_vars = bool(env.get("DB_DATABASE") or env.get("DB_USERNAME") or env.get("DB_USER"))
+    if driver in ("mysql", "mariadb", "pgsql", "postgres", "postgresql") and has_explicit_db_vars:
+        driver = "pgsql" if driver.startswith("postg") else driver
+        return {"driver": driver, "host": env.get("DB_HOST") or "127.0.0.1",
+                "port": env.get("DB_PORT") or str(DEFAULT_PORTS[driver]),
+                "user": env.get("DB_USERNAME") or env.get("DB_USER") or "",
+                "password": _clean_env_pass(env.get("DB_PASSWORD")), "database": env.get("DB_DATABASE") or ""}
     url = env.get("DATABASE_URL") or env.get("DB_URL") or ""
     if url:
         spec = spec_from_url(url, base_path)
         if spec:
             return spec
-    driver = (env.get("DB_CONNECTION") or "").lower()
     if driver in ("mysql", "mariadb", "pgsql", "postgres", "postgresql"):
         driver = "pgsql" if driver.startswith("postg") else driver
         return {"driver": driver, "host": env.get("DB_HOST") or "127.0.0.1",
                 "port": env.get("DB_PORT") or str(DEFAULT_PORTS[driver]),
                 "user": env.get("DB_USERNAME") or env.get("DB_USER") or "",
-                "password": env.get("DB_PASSWORD") or "", "database": env.get("DB_DATABASE") or ""}
+                "password": _clean_env_pass(env.get("DB_PASSWORD")), "database": env.get("DB_DATABASE") or ""}
     if driver == "sqlite":
         path = env.get("DB_DATABASE") or "database/database.sqlite"
         if base_path and not os.path.isabs(path):
@@ -676,13 +731,14 @@ def spec_from_env(env, base_path=""):
         return {"driver": "sqlite", "file": path}
     if env.get("POSTGRES_DB") or env.get("POSTGRES_USER"):
         return {"driver": "pgsql", "host": env.get("POSTGRES_HOST") or "127.0.0.1", "port": env.get("POSTGRES_PORT") or "5432",
-                "user": env.get("POSTGRES_USER") or "postgres", "password": env.get("POSTGRES_PASSWORD") or "",
+                "user": env.get("POSTGRES_USER") or "postgres", "password": _clean_env_pass(env.get("POSTGRES_PASSWORD")),
                 "database": env.get("POSTGRES_DB") or ""}
     if env.get("DB_NAME") and env.get("DB_HOST"):  # common in Node and Django projects
         port = env.get("DB_PORT") or ""
         driver = "pgsql" if port == "5432" or "postgres" in (env.get("DB_ENGINE") or env.get("DB_DIALECT") or "").lower() else "mysql"
         return {"driver": driver, "host": env["DB_HOST"], "port": port or str(DEFAULT_PORTS[driver]),
-                "user": env.get("DB_USER") or env.get("DB_USERNAME") or "", "password": env.get("DB_PASSWORD") or env.get("DB_PASS") or "",
+                "user": env.get("DB_USER") or env.get("DB_USERNAME") or "",
+                "password": _clean_env_pass(env.get("DB_PASSWORD") or env.get("DB_PASS")),
                 "database": env["DB_NAME"]}
     return None
 
@@ -835,6 +891,13 @@ class DatabaseManager:
             out.append(item)
         return out
 
+    def _stored_secret(self, p, key):
+        lookup_id = p.get("id") or p.get("copy_from_id")
+        if not lookup_id:
+            return ""
+        found = next((s.get(key, "") for s in self.all_specs() if s.get("id") == lookup_id), "")
+        return found or ""
+
     def clean_spec(self, p):
         driver = p.get("driver")
         if driver not in DRIVERS:
@@ -855,8 +918,8 @@ class DatabaseManager:
             spec.update({"host": (p.get("host") or "127.0.0.1").strip(), "port": port,
                          "user": (p.get("user") or "").strip(), "database": (p.get("database") or "").strip()})
             password = p.get("password")
-            if password is None and p.get("id"):  # unchanged: keep the stored one
-                password = next((s.get("password", "") for s in self.saved() if s["id"] == p["id"]), "")
+            if password is None:  # unchanged: keep the stored one (from saved, auto, or ephemeral)
+                password = self._stored_secret(p, "password")
             spec["password"] = password or ""
 
             # Dedicated SSH configuration (Navicat style: custom SSH settings or saved server)
@@ -890,13 +953,13 @@ class DatabaseManager:
                     spec["ssh_key"] = os.path.expanduser((p.get("ssh_key") or "").strip())
 
                     ssh_pass = p.get("ssh_password")
-                    if ssh_pass is None and p.get("id"):
-                        ssh_pass = next((s.get("ssh_password", "") for s in self.saved() if s["id"] == p["id"]), "")
+                    if ssh_pass is None:
+                        ssh_pass = self._stored_secret(p, "ssh_password")
                     spec["ssh_password"] = ssh_pass or ""
 
                     ssh_passphrase = p.get("ssh_passphrase")
-                    if ssh_passphrase is None and p.get("id"):
-                        ssh_passphrase = next((s.get("ssh_passphrase", "") for s in self.saved() if s["id"] == p["id"]), "")
+                    if ssh_passphrase is None:
+                        ssh_passphrase = self._stored_secret(p, "ssh_passphrase")
                     spec["ssh_passphrase"] = ssh_passphrase or ""
             else:
                 spec["use_ssh"] = False
@@ -915,7 +978,7 @@ class DatabaseManager:
         if self.vault and self.vault.is_enabled():
             for k in ("password", "ssh_password", "ssh_passphrase"):
                 val = spec.get(k)
-                if val:
+                if val and not self.vault.is_encrypted(val):
                     if not self.vault.is_unlocked():
                         raise DBError("Unlock vault to connect")
                     spec[k] = self.vault.encrypt(val)
@@ -954,12 +1017,12 @@ class DatabaseManager:
         if ssh_port and (not ssh_port.isdigit() or not 0 < int(ssh_port) < 65536):
             raise DBError("SSH port must be a valid number between 1 and 65535")
         ssh_pass = p.get("ssh_password")
-        if ssh_pass is None and p.get("id"):
-            ssh_pass = next((s.get("ssh_password", "") for s in self.saved() if s["id"] == p["id"]), "")
+        if ssh_pass is None:
+            ssh_pass = self._stored_secret(p, "ssh_password")
         ssh_pass = ssh_pass or ""
         ssh_passphrase = p.get("ssh_passphrase")
-        if ssh_passphrase is None and p.get("id"):
-            ssh_passphrase = next((s.get("ssh_passphrase", "") for s in self.saved() if s["id"] == p["id"]), "")
+        if ssh_passphrase is None:
+            ssh_passphrase = self._stored_secret(p, "ssh_passphrase")
         ssh_passphrase = ssh_passphrase or ""
         if self.vault and self.vault.is_enabled():
             for v in (ssh_pass, ssh_passphrase):

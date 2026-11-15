@@ -93,6 +93,30 @@ const GitHubExplorer = (() => {
     sshKeys: [],
 
     loading: false,
+    // CI/CD, Env Keys & VPS Linker
+    cicdCaps: null,
+    cicdInspect: null,
+    cicdEnvs: [],
+    cicdSelectedEnv: "",
+    cicdSecrets: [],
+    cicdVariables: [],
+    cicdServers: [],
+    cicdPreviewYaml: "",
+    cicdLastResult: null,
+    cicdForm: {
+      repoKey: "",
+      serverId: "",
+      stack: "laravel",
+      strategy: "ci_build_upload",
+      domain: "",
+      path: "",
+      port: 3000,
+      healthPath: "/up",
+      branch: "main",
+      environment: "",
+      scaffold: true,
+    },
+
     onRender: null,
   };
 
@@ -171,6 +195,14 @@ const GitHubExplorer = (() => {
       E.treeItems = [];
       E.commits = [];
       E.releases = [];
+      E.cicdCaps = null;
+      E.cicdInspect = null;
+      E.cicdEnvs = [];
+      E.cicdSelectedEnv = "";
+      E.cicdSecrets = [];
+      E.cicdVariables = [];
+      E.cicdPreviewYaml = "";
+      E.cicdLastResult = null;
     }
     E.loading = true;
     triggerRender();
@@ -252,6 +284,56 @@ const GitHubExplorer = (() => {
       E.collaborators = col?.ok ? (col.collaborators || []) : [];
       E.securityAlerts = sec?.ok ? (sec.alerts || []) : [];
       E.securityError = sec?.ok ? "" : (sec?.error || "Security alerts unavailable or disabled.");
+    } else if (E.repoSubTab === "cicd") {
+      await loadCicdTabData(owner, repo);
+    }
+  }
+
+  async function loadCicdTabData(owner, repo) {
+    const [capsRes, inspRes, envRes, srvRes] = await Promise.all([
+      LD.call("gh_repo_capabilities", { owner, repo }).catch((e) => ({ ok: false, error: e.message })),
+      LD.call("gh_cicd_inspect", { owner, repo, ref: E.currentRef || "" }).catch(() => ({ ok: false })),
+      LD.call("gh_environments_list", { owner, repo }).catch(() => ({ ok: false, environments: [] })),
+      LD.call("servers", {}).catch(() => ({ servers: [] })),
+    ]);
+    E.cicdCaps = capsRes || null;
+    E.cicdInspect = inspRes || null;
+    E.cicdEnvs = envRes?.ok ? (envRes.environments || []) : [];
+    E.cicdServers = srvRes?.servers || [];
+    if (E.cicdSelectedEnv && !E.cicdEnvs.find((x) => x.name === E.cicdSelectedEnv)) {
+      E.cicdSelectedEnv = "";
+    }
+    if (E.cicdCaps?.can_manage_secrets || E.cicdCaps?.can_manage_variables) {
+      const [secRes, varRes] = await Promise.all([
+        E.cicdCaps.can_manage_secrets
+          ? LD.call("gh_secrets_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, secrets: [] }))
+          : Promise.resolve({ ok: false, secrets: [] }),
+        E.cicdCaps.can_manage_variables
+          ? LD.call("gh_variables_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, variables: [] }))
+          : Promise.resolve({ ok: false, variables: [] }),
+      ]);
+      E.cicdSecrets = secRes?.ok ? (secRes.secrets || []) : [];
+      E.cicdVariables = varRes?.ok ? (varRes.variables || []) : [];
+    } else {
+      E.cicdSecrets = [];
+      E.cicdVariables = [];
+    }
+    const detStack = inspRes?.stack || "laravel";
+    if (E.cicdForm.repoKey !== E.activeRepo) {
+      E.cicdForm = {
+        repoKey: E.activeRepo,
+        serverId: (E.cicdServers[0] && E.cicdServers[0].id) || "",
+        stack: detStack,
+        strategy: "ci_build_upload",
+        domain: `${repo.toLowerCase()}.example.com`,
+        path: `/var/www/${repo.toLowerCase()}`,
+        port: detStack === "python" ? 8000 : 3000,
+        healthPath: detStack === "laravel" ? "/up" : "/",
+        branch: E.repoMeta?.default_branch || E.currentRef || "main",
+        environment: E.cicdSelectedEnv || "",
+        scaffold: true,
+      };
+      E.cicdPreviewYaml = inspRes?.default_yaml || "";
     }
   }
 
@@ -521,6 +603,7 @@ const GitHubExplorer = (() => {
             ["issues", "alert", `${window.t("gh_tab_issues", "Issues")} (${meta.open_issues_count ?? 0})`],
             ["pulls", "branch", window.t("gh_tab_pulls", "Pull Requests")],
             ["actions", "play", window.t("gh_tab_actions", "Actions")],
+            ["cicd", "rocket", window.t("gh_ws_cicd", "CI/CD & VPS")],
             ["commits", "git", window.t("gh_ws_commits", "Commits & Compare")],
             ["releases", "tag", window.t("gh_ws_releases", "Releases")],
             ["settings", "settings", window.t("gh_ws_settings", "Security & Settings")],
@@ -535,6 +618,7 @@ const GitHubExplorer = (() => {
 
         <div class="gh-repo-stage">
           ${E.repoSubTab === "code" ? renderCodeTab() : ""}
+          ${E.repoSubTab === "cicd" ? renderCicdTab() : ""}
           ${E.repoSubTab === "commits" ? renderCommitsTab() : ""}
           ${E.repoSubTab === "releases" ? renderReleasesTab() : ""}
           ${E.repoSubTab === "settings" ? renderRepoSettingsTab(meta) : ""}
@@ -1080,6 +1164,373 @@ const GitHubExplorer = (() => {
         </div>
       </div>
     `;
+  }
+
+  function renderCicdTab() {
+    const caps = E.cicdCaps || {};
+    const insp = E.cicdInspect || {};
+    const f = E.cicdForm || {};
+    const canSecrets = Boolean(caps.can_manage_secrets);
+    const canVars = Boolean(caps.can_manage_variables);
+    const canEnvs = Boolean(caps.can_manage_environments);
+    const canWorkflows = Boolean(caps.can_edit_workflows);
+    const canBind = canSecrets && canWorkflows && canVars;
+    const roleLabel = caps.role || "unknown";
+    const scopesText = (caps.scopes && caps.scopes.length) ? caps.scopes.join(", ") : "fine-grained / standard";
+    const capPill = (ok, label) => `<span class="chip sm ${ok ? "ok" : "warn"}">${ok ? "✓" : "✕"} ${esc(label)}</span>`;
+
+    const envTabs = [
+      `<button type="button" class="btn xs ${E.cicdSelectedEnv === "" ? "primary" : "ghost"} ghx-env-pick" data-env="">${esc(window.t("gh_cicd_repo_scope", "Repository"))}</button>`,
+      ...E.cicdEnvs.map((ev) => `
+        <button type="button" class="btn xs ${E.cicdSelectedEnv === ev.name ? "primary" : "ghost"} ghx-env-pick" data-env="${esc(ev.name)}">
+          ${esc(ev.name)}
+        </button>
+      `),
+    ].join("");
+
+    const serverOptions = E.cicdServers.length
+      ? E.cicdServers.map((s) => `<option value="${esc(s.id)}" ${f.serverId === s.id ? "selected" : ""}>${esc(s.name)} (${esc(s.user ? `${s.user}@` : "")}${esc(s.host)})</option>`).join("")
+      : `<option value="">— ${esc(window.t("gh_cicd_no_servers", "No SSH servers saved yet"))} —</option>`;
+
+    const envSelectOpts = `<option value="">${esc(window.t("gh_cicd_no_env", "None (Repository level)"))}</option>`
+      + E.cicdEnvs.map((ev) => `<option value="${esc(ev.name)}" ${f.environment === ev.name ? "selected" : ""}>${esc(ev.name)}</option>`).join("");
+
+    return `
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <!-- A. Capabilities & Token Permissions Banner -->
+        <div class="card gh-cap-banner ${canBind ? "ok" : "locked"}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>${icon("shield")} ${esc(window.t("gh_cicd_perms_title", "Repository & Token Permissions"))}</strong>
+              <span class="chip sm">${esc(window.t("gh_cicd_role", "Role"))}: <b>${esc(roleLabel)}</b></span>
+              <span class="muted sm">Scopes: <code class="mono">${esc(scopesText)}</code></span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${capPill(caps.can_push_code, "Push Code")}
+              ${capPill(canWorkflows, "Workflows")}
+              ${capPill(canSecrets, "Secrets")}
+              ${capPill(canVars, "Variables")}
+              ${capPill(canEnvs, "Environments")}
+            </div>
+          </div>
+          ${(!canBind && caps.read_only_reason) ? `
+            <div class="notice warn" style="margin-top:10px;">
+              ${icon("alert")}
+              <div>
+                <b>${esc(window.t("gh_cicd_locked_title", "Restricted Access:"))}</b>
+                ${esc(caps.read_only_reason)}
+                ${(caps.missing_scopes && caps.missing_scopes.length) ? `<div class="muted sm" style="margin-top:4px;">Missing: <code>${esc(caps.missing_scopes.join(", "))}</code></div>` : ""}
+              </div>
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- B. 1-Click Connect GitHub CI/CD to Saved VPS -->
+        <div class="card" style="padding:18px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <div>
+              <h3 style="margin:0;">${icon("rocket")} ${esc(window.t("gh_cicd_vps_title", "Connect Repo to VPS (1-Click CI/CD)"))}</h3>
+              <p class="muted sm" style="margin:4px 0 0 0;">${esc(window.t("gh_cicd_vps_desc", "Generates a dedicated SSH deploy key, registers authorized_keys on your VPS, seals VPS_SSH_KEY & VPS_HOST in GitHub Secrets, saves DEPLOY_PATH/PORT Variables, and commits .github/workflows/laravel-dev-deploy.yml."))}</p>
+            </div>
+            ${insp.stack ? `<span class="chip ok">Detected: ${esc(insp.framework || insp.stack)}</span>` : ""}
+          </div>
+
+          <form id="ghx-vps-bind-form" style="display:flex;flex-direction:column;gap:12px;margin-top:12px;">
+            <div class="grid-3">
+              <label class="field" style="margin:0;"><span>${esc(window.t("gh_cicd_target_vps", "Target Saved VPS Server"))}</span>
+                <select id="ghx-cicd-server" class="input sm" ${!canBind || !E.cicdServers.length ? "disabled" : ""}>${serverOptions}</select>
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("srv_stack_label", "App Stack"))}</span>
+                <select id="ghx-cicd-stack" class="input sm">
+                  <option value="laravel" ${f.stack === "laravel" ? "selected" : ""}>Laravel / PHP</option>
+                  <option value="node_ssr" ${f.stack === "node_ssr" ? "selected" : ""}>Node SSR (Next / Nuxt / Nest)</option>
+                  <option value="static" ${f.stack === "static" ? "selected" : ""}>Static SPA (Vite / React / Vue)</option>
+                  <option value="python" ${f.stack === "python" ? "selected" : ""}>Python (Django / FastAPI)</option>
+                  <option value="docker" ${f.stack === "docker" ? "selected" : ""}>Docker / Compose</option>
+                </select>
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("gh_cicd_strategy", "Build & Deploy Strategy"))}</span>
+                <select id="ghx-cicd-strategy" class="input sm">
+                  <option value="ci_build_upload" ${f.strategy === "ci_build_upload" ? "selected" : ""}>${esc(window.t("gh_cicd_strat_upload", "Build on GitHub -> Upload Release"))}</option>
+                  <option value="vps_git_pull" ${f.strategy === "vps_git_pull" ? "selected" : ""}>${esc(window.t("gh_cicd_strat_pull", "Trigger Git Pull on VPS"))}</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid-3">
+              <label class="field" style="margin:0;"><span>${esc(window.t("srv_domain_label", "Domain"))}</span>
+                <input id="ghx-cicd-domain" class="input sm" value="${esc(f.domain || "")}" placeholder="app.example.com" spellcheck="false">
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("gh_cicd_deploy_path", "VPS Deploy Path"))}</span>
+                <input id="ghx-cicd-path" class="input sm mono" value="${esc(f.path || "")}" placeholder="/var/www/app" spellcheck="false">
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("srv_branch_label", "Deploy Branch"))}</span>
+                <select id="ghx-cicd-branch" class="input sm">
+                  ${(E.branches.length ? E.branches : [f.branch || "main"]).map((b) => `<option value="${esc(b)}" ${b === f.branch ? "selected" : ""}>${esc(b)}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+
+            <div class="grid-3">
+              <label class="field" style="margin:0;"><span>${esc(window.t("srv_port_label", "Internal Port"))}</span>
+                <input id="ghx-cicd-port" type="number" class="input sm mono" value="${esc(String(f.port || 3000))}">
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("srv_health_path_label", "Health Check Path"))}</span>
+                <input id="ghx-cicd-health" class="input sm mono" value="${esc(f.healthPath || "/")}" spellcheck="false">
+              </label>
+              <label class="field" style="margin:0;"><span>${esc(window.t("gh_cicd_target_env", "GitHub Environment (Optional)"))}</span>
+                <select id="ghx-cicd-env" class="input sm">${envSelectOpts}</select>
+              </label>
+            </div>
+
+            <label class="checkbox">
+              <input type="checkbox" id="ghx-cicd-scaffold" ${f.scaffold !== false ? "checked" : ""}>
+              <span>${esc(window.t("gh_cicd_scaffold_label", "Ensure releases/ and shared/ directories exist on the VPS"))}</span>
+            </label>
+
+            <details>
+              <summary class="muted" style="cursor:pointer;font-size:13px;">${esc(window.t("gh_cicd_preview_yaml", "Preview / Edit .github/workflows/laravel-dev-deploy.yml"))}</summary>
+              <div style="margin-top:8px;">
+                <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+                  <button type="button" class="btn xs" id="ghx-cicd-refresh-yaml">${icon("refresh")} ${esc(window.t("gh_cicd_regenerate_yaml", "Regenerate Template"))}</button>
+                </div>
+                <textarea id="ghx-cicd-yaml-editor" class="input mono sm" rows="12" spellcheck="false">${esc(E.cicdPreviewYaml || "")}</textarea>
+              </div>
+            </details>
+
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <button type="submit" class="btn primary sm" id="ghx-cicd-bind-btn" ${(!canBind || !E.cicdServers.length) ? "disabled" : ""}>
+                ${icon("zap")} <span>${esc(window.t("gh_cicd_bind_btn", "Bind Repo to VPS & Commit Workflow"))}</span>
+              </button>
+              ${!E.cicdServers.length ? `<span class="muted sm">${esc(window.t("gh_cicd_add_srv_hint", "Add an SSH server in the Servers tab first to enable 1-click binding."))}</span>` : ""}
+            </div>
+          </form>
+
+          ${E.cicdLastResult ? `
+            <div class="card" style="margin-top:12px;padding:12px;border-left:4px solid var(--ok);">
+              <strong>${icon("check")} ${esc(window.t("gh_cicd_bind_done", "Connected to VPS!"))} (${esc(E.cicdLastResult.vps_host || "")})</strong>
+              <ul style="margin:6px 0 0 18px;padding:0;font-size:12px;">
+                ${(E.cicdLastResult.steps || []).map((st) => `<li>${esc(st)}</li>`).join("")}
+              </ul>
+              ${E.cicdLastResult.html_url ? `<a href="${esc(E.cicdLastResult.html_url)}" target="_blank" rel="noopener noreferrer" class="btn xs ghost" style="margin-top:8px;">${icon("browser")} View Workflow File</a>` : ""}
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- C. Detected Repository Workflows -->
+        ${(insp.workflows && insp.workflows.length) ? `
+          <div class="card" style="padding:16px;">
+            <h3 style="margin:0 0 10px 0;">${icon("play")} ${esc(window.t("gh_cicd_existing_wf", "Repository CI/CD Workflows"))}</h3>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${insp.workflows.map((wf) => `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--border);padding-top:8px;">
+                  <div>
+                    <strong>${esc(wf.name)}</strong>
+                    <span class="mono muted sm" style="margin-inline-start:8px;">${esc(wf.path)}</span>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <span class="chip sm ${wf.state === "active" ? "ok" : ""}">${esc(wf.state || "active")}</span>
+                    <button type="button" class="btn xs primary ghx-dispatch-wf" data-wf="${esc(String(wf.id))}" ${!caps.can_push_code ? "disabled" : ""}>${icon("play")} Run</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        <!-- D. Env Keys Manager (Environments, Encrypted Secrets & Plain Variables) -->
+        <div class="card" style="padding:18px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+            <div>
+              <h3 style="margin:0;">${icon("env")} ${esc(window.t("gh_cicd_envkeys_title", "CI/CD Env Keys (Secrets, Variables & Environments)"))}</h3>
+              <p class="muted sm" style="margin:4px 0 0 0;">${esc(window.t("gh_cicd_envkeys_desc", "Manage sealed GitHub Actions Secrets (encrypted locally via Libsodium) and plain Variables per repository or environment."))}</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn sm" id="ghx-env-create-btn" ${!canEnvs ? "disabled" : ""}>${icon("plus")} ${esc(window.t("gh_cicd_new_env", "New Environment"))}</button>
+              ${E.cicdSelectedEnv ? `<button type="button" class="btn sm ghost danger" id="ghx-env-delete-btn" ${!canEnvs ? "disabled" : ""}>${icon("trash")} ${esc(window.t("delete", "Delete Env"))}</button>` : ""}
+              <button type="button" class="btn sm primary" id="ghx-bulk-env-btn" ${(!canSecrets && !canVars) ? "disabled" : ""}>${icon("upload")} ${esc(window.t("gh_cicd_bulk_import", "Bulk Import .env"))}</button>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+            ${envTabs}
+          </div>
+
+          <div class="gh-envkeys-grid">
+            <div class="card" style="padding:14px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h4 style="margin:0;">🔐 ${esc(window.t("gh_cicd_secrets_title", "Encrypted Secrets"))} (${E.cicdSecrets.length})</h4>
+                <button type="button" class="btn xs primary" id="ghx-secret-add-btn" ${!canSecrets ? "disabled" : ""}>${icon("plus")} Add Secret</button>
+              </div>
+              ${!canSecrets ? `<p class="muted sm">${esc(window.t("gh_cicd_no_secret_perm", "Your role or token lacks permission to view or manage Secrets."))}</p>` :
+                E.cicdSecrets.length ? E.cicdSecrets.map((s) => `
+                  <div class="gh-kv-row">
+                    <div>
+                      <span class="mono font-semibold">${esc(s.name)}</span>
+                      <div class="muted" style="font-size:11px;">•••••••• · ${esc((s.updated_at || "").slice(0, 10))}</div>
+                    </div>
+                    <div style="display:flex;gap:4px;">
+                      <button type="button" class="btn xs ghost ghx-edit-secret" data-name="${esc(s.name)}" title="Rotate value">${icon("edit")}</button>
+                      <button type="button" class="btn xs ghost danger ghx-del-secret" data-name="${esc(s.name)}" title="Delete">${icon("trash")}</button>
+                    </div>
+                  </div>
+                `).join("") : `<p class="muted sm">No secrets defined in ${esc(E.cicdSelectedEnv || "repository")}.</p>`}
+            </div>
+
+            <div class="card" style="padding:14px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h4 style="margin:0;">📋 ${esc(window.t("gh_cicd_vars_title", "Plain Variables"))} (${E.cicdVariables.length})</h4>
+                <button type="button" class="btn xs primary" id="ghx-var-add-btn" ${!canVars ? "disabled" : ""}>${icon("plus")} Add Variable</button>
+              </div>
+              ${!canVars ? `<p class="muted sm">${esc(window.t("gh_cicd_no_var_perm", "Your role or token lacks permission to view or manage Variables."))}</p>` :
+                E.cicdVariables.length ? E.cicdVariables.map((v) => `
+                  <div class="gh-kv-row">
+                    <div style="min-width:0;overflow:hidden;">
+                      <span class="mono font-semibold">${esc(v.name)}</span>
+                      <div class="muted mono" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(v.value)}">${esc(v.value)}</div>
+                    </div>
+                    <div style="display:flex;gap:4px;flex-shrink:0;">
+                      <button type="button" class="btn xs ghost ghx-edit-var" data-name="${esc(v.name)}" data-val="${esc(v.value)}" title="Edit">${icon("edit")}</button>
+                      <button type="button" class="btn xs ghost danger ghx-del-var" data-name="${esc(v.name)}" title="Delete">${icon("trash")}</button>
+                    </div>
+                  </div>
+                `).join("") : `<p class="muted sm">No plain variables defined in ${esc(E.cicdSelectedEnv || "repository")}.</p>`}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function openKvModal(kind, owner, repo, initName = "", initValue = "") {
+    const isSecret = kind === "secret";
+    openModal(`
+      <form class="modal sm" id="ghx-kv-form">
+        <div class="modal-header">
+          <h2>${isSecret ? (initName ? "Update Secret" : "Add Encrypted Secret") : (initName ? "Update Variable" : "Add Plain Variable")}</h2>
+          <p>${esc(owner)}/${esc(repo)}${E.cicdSelectedEnv ? ` · env: <b>${esc(E.cicdSelectedEnv)}</b>` : ""}</p>
+        </div>
+        <div class="modal-body">
+          <label class="field"><span>Name (A-Z, 0-9, _)</span>
+            <input name="name" class="input mono" value="${esc(initName)}" ${initName ? "readonly" : "required"} placeholder="MY_API_KEY" spellcheck="false">
+          </label>
+          <label class="field"><span>${isSecret ? "Secret Value (sealed locally via Libsodium)" : "Variable Value"}</span>
+            <textarea name="value" class="input mono" rows="${isSecret ? 4 : 3}" required placeholder="${isSecret ? "Paste secret value…" : "Value…"}">${isSecret ? "" : esc(initValue)}</textarea>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>Cancel</button>
+          <button type="submit" class="btn primary">Save</button>
+        </div>
+      </form>`, (mRoot) => {
+      $("[data-dismiss]", mRoot)?.addEventListener("click", closeModal);
+      $("#ghx-kv-form", mRoot).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = e.target.elements;
+        const name = f.name.value.trim().toUpperCase();
+        const value = f.value.value;
+        const method = isSecret ? "gh_secret_upsert" : "gh_variable_upsert";
+        const res = await LD.call(method, { owner, repo, name, value, env: E.cicdSelectedEnv });
+        if (res?.ok) {
+          closeModal();
+          toast("success", `${isSecret ? "Secret" : "Variable"} saved`, name);
+          await loadCicdTabData(owner, repo);
+          triggerRender();
+        } else {
+          toast("error", "Save failed", res?.error || "Check key name and token scopes.");
+        }
+      });
+    });
+  }
+
+  function openBulkEnvModal(owner, repo) {
+    const localSites = (window.state && window.state.sites) || [];
+    const siteOpts = `<option value="">— Paste .env content below —</option>`
+      + localSites.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+
+    openModal(`
+      <div class="modal">
+        <div class="modal-header">
+          <h2>${icon("upload")} Bulk Import .env to GitHub Actions</h2>
+          <p>${esc(owner)}/${esc(repo)}${E.cicdSelectedEnv ? ` · Target env: <b>${esc(E.cicdSelectedEnv)}</b>` : " · Target: Repository"}</p>
+        </div>
+        <div class="modal-body">
+          <div class="grid-2" style="gap:8px;align-items:end;">
+            <label class="field" style="margin:0;"><span>From Local Project</span>
+              <select id="ghx-bulk-site" class="input sm">${siteOpts}</select>
+            </label>
+            <button type="button" class="btn sm primary" id="ghx-bulk-parse-btn">${icon("refresh")} Parse &amp; Classify</button>
+          </div>
+          <label class="field" style="margin-top:8px;"><span>Or Paste .env Content</span>
+            <textarea id="ghx-bulk-text" class="input mono sm" rows="5" placeholder="APP_NAME=MyApp&#10;APP_KEY=base64:...&#10;DB_PASSWORD=secret"></textarea>
+          </label>
+          <div id="ghx-bulk-preview" style="margin-top:10px;">
+            <p class="muted sm">Keys containing KEY, SECRET, PASS, TOKEN, or DATABASE_URL are automatically flagged as <b>Secret</b>.</p>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>Cancel</button>
+          <button type="button" class="btn primary" id="ghx-bulk-import-btn" disabled>${icon("upload")} Import Selected to GitHub</button>
+        </div>
+      </div>`, (mRoot) => {
+      $("[data-dismiss]", mRoot)?.addEventListener("click", closeModal);
+      const preview = $("#ghx-bulk-preview", mRoot);
+      const importBtn = $("#ghx-bulk-import-btn", mRoot);
+      let parsedItems = [];
+
+      async function doParse() {
+        const local_site = $("#ghx-bulk-site", mRoot).value;
+        const env_text = $("#ghx-bulk-text", mRoot).value;
+        const res = await LD.call("gh_env_bulk_parse", { local_site, env_text });
+        if (!res?.ok || !res.items?.length) {
+          preview.innerHTML = `<p class="muted sm">No valid .env keys found.</p>`;
+          importBtn.disabled = true;
+          parsedItems = [];
+          return;
+        }
+        parsedItems = res.items;
+        preview.innerHTML = `
+          <table class="files" style="width:100%;">
+            <thead><tr><th>Key</th><th>Value Preview</th><th>Destination</th></tr></thead>
+            <tbody>
+              ${parsedItems.map((it, idx) => `
+                <tr>
+                  <td class="mono">${esc(it.key)}</td>
+                  <td class="mono muted" style="font-size:11px;">${it.kind === "secret" ? "••••••" : esc(String(it.value).slice(0, 28))}</td>
+                  <td>
+                    <select class="input sm ghx-bulk-kind" data-idx="${idx}">
+                      <option value="secret" ${it.kind === "secret" ? "selected" : ""}>🔐 Secret</option>
+                      <option value="variable" ${it.kind === "variable" ? "selected" : ""}>📋 Variable</option>
+                      <option value="skip">Skip</option>
+                    </select>
+                  </td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>`;
+        importBtn.disabled = false;
+      }
+
+      $("#ghx-bulk-parse-btn", mRoot).addEventListener("click", doParse);
+      $("#ghx-bulk-site", mRoot).addEventListener("change", () => { if ($("#ghx-bulk-site", mRoot).value) doParse(); });
+      importBtn.addEventListener("click", async () => {
+        mRoot.querySelectorAll(".ghx-bulk-kind").forEach((sel) => {
+          const i = +sel.dataset.idx;
+          if (parsedItems[i]) parsedItems[i].kind = sel.value;
+        });
+        importBtn.disabled = true;
+        const res = await LD.call("gh_env_bulk_import", { owner, repo, env: E.cicdSelectedEnv, items: parsedItems });
+        if (res?.ok) {
+          closeModal();
+          toast("success", "Bulk import complete", `${(res.secrets_saved || []).length} secrets, ${(res.variables_saved || []).length} variables saved.`);
+          await loadCicdTabData(owner, repo);
+          triggerRender();
+        } else {
+          importBtn.disabled = false;
+          toast("error", "Bulk import error", (res?.errors || []).join("; ") || res?.error || "Failed");
+        }
+      });
+    });
   }
 
   // ── Global Tabs Renderers ───────────────────────────────────────────────
@@ -1722,6 +2173,184 @@ const GitHubExplorer = (() => {
         await LD.call("gh_delete_deploy_key", { owner, repo, key_id: parseInt(btn.dataset.id, 10) });
         await openRepo(E.activeRepo, "settings");
       });
+    });
+
+    // CI/CD & VPS tab events
+    const saveCicdFormState = () => {
+      E.cicdForm = {
+        ...E.cicdForm,
+        repoKey: E.activeRepo,
+        serverId: $("#ghx-cicd-server", root)?.value || E.cicdForm.serverId || "",
+        stack: $("#ghx-cicd-stack", root)?.value || E.cicdForm.stack || "laravel",
+        strategy: $("#ghx-cicd-strategy", root)?.value || "ci_build_upload",
+        domain: $("#ghx-cicd-domain", root)?.value?.trim() || "",
+        path: $("#ghx-cicd-path", root)?.value?.trim() || "",
+        port: +($("#ghx-cicd-port", root)?.value || 3000),
+        healthPath: $("#ghx-cicd-health", root)?.value?.trim() || "/",
+        branch: $("#ghx-cicd-branch", root)?.value || "main",
+        environment: $("#ghx-cicd-env", root)?.value || "",
+        scaffold: Boolean($("#ghx-cicd-scaffold", root)?.checked),
+      };
+    };
+    const refreshCicdYamlPreview = async () => {
+      saveCicdFormState();
+      const res = await LD.call("gh_cicd_preview_yaml", {
+        stack: E.cicdForm.stack,
+        branch: E.cicdForm.branch,
+        strategy: E.cicdForm.strategy,
+        environment: E.cicdForm.environment,
+        health_path: E.cicdForm.healthPath,
+      });
+      if (res?.ok) {
+        E.cicdPreviewYaml = res.yaml || "";
+        const ed = $("#ghx-cicd-yaml-editor", root);
+        if (ed) ed.value = E.cicdPreviewYaml;
+      }
+    };
+    $("#ghx-cicd-stack", root)?.addEventListener("change", () => {
+      const st = $("#ghx-cicd-stack", root).value;
+      const portEl = $("#ghx-cicd-port", root);
+      const hpEl = $("#ghx-cicd-health", root);
+      if (portEl && (portEl.value === "3000" || portEl.value === "8000")) {
+        portEl.value = st === "python" ? "8000" : "3000";
+      }
+      if (hpEl && (hpEl.value === "/up" || hpEl.value === "/")) {
+        hpEl.value = st === "laravel" ? "/up" : "/";
+      }
+      refreshCicdYamlPreview();
+    });
+    $("#ghx-cicd-strategy", root)?.addEventListener("change", refreshCicdYamlPreview);
+    $("#ghx-cicd-branch", root)?.addEventListener("change", refreshCicdYamlPreview);
+    $("#ghx-cicd-env", root)?.addEventListener("change", refreshCicdYamlPreview);
+    $("#ghx-cicd-refresh-yaml", root)?.addEventListener("click", refreshCicdYamlPreview);
+    $("#ghx-cicd-yaml-editor", root)?.addEventListener("input", (e) => {
+      E.cicdPreviewYaml = e.target.value;
+    });
+    $("#ghx-vps-bind-form", root)?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      saveCicdFormState();
+      if (!E.cicdForm.serverId) return toast("error", "VPS Required", "Select a saved SSH server first.");
+      const [owner, repo] = splitRepo(E.activeRepo);
+      const btn = $("#ghx-cicd-bind-btn", root);
+      if (btn) btn.disabled = true;
+      try {
+        const res = await LD.call("gh_vps_bind", {
+          owner, repo,
+          server_id: E.cicdForm.serverId,
+          domain: E.cicdForm.domain,
+          deploy_path: E.cicdForm.path,
+          stack: E.cicdForm.stack,
+          branch: E.cicdForm.branch,
+          port: E.cicdForm.port,
+          health_path: E.cicdForm.healthPath,
+          strategy: E.cicdForm.strategy,
+          environment: E.cicdForm.environment,
+          workflow_yaml: $("#ghx-cicd-yaml-editor", root)?.value || E.cicdPreviewYaml || "",
+          scaffold_remote: E.cicdForm.scaffold,
+        });
+        if (res?.ok) {
+          E.cicdLastResult = res;
+          toast("success", "Repo Linked to VPS!", `Committed ${res.workflow_path}`);
+          await loadCicdTabData(owner, repo);
+          triggerRender();
+        } else {
+          toast("error", "VPS Bind Failed", res?.error || "Check permissions & server connection.");
+        }
+      } catch (err) {
+        toast("error", "VPS Bind Failed", err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+    $$(".ghx-dispatch-wf", root).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const [owner, repo] = splitRepo(E.activeRepo);
+        const res = await LD.call("gh_trigger_workflow", { owner, repo, workflow_id: btn.dataset.wf, ref: E.currentRef || "main" });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Workflow Triggered" : "Dispatch Failed", res?.error || "");
+      });
+    });
+    $$(".ghx-env-pick", root).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const [owner, repo] = splitRepo(E.activeRepo);
+        E.cicdSelectedEnv = btn.dataset.env || "";
+        E.loading = true;
+        triggerRender();
+        try { await loadCicdTabData(owner, repo); } finally { E.loading = false; triggerRender(); }
+      });
+    });
+    $("#ghx-env-create-btn", root)?.addEventListener("click", async () => {
+      const envName = await promptModal("New GitHub Environment", "Name (e.g. production, staging)", "production");
+      if (!envName) return;
+      const [owner, repo] = splitRepo(E.activeRepo);
+      const res = await LD.call("gh_environment_upsert", { owner, repo, env: envName.trim() });
+      if (res?.ok) {
+        E.cicdSelectedEnv = envName.trim();
+        toast("success", "Environment ready", envName.trim());
+        await loadCicdTabData(owner, repo);
+        triggerRender();
+      } else {
+        toast("error", "Failed", res?.error || "Could not create environment.");
+      }
+    });
+    $("#ghx-env-delete-btn", root)?.addEventListener("click", async () => {
+      if (!E.cicdSelectedEnv) return;
+      if (!confirm(`Delete GitHub Environment "${E.cicdSelectedEnv}"?`)) return;
+      const [owner, repo] = splitRepo(E.activeRepo);
+      const res = await LD.call("gh_environment_delete", { owner, repo, env: E.cicdSelectedEnv });
+      if (res?.ok) {
+        toast("success", "Environment deleted");
+        E.cicdSelectedEnv = "";
+        await loadCicdTabData(owner, repo);
+        triggerRender();
+      } else {
+        toast("error", "Delete failed", res?.error || "");
+      }
+    });
+    $("#ghx-secret-add-btn", root)?.addEventListener("click", () => {
+      const [owner, repo] = splitRepo(E.activeRepo);
+      openKvModal("secret", owner, repo);
+    });
+    $$(".ghx-edit-secret", root).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [owner, repo] = splitRepo(E.activeRepo);
+        openKvModal("secret", owner, repo, btn.dataset.name);
+      });
+    });
+    $$(".ghx-del-secret", root).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nm = btn.dataset.name;
+        if (!confirm(`Delete secret "${nm}"?`)) return;
+        const [owner, repo] = splitRepo(E.activeRepo);
+        const res = await LD.call("gh_secret_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Secret deleted" : "Error", res?.error || "");
+        await loadCicdTabData(owner, repo);
+        triggerRender();
+      });
+    });
+    $("#ghx-var-add-btn", root)?.addEventListener("click", () => {
+      const [owner, repo] = splitRepo(E.activeRepo);
+      openKvModal("variable", owner, repo);
+    });
+    $$(".ghx-edit-var", root).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [owner, repo] = splitRepo(E.activeRepo);
+        openKvModal("variable", owner, repo, btn.dataset.name, btn.dataset.val || "");
+      });
+    });
+    $$(".ghx-del-var", root).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nm = btn.dataset.name;
+        if (!confirm(`Delete variable "${nm}"?`)) return;
+        const [owner, repo] = splitRepo(E.activeRepo);
+        const res = await LD.call("gh_variable_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Variable deleted" : "Error", res?.error || "");
+        await loadCicdTabData(owner, repo);
+        triggerRender();
+      });
+    });
+    $("#ghx-bulk-env-btn", root)?.addEventListener("click", () => {
+      const [owner, repo] = splitRepo(E.activeRepo);
+      openBulkEnvModal(owner, repo);
     });
 
     // Global tab events (Feed, Notifications, Search, Gists, Profile)

@@ -4044,3 +4044,25 @@ label.check { display: inline-flex; align-items: center; gap: 7px; font-size: 13
 .cf-error-title { color: var(--red); font-size: 14px; display: block; }
 .cf-error-body { font-size: 12.5px; line-height: 1.55; background: var(--surface-2); padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
 
+/* ── Universal Deploy & GitHub CI/CD VPS Linker ──────── */
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 860px) { .grid-3 { grid-template-columns: 1fr; } }
+
+.pf-tools-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; margin-top: 8px; }
+.pf-tool-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 12.5px; }
+.pf-tool-item.missing { border-style: dashed; }
+
+.gh-cap-banner { padding: 14px 16px; border-inline-start: 4px solid var(--accent); }
+.gh-cap-banner.ok { border-inline-start-color: var(--ok, var(--green)); }
+.gh-cap-banner.locked { border-inline-start-color: var(--amber, #d97706); }
+
+.gh-envkeys-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 860px) { .gh-envkeys-grid { grid-template-columns: 1fr; } }
+
+.gh-kv-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
+.gh-kv-row:first-of-type { border-top: 0; }
+
+.notice.warn { border-color: rgba(217, 119, 6, 0.35); background: rgba(217, 119, 6, 0.08); }
+.notice.danger { border-color: rgba(220, 38, 38, 0.35); background: rgba(220, 38, 38, 0.08); }
+
+

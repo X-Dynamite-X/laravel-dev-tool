@@ -83,7 +83,12 @@ const TYPES = {
   nuxt: { label: "Nuxt", color: "#00a86b" },
   vite: { label: "Vite", color: "#8b5cf6" },
   node: { label: "Node", color: "#5fa04e" },
+  node_ssr: { label: "Node SSR", color: "#5fa04e" },
   django: { label: "Django", color: "#3776ab" },
+  fastapi: { label: "FastAPI", color: "#059669" },
+  python: { label: "Python", color: "#3776ab" },
+  docker: { label: "Docker", color: "#0db7ed" },
+  static: { label: "Static SPA", color: "#a855f7" },
 };
 const isApp = (site) => site && site.type && site.type !== "laravel";
 // Runs its own server process (start/stop): every non-Laravel app, and Laravel too on macOS/Windows.

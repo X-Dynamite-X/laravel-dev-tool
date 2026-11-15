@@ -10,12 +10,14 @@ command opens its own connection and logins must use a key or ssh-agent.
 """
 
 import getpass
+import io
 import json
 import os
 import re
 import shlex
 import socket
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -67,13 +69,24 @@ for p in "$HOME/.volta/bin" "$HOME/.bun/bin" "$HOME/.local/bin" /usr/local/bin; 
 
 DETECT_TYPE = r"""
 detect_type() {
-  if [ -f "$1/artisan" ]; then echo laravel
-  elif [ -f "$1/manage.py" ]; then echo django
-  elif [ -f "$1/package.json" ]; then
-    if grep -qE '"next"[[:space:]]*:' "$1/package.json"; then echo next
-    elif grep -qE '"nuxt"[[:space:]]*:' "$1/package.json"; then echo nuxt
-    elif grep -qE '"vite"[[:space:]]*:' "$1/package.json"; then echo vite
+  local dir="$1"
+  [ -d "$dir/current" ] && dir="$dir/current"
+  if [ -f "$dir/artisan" ] || [ -f "$dir/public/index.php" ] || [ -d "$dir/storage/logs" ]; then echo laravel
+  elif [ -f "$dir/manage.py" ]; then echo django
+  elif [ -f "$dir/requirements.txt" ] || [ -f "$dir/pyproject.toml" ]; then
+    if grep -qiE 'fastapi|uvicorn' "$dir/requirements.txt" "$dir/pyproject.toml" 2>/dev/null; then echo fastapi
+    elif grep -qiE 'flask' "$dir/requirements.txt" "$dir/pyproject.toml" 2>/dev/null; then echo python
+    else echo python; fi
+  elif [ -f "$dir/package.json" ]; then
+    if grep -qE '"next"[[:space:]]*:' "$dir/package.json"; then echo next
+    elif grep -qE '"nuxt"[[:space:]]*:' "$dir/package.json"; then echo nuxt
+    elif grep -qE '"@nestjs/core"[[:space:]]*:' "$dir/package.json"; then echo node
+    elif grep -qE '"vite"[[:space:]]*:' "$dir/package.json"; then echo vite
     else echo node; fi
+  elif [ -f "$dir/docker-compose.yml" ] || [ -f "$dir/docker-compose.yaml" ] || [ -f "$dir/compose.yml" ] || [ -f "$dir/compose.yaml" ] || [ -f "$dir/Dockerfile" ]; then
+    echo docker
+  elif [ -f "$dir/index.html" ] || [ -f "$dir/public/index.html" ] || [ -f "$dir/dist/index.html" ]; then
+    echo static
   fi
 }
 """
@@ -88,23 +101,96 @@ for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
   pp=$(grep -m1 -oE 'proxy_pass[[:space:]]+https?://[^;]+' "$f" | grep -oE ':[0-9]+' | head -n1 | tr -d :)
   printf 'nginx\t%s\t%s\t%s\t%s\t%s\t%s\n' "$f" "$sn" "$rt" "$ph" "$ssl" "$pp"
 done
+seen_atomic=" "
 for d in /var/www/* /var/www/*/* /srv/* /srv/*/* "$HOME"/* "$HOME"/*/* /home/*/* /home/*/*/*; do
   [ -d "$d" ] || continue
+  case "$d" in */releases/*|*/current|*/shared) continue ;; esac
+  if [ -d "$d/releases" ] && [ -e "$d/current" ]; then
+    t=$(detect_type "$d")
+    t="${t:-static}"
+    rel=$(basename "$(readlink -f "$d/current" 2>/dev/null || echo '')")
+    seen_atomic="$seen_atomic$d "
+    printf 'atomic\t%s\t%s\t%s\n' "$d" "$t" "$rel"
+    continue
+  fi
+  parent="$(dirname "$d")"
+  [ -d "$parent/releases" ] && continue
   t=$(detect_type "$d")
-  # Plain node/vite folders are too common to list unless pm2 runs them.
-  case "$t" in laravel|django|next|nuxt) printf 'dir\t%s\t%s\n' "$d" "$t" ;; esac
+  case "$t" in laravel|django|fastapi|next|nuxt|docker) printf 'dir\t%s\t%s\n' "$d" "$t" ;; esac
 done 2>/dev/null
 if command -v pm2 >/dev/null 2>&1; then printf 'pm2\t'; pm2 jlist 2>/dev/null | tr -d '\n'; echo; fi
 """
 
 SITE_META_SCRIPT = DETECT_TYPE + r"""
 for d in "$@"; do
-  b=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)
-  m=no; [ -f "$d/storage/framework/down" ] && m=yes
-  u=$(grep -lsxF -e "WorkingDirectory=$d" -e "WorkingDirectory=$d/" /etc/systemd/system/*.service 2>/dev/null | head -n1)
+  src="$d"
+  [ -d "$d/current" ] && src="$d/current"
+  b=$(git -C "$src" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  repourl=$(git -C "$src" config --get remote.origin.url 2>/dev/null || true)
+  m=no; { [ -f "$src/storage/framework/down" ] || [ -f "$d/shared/storage/framework/down" ]; } && m=yes
+  slug=$(basename "$d")
+  u=$(grep -lsxF -e "WorkingDirectory=$d" -e "WorkingDirectory=$d/" -e "WorkingDirectory=$src" -e "WorkingDirectory=$src/" /etc/systemd/system/*.service 2>/dev/null | head -n1)
   st=""; if [ -n "$u" ]; then u=$(basename "$u" .service); st=$(systemctl is-active "$u" 2>/dev/null); fi
-  printf 'meta\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$b" "$m" "$(detect_type "$d")" "$u" "$st"
+  printf 'meta\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$b" "$m" "$(detect_type "$d")" "$u" "$st" "$repourl"
 done
+"""
+
+PREFLIGHT_SCRIPT = NODE_PRELUDE + r"""
+TARGET="${1:-/var/www}"
+check_bin() {
+  local name="$1"; local bin="$2"; local ver_cmd="$3"
+  if command -v "$bin" >/dev/null 2>&1; then
+    local v=""
+    if [ -n "$ver_cmd" ]; then v=$(eval "$ver_cmd" 2>/dev/null | head -n1 | tr '\t\r\n' ' '); fi
+    printf 'tool\t%s\tyes\t%s\n' "$name" "$v"
+  else
+    printf 'tool\t%s\tno\t\n' "$name"
+  fi
+}
+check_bin git git "git --version | awk '{print \$3}'"
+check_bin nginx nginx "nginx -v 2>&1 | sed -E 's/.*\\///'"
+check_bin php php "php -r 'echo PHP_VERSION;'"
+check_bin composer composer "composer --version 2>/dev/null | awk '{print \$3}'"
+check_bin node node "node -v"
+check_bin npm npm "npm -v"
+check_bin pnpm pnpm "pnpm -v"
+check_bin yarn yarn "yarn -v"
+check_bin bun bun "bun -v"
+check_bin pm2 pm2 "pm2 -v"
+check_bin python3 python3 "python3 --version | awk '{print \$2}'"
+check_bin pip3 pip3 "pip3 --version | awk '{print \$2}'"
+check_bin gunicorn gunicorn "gunicorn --version | head -n1"
+check_bin uvicorn uvicorn "uvicorn --version | head -n1"
+check_bin docker docker "docker --version | awk '{print \$3}' | tr -d ,"
+if docker compose version >/dev/null 2>&1; then
+  printf 'tool\tdocker_compose\tyes\t%s\n' "$(docker compose version --short 2>/dev/null)"
+else
+  printf 'tool\tdocker_compose\tno\t\n'
+fi
+check_bin certbot certbot "certbot --version 2>&1 | awk '{print \$2}'"
+check_bin rsync rsync "rsync --version | head -n1 | awk '{print \$3}'"
+
+MEM_AVAIL=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+SWAP_TOTAL=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+DISK_PROBE="$TARGET"; while [ ! -e "$DISK_PROBE" ] && [ "$DISK_PROBE" != "/" ]; do DISK_PROBE="$(dirname "$DISK_PROBE")"; done
+DISK_FREE=$(df -Pm "$DISK_PROBE" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+UID_VAL=$(id -u)
+if [ "$UID_VAL" -eq 0 ]; then SUDO_MODE="root"
+elif sudo -n true 2>/dev/null; then SUDO_MODE="nopasswd"
+else SUDO_MODE="password"; fi
+WRITABLE="no"
+if [ -d "$TARGET" ] && [ -w "$TARGET" ]; then WRITABLE="yes"
+elif [ ! -e "$TARGET" ] && [ -w "$(dirname "$TARGET")" ]; then WRITABLE="yes"
+elif [ "$SUDO_MODE" != "password" ]; then WRITABLE="sudo"; fi
+
+printf 'sys\tmem_avail_mb\t%s\n' "$MEM_AVAIL"
+printf 'sys\tswap_total_mb\t%s\n' "$SWAP_TOTAL"
+printf 'sys\tdisk_free_mb\t%s\n' "$DISK_FREE"
+printf 'sys\tsudo\t%s\n' "$SUDO_MODE"
+printf 'sys\twritable\t%s\n' "$WRITABLE"
+
+PORTS=$(ss -tuln 2>/dev/null | awk 'NR>1{print $5}' | grep -oE '[0-9]+$' | sort -nu | tr '\n' ',' || true)
+printf 'ports\t%s\n' "$PORTS"
 """
 
 LIST_BODY = r"""
@@ -621,7 +707,15 @@ class Remote:
 
         def entry(path):
             return sites.setdefault(path, {"path": path, "domains": [], "php": "", "ssl": False, "nginx": [],
-                                           "type": "", "pm2": None, "port": ""})
+                                           "type": "", "pm2": None, "port": "", "is_atomic": False, "current_release": ""})
+
+        def _base_app_path(raw_root):
+            r = raw_root.rstrip("/")
+            for suffix in ("/current/public", "/current/dist", "/current/build", "/current/.output/public",
+                           "/current", "/public", "/dist", "/build", "/.output/public"):
+                if r.endswith(suffix) and len(r) > len(suffix):
+                    return r[:-len(suffix)]
+            return r
 
         for line in out.splitlines():
             parts = line.split("\t")
@@ -633,11 +727,17 @@ class Remote:
                     proxies.append({"domains": domains, "port": proxy_port, "ssl": ssl == "yes", "conf": conf})
                 if not root.startswith("/") or proxy_port:
                     continue
-                site = entry(root[:-len("/public")] if root.endswith("/public") else root)
+                site = entry(_base_app_path(root))
                 site["domains"] += [d for d in domains if d not in site["domains"]]
                 site["php"] = site["php"] or php
                 site["ssl"] = site["ssl"] or ssl == "yes"
                 site["nginx"].append(conf)
+            elif parts[0] == "atomic" and len(parts) == 4:
+                _, apath, akind, arel = parts
+                site = entry(apath)
+                site["type"] = akind or site["type"]
+                site["is_atomic"] = True
+                site["current_release"] = arel
             elif parts[0] == "dir" and len(parts) == 3:
                 entry(parts[1])["type"] = parts[2]
             elif parts[0] == "pm2" and len(parts) == 2:
@@ -650,7 +750,8 @@ class Remote:
                     cwd = (env.get("pm_cwd") or "").rstrip("/")
                     if not cwd.startswith("/"):
                         continue
-                    site = entry(cwd)
+                    base_cwd = cwd[:-len("/current")] if cwd.endswith("/current") else cwd
+                    site = entry(base_cwd if base_cwd in sites else cwd)
                     site["pm2"] = {"id": proc.get("pm_id"), "name": proc.get("name"), "status": env.get("status")}
                     site["port"] = str((env.get("env") or {}).get("PORT") or env.get("PORT") or "")
 
@@ -665,9 +766,11 @@ class Remote:
             code, out, _ = self.run(server, SITE_META_SCRIPT, *sites.keys(), timeout=60)
             for line in out.splitlines():
                 parts = line.split("\t")
-                if parts[0] == "meta" and len(parts) == 7 and parts[1] in sites:
+                if parts[0] == "meta" and len(parts) >= 7 and parts[1] in sites:
                     site = sites[parts[1]]
                     site.update({"branch": parts[2], "down": parts[3] == "yes", "unit": parts[5], "unit_status": parts[6]})
+                    if len(parts) >= 8 and parts[7]:
+                        site["repo"] = parts[7]
                     site["type"] = site["type"] or parts[4]
         result = []
         for site in sites.values():
@@ -676,7 +779,7 @@ class Remote:
             site["name"] = os.path.basename(site["path"]) or site["path"]
             domain = site["domains"][0] if site["domains"] else ""
             site["url"] = f"{'https' if site['ssl'] else 'http'}://{domain}" if domain else ""
-            for key, default in (("branch", ""), ("down", False), ("unit", ""), ("unit_status", "")):
+            for key, default in (("branch", ""), ("down", False), ("unit", ""), ("unit_status", ""), ("repo", "")):
                 site.setdefault(key, default)
             result.append(site)
         result.sort(key=lambda s: (not s["domains"], s["name"].lower()))
@@ -709,11 +812,17 @@ class Remote:
     def tail_log(self, server_id, path, kind="laravel", pm2_id="", unit=""):
         server = self.get(server_id)
         if kind == "laravel":
-            script, args = 'f="$1/storage/logs/laravel.log"; [ -f "$f" ] || exit 4; tail -n 300 -- "$f"', [path]
+            script, args = (
+                'for f in "$1/storage/logs/laravel.log" "$1/shared/storage/logs/laravel.log" "$1/current/storage/logs/laravel.log"; do '
+                '[ -f "$f" ] && { tail -n 300 -- "$f"; exit 0; }; done; exit 4',
+                [path],
+            )
         elif str(pm2_id).isdigit():
             script, args = NODE_PRELUDE + 'pm2 logs "$1" --lines 300 --nostream --raw 2>&1', [str(pm2_id)]
         elif unit and UNIT_RE.fullmatch(unit):
             script, args = 'journalctl -u "$1" -n 300 --no-pager 2>&1', [unit]
+        elif kind == "docker":
+            script, args = 'cd -- "$1" 2>/dev/null || cd -- "$1/current" 2>/dev/null; docker compose logs --tail=200 2>&1 || exit 4', [path]
         else:
             return {"exists": False, "text": "", "hint": "No pm2 process or systemd unit runs this app, so there is no log to show."}
         code, out, err = self.run(server, script, *args)
@@ -768,12 +877,31 @@ class Remote:
     # ── small text files (.env editor) ──────────────────────
     ENV_SCRIPT = r"""
 cd -- "$1" 2>/dev/null || { echo "Cannot open $1" >&2; exit 3; }
+BASE_SEARCH="."
+[ -d "shared" ] && [ -f "shared/.env" ] && [ ! -f ".env" ] && printf 'file\t.env\n'
 for f in .env .env.* ; do
   case "$f" in .env.example|.env.sample|.env.dist|*.bak|*~) continue ;; esac
   [ -f "$f" ] && printf 'file\t%s\n' "$f"
 done
-for f in .env.example .env.sample .env.dist; do [ -f "$f" ] && { printf 'example\t%s\n' "$f"; break; }; done
-if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
+for ex_dir in "." "current"; do
+  found_ex=0
+  for f in "$ex_dir/.env.example" "$ex_dir/.env.sample" "$ex_dir/.env.dist"; do
+    [ -f "$f" ] && { printf 'example\t%s\n' "${f#./}"; found_ex=1; break; }
+  done
+  [ "$found_ex" -eq 1 ] && break
+done
+TARGET_ENV="$2"
+if [ -n "$TARGET_ENV" ]; then
+  if [ -f "$TARGET_ENV" ] && [ ! -L "$TARGET_ENV" ]; then
+    printf 'content\n'; cat -- "$TARGET_ENV"
+  elif [ -d "shared" ] && [ -f "shared/$TARGET_ENV" ]; then
+    printf 'content\n'; cat -- "shared/$TARGET_ENV"
+  elif [ -f "$TARGET_ENV" ]; then
+    printf 'content\n'; cat -- "$TARGET_ENV"
+  elif [ -f "current/$TARGET_ENV" ]; then
+    printf 'content\n'; cat -- "current/$TARGET_ENV"
+  fi
+fi
 """
 
     def read_env(self, server_id, project, name):
@@ -786,7 +914,7 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
         files, example = [], None
         for line in head.splitlines():
             kind, _, value = line.partition("\t")
-            if kind == "file":
+            if kind == "file" and value not in files:
                 files.append(value)
             elif kind == "example":
                 _, ex, _ = self.run(server, 'cat -- "$1/$2"', project, value, timeout=30)
@@ -795,10 +923,249 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
 
     def write_env(self, server_id, path, text):
         # New .env files must not be world-readable; existing ones keep their mode and owner.
+        # In atomic sites (/var/www/<domain> with current symlink), route to shared/.env.
         server = self.get(server_id)
-        code, _, err = self.run(server, 'umask 027; cat > "$1"', path, data=text.encode("utf-8"), timeout=60)
+        script = (
+            'P="$1"; D="$(dirname "$P")"; B="$(basename "$P")"; '
+            '[ "$B" = ".env" ] && [ -L "$D/current" ] && [ -d "$D/shared" ] && P="$D/shared/.env"; '
+            'mkdir -p "$(dirname "$P")"; umask 027; cat > "$P"'
+        )
+        code, _, err = self.run(server, script, path, data=text.encode("utf-8"), timeout=60)
         if code != 0:
             raise RemoteError(fmt_err(code, err))
+
+    def read_env_raw(self, server_id, app_dir):
+        """Return (env_text, resolved_env_path) resolving .env directly (or shared/.env for atomic deployments)."""
+        server = self.get(server_id)
+        script = r"""
+APP="$1"
+if [ -f "$APP/.env" ] && [ ! -L "$APP/.env" ]; then
+  printf 'path\t%s\n' "$APP/.env"
+  cat -- "$APP/.env"
+elif [ -L "$APP/current" ] && [ -f "$APP/shared/.env" ]; then
+  printf 'path\t%s\n' "$APP/shared/.env"
+  cat -- "$APP/shared/.env"
+elif [ -f "$APP/shared/.env" ]; then
+  printf 'path\t%s\n' "$APP/shared/.env"
+  cat -- "$APP/shared/.env"
+elif [ -L "$APP/current" ] && [ -d "$APP/shared" ]; then
+  printf 'path\t%s\n' "$APP/shared/.env"
+else
+  printf 'path\t%s\n' "$APP/.env"
+fi
+"""
+        code, out, err = self.run(server, script, app_dir, timeout=30)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+        first, _, rest = out.partition("\n")
+        env_path = first.split("\t", 1)[1].strip() if first.startswith("path\t") else f"{app_dir.rstrip('/')}/.env"
+        return rest, env_path
+
+    def write_env_with_backup(self, server_id, env_path, text):
+        """Back up existing remote .env (if present) and write updated content safely."""
+        server = self.get(server_id)
+        script = (
+            'P="$1"; mkdir -p "$(dirname "$P")"; '
+            '[ -f "$P" ] && cp -p "$P" "$P.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true; '
+            'umask 027; cat > "$P"'
+        )
+        code, _, err = self.run(server, script, env_path, data=text.encode("utf-8"), timeout=60)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+
+    # ── pre-flight, authorized keys & release upload ────────
+    def preflight(self, server_id, stack="", target_path="/var/www", preferred_port=3000):
+        """Inspect remote server tools, RAM/swap/disk, free TCP ports and writeability."""
+        server = self.get(server_id)
+        code, out, err = self.run(server, PREFLIGHT_SCRIPT, target_path or "/var/www", timeout=45)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+
+        tools: dict[str, dict] = {}
+        sys_info: dict[str, object] = {
+            "mem_avail_mb": 0,
+            "swap_total_mb": 0,
+            "disk_free_mb": 0,
+            "sudo": "password",
+            "writable": "no",
+        }
+        used_ports: set[int] = set()
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if parts[0] == "tool" and len(parts) >= 3:
+                tools[parts[1]] = {
+                    "installed": parts[2] == "yes",
+                    "version": parts[3].strip() if len(parts) > 3 else "",
+                }
+            elif parts[0] == "sys" and len(parts) >= 3:
+                k, v = parts[1], parts[2].strip()
+                if k in ("mem_avail_mb", "swap_total_mb", "disk_free_mb"):
+                    sys_info[k] = int(v) if v.isdigit() else 0
+                else:
+                    sys_info[k] = v
+            elif parts[0] == "ports" and len(parts) >= 2:
+                for p in parts[1].split(","):
+                    if p.strip().isdigit():
+                        used_ports.add(int(p.strip()))
+
+        base_port = int(preferred_port or (8000 if stack == "python" else 3000))
+        sys_info["ram_mb"] = sys_info["mem_avail_mb"]
+        sys_info["swap_mb"] = sys_info["swap_total_mb"]
+        df_mb = int(sys_info["disk_free_mb"])
+        sys_info["disk_free"] = f"{df_mb / 1024:.1f} GB" if df_mb >= 1024 else f"{df_mb} MB"
+        suggested_port = base_port
+        while suggested_port in used_ports and suggested_port < 65500:
+            suggested_port += 1
+
+        required_by_stack = {
+            "laravel": [("php", "PHP"), ("composer", "Composer"), ("nginx", "Nginx"), ("git", "Git")],
+            "node_ssr": [("node", "Node.js"), ("npm", "npm"), ("pm2", "PM2"), ("nginx", "Nginx")],
+            "static": [("nginx", "Nginx"), ("node", "Node.js")],
+            "python": [("python3", "Python 3"), ("pip3", "pip3"), ("nginx", "Nginx")],
+            "docker": [("docker", "Docker"), ("docker_compose", "Docker Compose"), ("nginx", "Nginx")],
+        }
+        reqs = required_by_stack.get(stack or "laravel", [("git", "Git"), ("nginx", "Nginx")])
+        checks = []
+        missing_tools = []
+        for tool_key, label in reqs:
+            info = tools.get(tool_key, {"installed": False, "version": ""})
+            ok = bool(info.get("installed"))
+            checks.append({
+                "id": tool_key,
+                "label": label,
+                "status": "ok" if ok else "missing",
+                "detail": info.get("version") or ("Installed" if ok else "Not installed"),
+            })
+            if not ok:
+                missing_tools.append(tool_key)
+
+        total_mem = int(sys_info["mem_avail_mb"]) + int(sys_info["swap_total_mb"])
+        recommendations = []
+        if total_mem and total_mem < 1500 and stack in ("node_ssr", "static", "laravel"):
+            recommendations.append(
+                f"Low available RAM + swap ({total_mem} MB). Recommended: Build Locally & Upload Artifact instead of building on the server."
+            )
+        if int(sys_info["disk_free_mb"]) and int(sys_info["disk_free_mb"]) < 1024:
+            recommendations.append(f"Low disk space ({sys_info['disk_free_mb']} MB free).")
+        if sys_info["writable"] == "no":
+            recommendations.append(f"Current SSH user may not have write permissions to {target_path}; use sudo or deploy under ~/apps.")
+
+        return {
+            "ok": True,
+            "tools": tools,
+            "sys": sys_info,
+            "used_ports": sorted(used_ports),
+            "suggested_port": suggested_port,
+            "checks": checks,
+            "missing_tools": missing_tools,
+            "recommendations": recommendations,
+        }
+
+    def authorized_keys_add(self, server_id, pubkey: str, comment: str = ""):
+        """Idempotently add an SSH public key to ~/.ssh/authorized_keys on the remote server."""
+        key_clean = " ".join((pubkey or "").strip().split())
+        if not key_clean or not any(key_clean.startswith(p) for p in ("ssh-", "ecdsa-")):
+            raise RemoteError("Invalid SSH public key format")
+        line = key_clean
+        tag = (comment or "").strip()
+        if tag and not key_clean.endswith(tag):
+            parts = key_clean.split(" ", 2)
+            line = f"{parts[0]} {parts[1]} {tag}"
+        script = r"""
+TAG="$1"
+KEY_LINE="$2"
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+if [ -n "$TAG" ]; then
+  grep -vF " $TAG" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp 2>/dev/null || true
+else
+  grep -vFx "$KEY_LINE" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp 2>/dev/null || true
+fi
+printf '%s\n' "$KEY_LINE" >> ~/.ssh/authorized_keys.tmp
+mv -f ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+"""
+        server = self.get(server_id)
+        code, _, err = self.run(server, script, tag, line, timeout=30)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+        return True
+
+    def authorized_keys_remove(self, server_id, comment: str):
+        """Remove authorized_keys entries matching a specific comment tag."""
+        tag = (comment or "").strip()
+        if not tag:
+            return False
+        script = r"""
+TAG="$1"
+[ -f ~/.ssh/authorized_keys ] || exit 0
+grep -vF " $TAG" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp 2>/dev/null || true
+mv -f ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+"""
+        server = self.get(server_id)
+        code, _, err = self.run(server, script, tag, timeout=30)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+        return True
+
+    def upload_release_archive(
+        self,
+        server_id,
+        local_dir: str,
+        remote_release_dir: str,
+        mode: str = "local_source",
+        artifact_dirs=None,
+        log_fn=None,
+    ):
+        """Pack a local project tarball and stream it over SSH into remote_release_dir."""
+        src_root = Path(local_dir).expanduser().resolve()
+        if not src_root.is_dir():
+            raise RemoteError(f"Local project folder not found: {local_dir}")
+        server = self.get(server_id)
+
+        always_skip_dirs = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".pytest_cache", ".idea", ".vscode"}
+        if mode != "local_artifact":
+            always_skip_dirs.update({"vendor", ".nuxt", ".next", "dist", "build", "out"})
+        else:
+            always_skip_dirs.add(".next/cache")
+
+        def _filter(tarinfo: tarfile.TarInfo):
+            rel = tarinfo.name
+            if rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
+            if not rel or rel == ".":
+                return tarinfo
+            parts = rel.split("/")
+            base = parts[-1]
+            if base in (".env", ".DS_Store", ".phpunit.result.cache"):
+                return None
+            if any(p in always_skip_dirs for p in parts):
+                return None
+            if len(parts) >= 2 and f"{parts[0]}/{parts[1]}" in always_skip_dirs:
+                return None
+            if rel.startswith("storage/logs/") and base.endswith(".log"):
+                return None
+            return tarinfo
+
+        if log_fn:
+            log_fn(f"==> Packing release archive ({mode}) from {src_root}...\n")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=5) as tf:
+            tf.add(str(src_root), arcname=".", filter=_filter)
+        payload = buf.getvalue()
+        mb = len(payload) / (1024 * 1024)
+        if log_fn:
+            log_fn(f"==> Streaming {mb:.2f} MB archive to {server['name']}:{remote_release_dir}...\n")
+
+        script = 'REL="$1"; mkdir -p "$REL" && tar -xzf - -C "$REL"'
+        code, _, err = self.run(server, script, remote_release_dir, data=payload, timeout=900)
+        if code != 0:
+            raise RemoteError(fmt_err(code, err))
+        if log_fn:
+            log_fn("==> Upload and remote extraction complete.\n")
+        return {"bytes": len(payload), "mb": round(mb, 2), "remote_dir": remote_release_dir}
 
     def upload_bytes(self, server_id, remote_path, data, overwrite=True):
         server = self.get(server_id)
@@ -877,7 +1244,8 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
         if php and not re.fullmatch(r"\d+\.\d+", php):
             raise RemoteError("Invalid PHP version")
         prelude = (
-            'set -e; export COMPOSER_NO_INTERACTION=1 COMPOSER_ALLOW_SUPERUSER=1; cd -- "$1"; '
+            'set -e; export COMPOSER_NO_INTERACTION=1 COMPOSER_ALLOW_SUPERUSER=1; '
+            'if [ -d "$1/current" ]; then cd -- "$1/current"; else cd -- "$1"; fi; '
             'PHP=$(command -v "php$2" || command -v php); COMPOSER=$(command -v composer || true); '
             'run() { printf "\\n$ %s\\n" "$*"; "$@"; }; '
         )
@@ -979,7 +1347,7 @@ if [ -n "$2" ] && [ -f "$2" ]; then printf 'content\n'; cat -- "$2"; fi
             prefix, data = self.sudo_prefix(server["id"], p.get("sudo", "password"))
             sudo = "sudo -n " if prefix else ""  # root needs no prefix
         head = ("sudo -S -p '' -v || exit 1; " if data else "") + NODE_PRELUDE + (
-            'set -e; cd -- "$1"; run() { printf "\\n$ %s\\n" "$*"; "$@"; }; '
+            'set -e; if [ -d "$1/current" ]; then cd -- "$1/current"; else cd -- "$1"; fi; run() { printf "\\n$ %s\\n" "$*"; "$@"; }; '
             'PY=python3; for v in .venv venv env ../.venv ../venv ../env ../..; do '
             '[ -x "$v/bin/python" ] && [ -f "$v/pyvenv.cfg" ] && PY="$v/bin/python" && break; done; '
             'PM=npm; [ -f pnpm-lock.yaml ] && PM=pnpm; [ -f yarn.lock ] && PM=yarn; { [ -f bun.lockb ] || [ -f bun.lock ]; } && PM=bun; '

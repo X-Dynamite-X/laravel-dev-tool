@@ -129,9 +129,18 @@ class TaskRunner:
                 argv, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin_data else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW | NEW_GROUP,
             )
-            if stdin_data:
-                task.proc.stdin.write(stdin_data)
-                task.proc.stdin.close()
+            if stdin_data and task.proc.stdin:
+                def _win_feed(pipe, payload):
+                    try:
+                        pipe.write(payload)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                threading.Thread(target=_win_feed, args=(task.proc.stdin, stdin_data), daemon=True).start()
             for chunk in iter(lambda: task.proc.stdout.read1(8192), b""):
                 self._out(task, chunk.decode("utf-8", errors="replace").replace("\r\n", "\n"))
             return task.proc.wait()
@@ -146,15 +155,33 @@ class TaskRunner:
 
         def make_controlling_tty():
             os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            fcntl.ioctl(1, termios.TIOCSCTTY, 0)
 
         try:
-            task.proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env,
-                                         preexec_fn=make_controlling_tty, close_fds=True)
+            task.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE if stdin_data else slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=cwd,
+                env=env,
+                preexec_fn=make_controlling_tty,
+                close_fds=True,
+            )
         finally:
             os.close(slave)
-        if stdin_data:
-            os.write(master, stdin_data)
+        if stdin_data and task.proc.stdin:
+            def _feed_stdin(pipe, payload):
+                try:
+                    pipe.write(payload)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            threading.Thread(target=_feed_stdin, args=(task.proc.stdin, stdin_data), daemon=True).start()
         while True:
             try:
                 chunk = os.read(master, 8192)
