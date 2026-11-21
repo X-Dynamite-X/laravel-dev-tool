@@ -53,6 +53,12 @@ const Productivity = (() => {
     });
     items.push({
       category: "Navigation",
+      title: "Go to API Client & Documentation Studio (Postman)",
+      icon: "zap",
+      run: () => setView("api-client"),
+    });
+    items.push({
+      category: "Navigation",
       title: "Open Hologram Schema Visualizer",
       icon: "grid",
       run: () => {
@@ -102,6 +108,18 @@ const Productivity = (() => {
         run: () => openDrawer(site.name, "overview"),
       });
       if (site.type === "laravel") {
+        items.push({
+          category: "Laravel",
+          title: `${site.name} · Open API Client (Postman Studio)`,
+          icon: "zap",
+          run: () => openDrawer(site.name, "api_client"),
+        });
+        items.push({
+          category: "Laravel",
+          title: `${site.name} · Generate Postman Collection from Routes`,
+          icon: "refresh",
+          run: () => window.ApiClient?.syncAndOpenSite(site.name),
+        });
         items.push({
           category: "Laravel",
           title: `${site.name} · Open Web Tinker`,

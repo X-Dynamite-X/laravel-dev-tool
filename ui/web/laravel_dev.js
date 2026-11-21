@@ -3228,7 +3228,8 @@ const LaravelDev = (() => {
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
-            <button class="btn sm" id="routes-open-tester-btn">${icon("zap")} Test Route</button>
+            <button class="btn sm primary" id="routes-sync-postman-btn" title="Generate Postman Collection from these routes">${icon("zap")} API Studio Sync</button>
+            <button class="btn sm" id="routes-open-tester-btn">${icon("play")} Quick Test</button>
             <span class="chip sm" id="routes-count-chip">—</span>
             <button class="btn sm icon-btn" id="routes-refresh-btn" title="Refresh routes (force reload)" aria-label="Refresh routes">${icon("refresh")}</button>
           </div>
@@ -3317,6 +3318,10 @@ const LaravelDev = (() => {
 
     testerCloseBtn?.addEventListener("click", () => { testerModal.hidden = true; });
     testerModal?.addEventListener("click", (e) => { if (e.target === testerModal) testerModal.hidden = true; });
+
+    $("#routes-sync-postman-btn", container)?.addEventListener("click", () => {
+      window.ApiClient?.syncAndOpenSite(site.name);
+    });
 
     $("#routes-open-tester-btn", container)?.addEventListener("click", () => {
       const savedToken = localStorage.getItem("ld_token_" + site.name);
@@ -3474,7 +3479,8 @@ const LaravelDev = (() => {
                       <div style="display:flex;align-items:center;gap:6px">
                         ${uriHtml}
                         <button class="btn ghost icon-btn xs" data-copy-route-uri="${esc(r.uri)}" title="Copy URI" aria-label="Copy URI">${icon("copy")}</button>
-                        <button class="btn ghost icon-btn xs" data-try-route="${esc(r.uri)}" data-method="${esc((r.method || 'GET').split('|')[0])}" title="Try in API client" aria-label="Try in API client">${icon("play")}</button>
+                        <button class="btn ghost icon-btn xs" data-open-api-studio="${esc(r.uri)}" data-method="${esc((r.method || 'GET').split('|')[0])}" data-rname="${esc(r.name || '')}" data-raction="${esc(r.action || '')}" title="Open in API Client Studio" aria-label="Open in API Client Studio">${icon("zap")}</button>
+                        <button class="btn ghost icon-btn xs" data-try-route="${esc(r.uri)}" data-method="${esc((r.method || 'GET').split('|')[0])}" title="Quick Test Route" aria-label="Quick Test Route">${icon("play")}</button>
                       </div>
                     </td>
                     <td><span class="muted sm">${esc(r.name || "—")}</span></td>
@@ -3489,6 +3495,17 @@ const LaravelDev = (() => {
       `;
 
       // Handlers
+      $$("[data-open-api-studio]", contentEl).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          window.ApiClient?.openRoute(site, {
+            uri: btn.dataset.openApiStudio || "/",
+            method: btn.dataset.method || "GET",
+            name: btn.dataset.rname || "",
+            action: btn.dataset.raction || "",
+          });
+        });
+      });
+
       $$("[data-try-route]", contentEl).forEach((btn) => {
         btn.addEventListener("click", () => {
           testerMethod.value = (btn.dataset.method || "GET").toUpperCase();

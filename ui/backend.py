@@ -18,6 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import api_client
 import apps
 import envfile
 import laravel_dev
@@ -123,6 +124,7 @@ class Backend:
         self.cf = CloudflareClient(CONFIG_DIR, vault=self.vault)
         self.gh = GitHubClient(CONFIG_DIR, vault=self.vault)
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
+        self.api_client = api_client.ApiClientStore(CONFIG_DIR / "api_client")
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
         self._auto_cache = (0.0, [])
         self._watcher_stop = threading.Event()
@@ -2226,6 +2228,229 @@ cat "$KEY_FILE.pub"
         headers = p.get("headers") or {}
         body = p.get("body") or ""
         return laravel_dev.test_route_request(url, method=method, headers=headers, body=body)
+
+    # ── API Client & Documentation Studio (Postman-compatible) ───────────────
+
+    def api_postman_state(self, p):
+        return self.api_client.get_full_state()
+
+    def api_postman_save_collection(self, p):
+        col = p.get("collection")
+        if not isinstance(col, dict):
+            raise ValueError("Collection payload is required")
+        saved = self.api_client.save_collection(col)
+        return {"ok": True, "collection": saved}
+
+    def api_postman_delete_collection(self, p):
+        cid = str(p.get("id") or "").strip()
+        if not cid:
+            raise ValueError("Collection id is required")
+        deleted = self.api_client.delete_collection(cid)
+        return {"ok": True, "deleted": deleted}
+
+    def api_postman_save_environments(self, p):
+        envs = p.get("environments") or []
+        active = str(p.get("active_env_id") or "")
+        saved = self.api_client.save_environments_state(envs, active_env_id=active)
+        return {"ok": True, **saved}
+
+    def api_postman_send(self, p):
+        req_spec = p.get("request")
+        if not isinstance(req_spec, dict):
+            raise ValueError("Request specification is required")
+        env_id = str(p.get("env_id") or "")
+        col_vars = p.get("collection_variables") or []
+        inherited_auth = p.get("inherited_auth")
+        timeout = float(p.get("timeout") or 30.0)
+        follow_redirects = bool(p.get("follow_redirects", True))
+        verify_ssl = p.get("verify_ssl", None)
+
+        env_state = self.api_client.get_environments_state()
+        active_env = next((e for e in env_state["environments"] if e["id"] == env_id), None)
+        env_vars = active_env.get("variables", []) if active_env else []
+        merged_vars = api_client.merge_variables(col_vars, env_vars)
+
+        res = api_client.execute_request(
+            req_spec,
+            variables=merged_vars,
+            inherited_auth=inherited_auth,
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            verify_ssl=verify_ssl,
+        )
+
+        # Auto-apply extracted variables to the active environment
+        updated_env = None
+        extracted = res.get("extracted_vars") or {}
+        if extracted and active_env:
+            updated_env = self.api_client.set_env_variables(active_env["id"], extracted)
+
+        # Append to request history
+        resolved = res.get("resolved_request") or {}
+        history_entry = {
+            "id": f"hist_{uuid.uuid4().hex[:10]}",
+            "timestamp": res.get("timestamp") or api_client._now_iso(),
+            "method": str(req_spec.get("method") or "GET").upper(),
+            "url": resolved.get("url") or str(req_spec.get("url") or ""),
+            "raw_url": str(req_spec.get("url") or ""),
+            "name": str(req_spec.get("name") or ""),
+            "status": res.get("status", 0),
+            "duration_ms": res.get("duration_ms", 0),
+            "size_bytes": res.get("size_bytes", 0),
+            "ok": bool(res.get("ok")),
+            "error": res.get("error") or "",
+            "request": api_client.normalize_item({**req_spec, "type": "request"}),
+        }
+        history = self.api_client.append_history(history_entry)
+        res["history"] = history
+        if updated_env:
+            res["updated_environment"] = updated_env
+        return res
+
+    def api_postman_clear_history(self, p):
+        self.api_client.clear_history()
+        return {"ok": True, "history": []}
+
+    def api_postman_from_routes(self, p):
+        site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
+        api_only = bool(p.get("api_only", True))
+        force = bool(p.get("force", False))
+        folder_mode = str(p.get("folder_mode") or "nested").lower()
+        php_bin = sites.php_binary(site.get("php"))
+        routes_res = laravel_dev.get_routes(site["path"], php_bin=php_bin, force=force)
+        if not routes_res.get("ok"):
+            return {"ok": False, "error": routes_res.get("error") or "Failed to load routes"}
+        routes = routes_res.get("routes") or []
+        site_url = site.get("url") or f"http://{site['domain']}"
+        col = api_client.generate_collection_from_routes(
+            site["name"],
+            site_url,
+            routes,
+            api_only=api_only,
+            site_path=site["path"],
+            folder_mode=folder_mode,
+        )
+        sync_stats = col.pop("_sync_stats", {})
+        # If an existing collection is already linked to this site, optionally overwrite or create new
+        if p.get("replace_existing"):
+            for existing in self.api_client.list_collections():
+                if existing.get("site_name") == site["name"]:
+                    col["id"] = existing["id"]
+                    break
+        saved_col = self.api_client.save_collection(col)
+        env_up = self.api_client.upsert_environment(
+            {
+                "name": f"{site['name']} (Local)",
+                "site_name": site["name"],
+                "variables": [
+                    {"key": "base_url", "value": site_url.rstrip("/"), "enabled": True, "secret": False, "description": "Site URL"},
+                    {"key": "token", "value": "", "enabled": True, "secret": True, "description": "Bearer Token"},
+                ],
+            },
+            activate=True,
+        )
+        return {
+            "ok": True,
+            "collection": saved_col,
+            "environment": env_up["environment"],
+            "routes_count": len(routes),
+            "sync_stats": sync_stats,
+            "state": self.api_client.get_full_state(),
+        }
+
+    def api_postman_import(self, p):
+        raw_text = str(p.get("content") or "")
+        if len(raw_text) > 15 * 1024 * 1024:
+            raise ValueError("Import file is too large (max 15 MB)")
+        parsed = api_client.import_payload(raw_text)
+        kind = parsed["kind"]
+        if kind == "collection":
+            saved = self.api_client.save_collection(parsed["collection"])
+            return {"ok": True, "kind": "collection", "collection": saved, "state": self.api_client.get_full_state()}
+        if kind == "environment":
+            up = self.api_client.upsert_environment(parsed["environment"], activate=True)
+            return {"ok": True, "kind": "environment", "environment": up["environment"], "state": self.api_client.get_full_state()}
+        return {"ok": True, "kind": "request", "request": parsed["request"]}
+
+    def api_postman_export(self, p):
+        fmt = str(p.get("format") or "postman_v21").lower()
+        if fmt == "postman_env":
+            env_id = str(p.get("env_id") or "")
+            envs = self.api_client.get_environments_state()["environments"]
+            env = next((e for e in envs if e["id"] == env_id), None)
+            if not env:
+                raise ValueError("Environment not found")
+            slug = re.sub(r"[^a-zA-Z0-9_\-]+", "-", env["name"].lower()).strip("-") or "environment"
+            return {
+                "ok": True,
+                "filename": f"{slug}.postman_environment.json",
+                "mime": "application/json",
+                "content": json.dumps(api_client.export_postman_environment(env), indent=2, ensure_ascii=False),
+            }
+
+        col = p.get("collection")
+        if not isinstance(col, dict):
+            col = self.api_client.get_collection(str(p.get("collection_id") or ""))
+        if not col:
+            raise ValueError("Collection not found")
+        folder_mode = str(p.get("folder_mode") or "original").lower()
+        if folder_mode in ("nested", "flat"):
+            col = api_client.reorganize_collection(col, folder_mode=folder_mode)
+
+        env_id = str(p.get("env_id") or "")
+        env_vars = []
+        if env_id:
+            envs = self.api_client.get_environments_state()["environments"]
+            active_env = next((e for e in envs if e["id"] == env_id), None)
+            if active_env:
+                env_vars = active_env.get("variables", [])
+
+        slug = re.sub(r"[^a-zA-Z0-9_\-]+", "-", col.get("name", "collection").lower()).strip("-") or "collection"
+        if fmt == "postman_v21":
+            return {
+                "ok": True,
+                "filename": f"{slug}.postman_collection.json",
+                "mime": "application/json",
+                "content": json.dumps(api_client.export_postman_v21(col), indent=2, ensure_ascii=False),
+            }
+        if fmt == "markdown":
+            return {
+                "ok": True,
+                "filename": f"{slug}-api-docs.md",
+                "mime": "text/markdown",
+                "content": api_client.export_docs_markdown(col, env_vars=env_vars),
+            }
+        if fmt == "openapi":
+            return {
+                "ok": True,
+                "filename": f"{slug}-openapi.json",
+                "mime": "application/json",
+                "content": json.dumps(api_client.export_docs_openapi(col, env_vars=env_vars), indent=2, ensure_ascii=False),
+            }
+        if fmt == "html":
+            return {
+                "ok": True,
+                "filename": f"{slug}-api-docs.html",
+                "mime": "text/html",
+                "content": api_client.export_docs_html(col, env_vars=env_vars),
+            }
+        raise ValueError(f"Unsupported export format: {fmt}")
+
+    def api_postman_snippet(self, p):
+        req_spec = p.get("request") or {}
+        lang = str(p.get("lang") or "curl")
+        env_id = str(p.get("env_id") or "")
+        col_vars = p.get("collection_variables") or []
+        inherited_auth = p.get("inherited_auth")
+        env_vars = []
+        if env_id:
+            envs = self.api_client.get_environments_state()["environments"]
+            active_env = next((e for e in envs if e["id"] == env_id), None)
+            if active_env:
+                env_vars = active_env.get("variables", [])
+        merged = api_client.merge_variables(col_vars, env_vars)
+        code = api_client.generate_code_snippet(req_spec, lang=lang, variables=merged, inherited_auth=inherited_auth)
+        return {"ok": True, "lang": lang, "code": code}
 
     def api_about_info(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))

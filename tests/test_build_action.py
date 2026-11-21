@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 import sys
 from pathlib import Path
@@ -325,6 +326,41 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("laravel_dev_xdebug", nginx_mgr)
         self.assertIn("php_fpm_debug_pool_enabled", php_mgr)
         self.assertIn("ensure_nginx_perf_logging", php_mgr)
+        # Browser-extension cookie and the classic query trigger both route to the debug FPM.
+        self.assertIn("$cookie_XDEBUG_SESSION", nginx_mgr)
+        self.assertIn("$arg_XDEBUG_SESSION_START", nginx_mgr)
+        # Old vhosts with a direct socket get switched to the routable variable.
+        self.assertIn("nginx_route_sites_through_fpm_maps", nginx_mgr)
+
+    def test_xdebug_debug_fpm_is_a_separate_master(self):
+        """Xdebug is a zend_extension: a pool inside the regular FPM master can't load it
+        alone, so the debug pool must be its own php-fpm process with an extra ini scan dir."""
+        repo = Path(__file__).resolve().parent.parent
+        php_mgr = (repo / "core" / "PHPManager.sh").read_text()
+        self.assertIn("Environment=PHP_INI_SCAN_DIR=:$dir/conf.d", php_mgr)
+        self.assertIn("--nodaemonize --fpm-config $dir/php-fpm-debug.conf", php_mgr)
+        self.assertIn("zend_extension = xdebug", php_mgr)
+        self.assertIn("phpdismod -v \"$version\" -s fpm xdebug", php_mgr)
+        self.assertNotIn("php_admin_value[xdebug.", php_mgr)
+
+    def test_xdebug_debug_fpm_shell_helpers(self):
+        repo = Path(__file__).resolve().parent.parent
+        script = (
+            'set -euo pipefail; sudo_cmd(){ "$@"; }; default_php_version(){ echo 8.4; }; '
+            'source core/PHPManager.sh; get_php_debug_socket 8.3; php_debug_unit 8.3; '
+            'php_fpm_manage_debug_pool 8.x status 2>&1 || echo "rc=$?"'
+        )
+        out = subprocess.run(["bash", "-c", script], cwd=repo, capture_output=True, text=True, timeout=20).stdout
+        self.assertIn("/run/laravel-dev-php8.3-debug/fpm.sock", out)
+        self.assertIn("laravel-dev-php8.3-fpm-debug", out)
+        self.assertIn("invalid PHP version", out)
+        self.assertIn("rc=1", out)
+
+    def test_php_debug_pool_status_paths(self):
+        with patch.object(sites.Path, "is_file", return_value=True), \
+             patch.object(sites.Path, "is_socket", return_value=False):
+            self.assertTrue(sites._php_debug_pool_enabled("8.4"))
+            self.assertFalse(sites._php_debug_pool_running("8.4"))
 
 
 if __name__ == "__main__":

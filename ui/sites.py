@@ -274,23 +274,12 @@ def _is_php_script(path):
 
 
 def _php_debug_pool_enabled(version: str) -> bool:
-    nodot = version.replace(".", "")
-    for pdir in (
-        f"/etc/php/{version}/fpm/pool.d",
-        "/etc/php-fpm.d",
-        "/etc/php/php-fpm.d",
-        f"/var/opt/remi/php{nodot}/etc/php-fpm.d",
-    ):
-        if Path(pdir, f"laravel-dev-debug-{version}.conf").is_file():
-            return True
-        legacy = Path(pdir, "laravel-dev-debug.conf")
-        if legacy.is_file():
-            try:
-                if f"[laravel-dev-debug-{version}]" in legacy.read_text(errors="replace"):
-                    return True
-            except OSError:
-                pass
-    return False
+    # Written by php_fpm_manage_debug_pool in core/PHPManager.sh.
+    return Path(f"/etc/laravel-dev/php/{version}/php-fpm-debug.conf").is_file()
+
+
+def _php_debug_pool_running(version: str) -> bool:
+    return Path(f"/run/laravel-dev-php{version}-debug/fpm.sock").is_socket()
 
 
 def php_config_info(version: str) -> dict:
@@ -298,6 +287,7 @@ def php_config_info(version: str) -> dict:
     bin_name = f"php{version}"
     php_path = shutil.which(bin_name) or shutil.which("php") or "php"
     debug_pool = _php_debug_pool_enabled(version)
+    debug_pool_running = debug_pool and _php_debug_pool_running(version)
 
     script = """
     $xdebug = extension_loaded('xdebug');
@@ -318,6 +308,7 @@ def php_config_info(version: str) -> dict:
             data = json.loads(proc.stdout)
             data["version"] = version
             data["debug_pool"] = debug_pool
+            data["debug_pool_running"] = debug_pool_running
             return data
     except Exception:
         pass
@@ -325,6 +316,7 @@ def php_config_info(version: str) -> dict:
         "version": version,
         "xdebug": False,
         "debug_pool": debug_pool,
+        "debug_pool_running": debug_pool_running,
         "memory_limit": "128M",
         "upload_max_filesize": "2M",
         "max_execution_time": "30",

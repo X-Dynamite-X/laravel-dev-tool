@@ -105,9 +105,9 @@
 
 ## المرحلة 5: Xdebug عند الطلب — أولوية متوسطة
 
-- [ ] 5.1 مجمّع PHP-FPM ثانٍ لكل نسخة بـ Xdebug (`php8.4-fpm-debug.sock`)، والمجمّع الأساسي بدون Xdebug.
-- [ ] 5.2 nginx: `map $cookie_XDEBUG_SESSION$http_x_xdebug_session …` يوجّه الطلبات التي تحمل ترويسة/كوكي إضافة المتصفح للمجمّع المصحح.
-  - مراجعة: الـ `map` يُضاف لكن لا يستخدمه أي `fastcgi_pass`، فلا يُوجَّه أي طلب. والمجمّع الثاني يعمل داخل نفس master لـ PHP-FPM فيحمّل نفس `php.ini`: لا يمكن تحميل Xdebug (zend_extension) لمجمّع واحد فقط. الحل الصحيح: خدمة php-fpm ثانية مستقلة بـ ini فيه Xdebug.
+- [x] 5.1 PHP-FPM ثانٍ مستقل لكل نسخة فيه Xdebug: خدمة systemd `laravel-dev-phpX.Y-fpm-debug` تشغّل `php-fpmX.Y --fpm-config /etc/laravel-dev/php/X.Y/php-fpm-debug.conf` مع `PHP_INI_SCAN_DIR=:/etc/laravel-dev/php/X.Y/conf.d` (نفس php.ini + Xdebug)، والمقبس `/run/laravel-dev-phpX.Y-debug/fpm.sock`. يُزال Xdebug من FPM العادي (`phpdismod -s fpm`، Debian/Ubuntu) ويُعاد عند الإيقاف. تُحذف ملفات المجمّع القديمة من `pool.d`.
+- [x] 5.2 nginx: `map` على `XDEBUG_SESSION`/`XDEBUG_TRIGGER` (كوكي أو معامل) و`XDEBUG_SESSION_START` → `$laravel_dev_fpm_X_Y`. مواقع الإصدارات القديمة التي تستخدم `fastcgi_pass unix:…` تُحوَّل للمتغير عند التفعيل (مع استرجاعها إن فشل `nginx -t`).
+  - متبقٍ: Fedora/Arch يشاركان `xdebug.ini` بين CLI وFPM، فلا يُزال Xdebug من FPM العادي تلقائياً (يظهر تنبيه فقط).
 - [x] 5.3 `laravel-dev coverage <project> <cmd…>` بـ `XDEBUG_MODE=coverage`.
 
 ## المرحلة 6: أطر عمل غير Laravel (Drivers) — أولوية متوسطة

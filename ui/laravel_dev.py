@@ -1493,30 +1493,104 @@ def get_routes(site_path: str, php_bin: str = "php", force: bool = False) -> dic
         if now - cached_time < 60:
             return {"ok": True, "routes": cached_routes, "cached": True}
 
-    script = """
+    script = r"""
     $routes = [];
     $router = $app->make('router');
+    $mwAliases = method_exists($router, 'getMiddleware') ? $router->getMiddleware() : [];
+    $mwGroups = method_exists($router, 'getMiddlewareGroups') ? $router->getMiddlewareGroups() : [];
+    $classFileCache = [];
+    $getClassFile = function ($cls) use (&$classFileCache) {
+        if (!is_string($cls) || $cls === '') return null;
+        if (array_key_exists($cls, $classFileCache)) return $classFileCache[$cls];
+        $path = null;
+        if (class_exists($cls)) {
+            try {
+                $rc = new ReflectionClass($cls);
+                $f = $rc->getFileName();
+                if ($f && strpos(str_replace('\\', '/', $f), '/vendor/') === false) {
+                    $path = $f;
+                }
+            } catch (Throwable $e) {}
+        }
+        $classFileCache[$cls] = $path;
+        return $path;
+    };
+    $expandMw = function ($list, $depth = 0) use (&$expandMw, $mwAliases, $mwGroups) {
+        if ($depth > 5) return [];
+        $resolved = [];
+        foreach ((array) $list as $mw) {
+            if (!is_string($mw) || $mw === '') continue;
+            $base = explode(':', $mw, 2)[0];
+            if (isset($mwGroups[$base])) {
+                foreach ($expandMw($mwGroups[$base], $depth + 1) as $sub) $resolved[] = $sub;
+            } elseif (isset($mwAliases[$base])) {
+                $resolved[] = $mwAliases[$base];
+            } else {
+                $resolved[] = $base;
+            }
+        }
+        return array_values(array_unique($resolved));
+    };
     foreach ($router->getRoutes() as $route) {
         $action = $route->getActionName();
         $file = null;
         $line = null;
+        $endLine = null;
+        $ref = null;
         if ($action && is_string($action) && strpos($action, '@') !== false) {
             [$class, $method] = explode('@', $action, 2);
             if (class_exists($class) && method_exists($class, $method)) {
                 try {
                     $ref = new ReflectionMethod($class, $method);
-                    $file = $ref->getFileName();
-                    $line = $ref->getStartLine();
                 } catch (Throwable $e) {}
             }
         } elseif ($action && is_string($action) && class_exists($action)) {
             if (method_exists($action, '__invoke')) {
                 try {
                     $ref = new ReflectionMethod($action, '__invoke');
-                    $file = $ref->getFileName();
-                    $line = $ref->getStartLine();
                 } catch (Throwable $e) {}
             }
+        } else {
+            $uses = $route->getAction('uses');
+            if ($uses instanceof Closure) {
+                try {
+                    $ref = new ReflectionFunction($uses);
+                } catch (Throwable $e) {}
+            }
+        }
+        $formRequestFiles = [];
+        if ($ref) {
+            $file = $ref->getFileName() ?: null;
+            $line = $ref->getStartLine() ?: null;
+            $endLine = $ref->getEndLine() ?: null;
+            try {
+                foreach ($ref->getParameters() as $param) {
+                    $type = $param->getType();
+                    if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
+                        $tName = $type->getName();
+                        if (class_exists($tName) && (
+                            is_subclass_of($tName, 'Illuminate\\Foundation\\Http\\FormRequest')
+                            || is_subclass_of($tName, 'Illuminate\\Http\\Request')
+                            || method_exists($tName, 'rules')
+                        )) {
+                            $cur = new ReflectionClass($tName);
+                            while ($cur) {
+                                $cf = $cur->getFileName();
+                                if ($cf && strpos(str_replace('\\', '/', $cf), '/vendor/') === false) {
+                                    $formRequestFiles[] = $cf;
+                                }
+                                $cur = $cur->getParentClass();
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable $e) {}
+        }
+        $rawMw = array_values($route->gatherMiddleware() ?: []);
+        $mwFiles = [];
+        foreach ($expandMw($rawMw) as $mwCls) {
+            $mf = $getClassFile($mwCls);
+            if ($mf) $mwFiles[] = $mf;
         }
         $methods = array_diff($route->methods(), ['HEAD']);
         $routes[] = [
@@ -1525,9 +1599,12 @@ def get_routes(site_path: str, php_bin: str = "php", force: bool = False) -> dic
             'uri' => $route->uri(),
             'name' => $route->getName() ?: '',
             'action' => is_string($action) ? $action : 'Closure',
-            'middleware' => array_values($route->gatherMiddleware() ?: []),
+            'middleware' => $rawMw,
             'file' => $file,
             'line' => $line,
+            'end_line' => $endLine,
+            'form_request_files' => array_values(array_unique($formRequestFiles)),
+            'middleware_files' => array_values(array_unique($mwFiles)),
         ];
     }
     return ['routes' => $routes];

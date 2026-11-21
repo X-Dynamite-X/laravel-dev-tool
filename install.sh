@@ -42,7 +42,6 @@ install_dependencies() {
 
   case "$pm" in
     apt)
-      sudo apt-get update
       local apt_pkgs=(
         bash sudo curl ca-certificates git unzip acl openssh-client
         nginx mariadb-server
@@ -52,28 +51,54 @@ install_dependencies() {
         ssh-askpass
         zenity
       )
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_pkgs[@]}"
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin >/dev/null 2>&1 || echo "Warning: phpMyAdmin package is unavailable on this apt repository."
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared >/dev/null 2>&1 || echo "Warning: cloudflared package is unavailable on this apt repository."
-      # Local HTTPS (trusted *.test certificates).
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mkcert libnss3-tools openssl >/dev/null 2>&1 \
-        || echo "Warning: mkcert/libnss3-tools unavailable; HTTPS will use self-signed certificates."
-      if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.1
-      elif apt-cache show gir1.2-webkit2-4.0 >/dev/null 2>&1; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.0
+      local missing_apt_pkgs=()
+      local pkg=""
+      for pkg in "${apt_pkgs[@]}"; do
+        if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx "install ok installed"; then
+          missing_apt_pkgs+=("$pkg")
+        fi
+      done
+
+      if [[ ${#missing_apt_pkgs[@]} -gt 0 ]]; then
+        sudo apt-get -o Acquire::IndexTargets::deb::Contents-deb::DefaultEnabled=false update \
+          || echo "Warning: apt-get update reported an index error (e.g. a third-party mirror syncing); continuing with cached indexes."
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_apt_pkgs[@]}"
       else
-        echo "Warning: WebKit GTK package not found via apt; desktop UI may not open."
+        echo "All core apt dependencies are already installed."
+      fi
+
+      dpkg-query -W -f='${Status}\n' phpmyadmin 2>/dev/null | grep -qx "install ok installed" \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin >/dev/null 2>&1 \
+        || echo "Warning: phpMyAdmin package is unavailable on this apt repository."
+      command -v cloudflared >/dev/null 2>&1 \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared >/dev/null 2>&1 \
+        || echo "Warning: cloudflared package is unavailable on this apt repository."
+      # Local HTTPS (trusted *.test certificates).
+      (command -v mkcert >/dev/null 2>&1 && command -v certutil >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1) \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mkcert libnss3-tools openssl >/dev/null 2>&1 \
+        || echo "Warning: mkcert/libnss3-tools unavailable; HTTPS will use self-signed certificates."
+      if ! dpkg-query -W -f='${Status}\n' gir1.2-webkit2-4.1 2>/dev/null | grep -qx "install ok installed" \
+        && ! dpkg-query -W -f='${Status}\n' gir1.2-webkit2-4.0 2>/dev/null | grep -qx "install ok installed"; then
+        if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.1
+        elif apt-cache show gir1.2-webkit2-4.0 >/dev/null 2>&1; then
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-webkit2-4.0
+        else
+          echo "Warning: WebKit GTK package not found via apt; desktop UI may not open."
+        fi
       fi
       # Next.js / Nuxt / Django support. Skip node when the user manages it (nvm, volta…).
       command -v node >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm >/dev/null 2>&1 \
         || echo "Warning: nodejs/npm unavailable; install Node.js to run Next.js/Nuxt apps."
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv >/dev/null 2>&1 \
+      dpkg-query -W -f='${Status}\n' python3-venv 2>/dev/null | grep -qx "install ok installed" \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv >/dev/null 2>&1 \
         || echo "Warning: python3-venv unavailable; needed to create Django projects."
       # PostgreSQL in the Database view (MySQL/MariaDB and SQLite need nothing more).
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-psycopg2 >/dev/null 2>&1 \
+      dpkg-query -W -f='${Status}\n' python3-psycopg2 2>/dev/null | grep -qx "install ok installed" \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-psycopg2 >/dev/null 2>&1 \
         || echo "Warning: python3-psycopg2 unavailable; PostgreSQL connections won't open."
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-ayatanaappindicator3-0.1 >/dev/null 2>&1 \
+      dpkg-query -W -f='${Status}\n' gir1.2-ayatanaappindicator3-0.1 2>/dev/null | grep -qx "install ok installed" \
+        || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gir1.2-ayatanaappindicator3-0.1 >/dev/null 2>&1 \
         || echo "Warning: tray icon support (gir1.2-ayatanaappindicator3-0.1) is unavailable."
       ;;
     pacman)
@@ -411,19 +436,46 @@ if [[ -f uninstall.sh ]]; then
 fi
 
 if [[ -f assets/laravel-dev.desktop ]]; then
+  sudo mkdir -p /usr/share/applications
   sudo cp assets/laravel-dev.desktop "$DESKTOP_FILE"
+  sudo chmod 644 "$DESKTOP_FILE"
+  # Also register in the invoking user's ~/.local/share/applications so user-level
+  # desktop menus (XFCE Whisker, GNOME, KDE, Rofi) discover it immediately.
+  TARGET_USER="${SUDO_USER:-${USER:-}}"
+  TARGET_HOME="$HOME"
+  if [[ -n "$TARGET_USER" ]] && command -v getent >/dev/null 2>&1; then
+    USER_HOME_ENTRY="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+    if [[ -n "$USER_HOME_ENTRY" && -d "$USER_HOME_ENTRY" ]]; then
+      TARGET_HOME="$USER_HOME_ENTRY"
+    fi
+  fi
+  if [[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]]; then
+    USER_APPS_DIR="$TARGET_HOME/.local/share/applications"
+    mkdir -p "$USER_APPS_DIR" 2>/dev/null || sudo mkdir -p "$USER_APPS_DIR"
+    sudo cp assets/laravel-dev.desktop "$USER_APPS_DIR/laravel-dev.desktop"
+    sudo chmod 644 "$USER_APPS_DIR/laravel-dev.desktop"
+    if [[ -n "$TARGET_USER" ]]; then
+      sudo chown "$TARGET_USER:$TARGET_USER" "$USER_APPS_DIR" "$USER_APPS_DIR/laravel-dev.desktop" 2>/dev/null || true
+    fi
+  fi
 fi
 
 if [[ -f assets/laravel-dev.svg ]]; then
-  sudo mkdir -p /usr/share/icons/hicolor/scalable/apps
+  sudo mkdir -p /usr/share/icons/hicolor/scalable/apps /usr/share/pixmaps
   sudo cp assets/laravel-dev.svg /usr/share/icons/hicolor/scalable/apps/laravel-dev.svg
+  sudo cp assets/laravel-dev.svg /usr/share/pixmaps/laravel-dev.svg
+  sudo chmod 644 /usr/share/icons/hicolor/scalable/apps/laravel-dev.svg /usr/share/pixmaps/laravel-dev.svg
 fi
 
-# Install app icon into hicolor icon theme (all common sizes)
+# Install app icon into hicolor icon theme (all common sizes) and /usr/share/pixmaps
 if [[ -f assets/laravel-dev.png ]]; then
+  sudo mkdir -p /usr/share/pixmaps
+  sudo cp assets/laravel-dev.png /usr/share/pixmaps/laravel-dev.png
+  sudo chmod 644 /usr/share/pixmaps/laravel-dev.png
   for size in 512x512 256x256 128x128 64x64 48x48 32x32; do
     sudo mkdir -p "/usr/share/icons/hicolor/${size}/apps"
     sudo cp assets/laravel-dev.png "/usr/share/icons/hicolor/${size}/apps/laravel-dev.png"
+    sudo chmod 644 "/usr/share/icons/hicolor/${size}/apps/laravel-dev.png"
   done
   # Update icon cache if gtk-update-icon-cache is available
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
@@ -432,9 +484,21 @@ if [[ -f assets/laravel-dev.png ]]; then
 fi
 
 sudo ln -sf "$INSTALL_DIR/bin/laravel-dev" /usr/local/bin/laravel-dev
-sudo chmod +x /usr/local/bin/laravel-dev
+sudo ln -sf "$INSTALL_DIR/bin/laravel-dev" /usr/bin/laravel-dev
+sudo chmod +x /usr/local/bin/laravel-dev /usr/bin/laravel-dev
 sudo chmod +x "$INSTALL_DIR/bin/laravel-dev"
 sudo chmod +x "$INSTALL_DIR/ui/app.py"
+
+# Refresh desktop application menu databases so Laravel Dev appears immediately in the Menu
+if command -v update-desktop-database >/dev/null 2>&1; then
+  sudo update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  if [[ -n "${USER_APPS_DIR:-}" && -d "${USER_APPS_DIR:-}" ]]; then
+    update-desktop-database "$USER_APPS_DIR" >/dev/null 2>&1 || sudo update-desktop-database "$USER_APPS_DIR" >/dev/null 2>&1 || true
+  fi
+fi
+if command -v xdg-desktop-menu >/dev/null 2>&1; then
+  sudo xdg-desktop-menu forceupdate >/dev/null 2>&1 || true
+fi
 if [[ -f "$INSTALL_DIR/ui/sudo-askpass.sh" ]]; then
   sudo chmod +x "$INSTALL_DIR/ui/sudo-askpass.sh"
 fi

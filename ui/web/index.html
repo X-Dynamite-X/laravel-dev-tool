@@ -20,6 +20,7 @@
       <nav class="nav">
         <button class="nav-item active" data-view="sites"><span data-icon="globe"></span><span data-i18n="sites">Sites</span><span class="nav-count" id="nav-sites-count"></span></button>
         <button class="nav-item" data-view="database"><span data-icon="database"></span><span data-i18n="database">Database</span></button>
+        <button class="nav-item" data-view="api-client"><span data-icon="zap"></span><span data-i18n="api_client">API Client</span></button>
         <button class="nav-item" data-view="servers"><span data-icon="cloud"></span><span data-i18n="servers">Servers</span><span class="nav-count" id="nav-servers-count"></span></button>
         <button class="nav-item" data-view="cloudflare"><span data-icon="cloud"></span><span data-i18n="cloudflare">Cloudflare</span></button>
         <button class="nav-item" data-view="github"><span data-icon="git"></span><span data-i18n="github">GitHub</span></button>
@@ -73,6 +74,9 @@
 
       <!-- Database -->
       <section class="view" id="view-database" hidden></section>
+
+      <!-- API Client & Documentation Studio -->
+      <section class="view" id="view-api-client" hidden></section>
 
       <!-- Servers -->
       <section class="view" id="view-servers" hidden></section>
@@ -273,6 +277,7 @@
   <script src="env.js"></script>
   <script src="inspector.js"></script>
   <script src="laravel_dev.js"></script>
+  <script src="api_client.js"></script>
   <script src="database.js"></script>
   <script src="servers.js"></script>
   <script src="cloudflare.js"></script>

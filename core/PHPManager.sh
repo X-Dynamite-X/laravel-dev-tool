@@ -142,44 +142,90 @@ php_fpm_pool_dir() {
   return 1
 }
 
+# ---------------------------------------------------------------------------
+# On-demand Xdebug.
+#
+# A PHP-FPM pool always shares the php.ini of its master process, and Xdebug is a
+# zend_extension: it can't be loaded for one pool only. So the debug pool is a
+# second, independent PHP-FPM master (its own systemd unit) that loads the normal
+# php.ini + conf.d *plus* an extra scan dir holding Xdebug. nginx sends a request
+# there only when it carries an Xdebug trigger (XDEBUG_SESSION cookie from the
+# browser extension, ?XDEBUG_SESSION_START, XDEBUG_TRIGGER...). Every other
+# request goes to the regular FPM, which runs without Xdebug at full speed.
+# ---------------------------------------------------------------------------
+
+php_debug_dir() { echo "/etc/laravel-dev/php/$1"; }
+php_debug_unit() { echo "laravel-dev-php$1-fpm-debug"; }
+php_debug_runtime_dir() { echo "/run/laravel-dev-php$1-debug"; }
+
 get_php_debug_socket() {
   local version="${1:-$(default_php_version)}"
-  local nodot="${version//./}"
-  local candidates=(
-    "/run/php/php${version}-fpm-debug.sock"
-    "/run/php-fpm/php${version}-fpm-debug.sock"
-    "/var/opt/remi/php${nodot}/run/php-fpm/php${version}-fpm-debug.sock"
-  )
-  local s
-  for s in "${candidates[@]}"; do
-    if [[ -S "$s" ]]; then
-      echo "$s"
-      return 0
-    fi
-  done
-  local pool_dir
-  pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
-  if [[ "$pool_dir" == /var/opt/remi/* ]]; then
-    echo "/var/opt/remi/php${nodot}/run/php-fpm/php${version}-fpm-debug.sock"
-  elif [[ ! -d /run/php && -d /run/php-fpm ]]; then
-    echo "/run/php-fpm/php${version}-fpm-debug.sock"
-  else
-    echo "/run/php/php${version}-fpm-debug.sock"
-  fi
+  echo "$(php_debug_runtime_dir "$version")/fpm.sock"
 }
 
 php_fpm_debug_pool_enabled() {
+  [[ -f "$(php_debug_dir "$1")/php-fpm-debug.conf" ]]
+}
+
+# The php-fpm binary of a given version (Debian/Ubuntu, Remi, Fedora/Arch single version).
+php_fpm_binary() {
   local version="$1"
-  local pool_dir
+  local nodot="${version//./}"
+  local c
+  for c in "php-fpm${version}" "/usr/sbin/php-fpm${version}" "/opt/remi/php${nodot}/root/usr/sbin/php-fpm"; do
+    if command -v "$c" >/dev/null 2>&1; then
+      command -v "$c"
+      return 0
+    fi
+  done
+  for c in php-fpm /usr/sbin/php-fpm /usr/bin/php-fpm; do
+    if command -v "$c" >/dev/null 2>&1 \
+      && env -u PHP_INI_SCAN_DIR "$c" -v 2>/dev/null | head -1 | grep -q "^PHP ${version//./\\.}\."; then
+      command -v "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Does the regular PHP-FPM (not the debug one) load Xdebug?
+php_fpm_main_has_xdebug() {
+  local bin
+  bin="$(php_fpm_binary "$1")" || return 1
+  env -u PHP_INI_SCAN_DIR "$bin" -m 2>/dev/null | grep -qx "Xdebug"
+}
+
+php_xdebug_so_exists() {
+  local bin ext_dir
+  bin="$(php_fpm_binary "$1")" || return 1
+  ext_dir="$(env -u PHP_INI_SCAN_DIR "$bin" -i 2>/dev/null | sed -nE 's/^extension_dir => ([^ ]+).*/\1/p' | head -1)"
+  [[ -n "$ext_dir" && -f "$ext_dir/xdebug.so" ]]
+}
+
+php_debug_service_running() {
+  local version="$1"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl is-active --quiet "$(php_debug_unit "$version")"
+  else
+    [[ -S "$(get_php_debug_socket "$version")" ]]
+  fi
+}
+
+# Older releases put the debug pool inside the regular FPM master (which loaded
+# Xdebug for every pool). Remove those files; returns 0 when something was removed.
+_php_debug_remove_legacy_pools() {
+  local version="$1" pool_dir removed=1
   pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
   [[ -n "$pool_dir" ]] || return 1
   if [[ -f "${pool_dir}/laravel-dev-debug-${version}.conf" ]]; then
-    return 0
+    sudo_cmd rm -f "${pool_dir}/laravel-dev-debug-${version}.conf"
+    removed=0
   fi
-  if [[ -f "${pool_dir}/laravel-dev-debug.conf" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "${pool_dir}/laravel-dev-debug.conf" 2>/dev/null; then
-    return 0
+  if [[ -f "${pool_dir}/laravel-dev-debug.conf" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "${pool_dir}/laravel-dev-debug.conf"; then
+    sudo_cmd rm -f "${pool_dir}/laravel-dev-debug.conf"
+    removed=0
   fi
-  return 1
+  return "$removed"
 }
 
 php_fpm_unit() {
@@ -312,84 +358,141 @@ php_xdebug_configure_jit() {
   echo "Debug artisan:       laravel-dev debug <project> artisan <command>"
 }
 
-php_fpm_manage_debug_pool() {
-  local version="$1"
-  local action="${2:-enable}" # enable | disable | status
-
-  local pool_dir=""
-  pool_dir="$(php_fpm_pool_dir "$version" 2>/dev/null || true)"
-  local conf_file=""
-  local legacy_file=""
-  if [[ -n "$pool_dir" ]]; then
-    conf_file="${pool_dir}/laravel-dev-debug-${version}.conf"
-    legacy_file="${pool_dir}/laravel-dev-debug.conf"
+# $1 = "migrate": also switch existing site vhosts to the routable FPM variable.
+_php_debug_sync_nginx() {
+  local migrate="${1:-}"
+  if ! declare -F ensure_nginx_perf_logging >/dev/null 2>&1 && [[ -f "${BASE_DIR:-}/core/NginxManager.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${BASE_DIR}/core/NginxManager.sh"
   fi
-  local sock
-  sock="$(get_php_debug_socket "$version")"
+  declare -F ensure_nginx_perf_logging >/dev/null 2>&1 || return 0
 
-  _sync_nginx_debug_routing() {
-    if ! declare -F ensure_nginx_perf_logging >/dev/null 2>&1 && [[ -f "${BASE_DIR:-}/core/NginxManager.sh" ]]; then
-      # shellcheck disable=SC1091
-      source "${BASE_DIR}/core/NginxManager.sh"
-    fi
-    if declare -F ensure_nginx_perf_logging >/dev/null 2>&1; then
-      ensure_nginx_perf_logging || true
-      if command -v nginx >/dev/null 2>&1 && sudo_cmd nginx -t >/dev/null 2>&1; then
-        sudo_cmd systemctl reload nginx >/dev/null 2>&1 || sudo_cmd nginx -s reload >/dev/null 2>&1 || true
+  local backup="" migrated=0 name conf
+  if [[ "$migrate" == "migrate" ]] && declare -F nginx_route_sites_through_fpm_maps >/dev/null 2>&1 \
+    && declare -F list_registered_project_names >/dev/null 2>&1; then
+    backup="$(mktemp -d)"
+    while IFS= read -r name; do
+      conf="$(get_nginx_config_path "$name")"
+      [[ -n "$name" && -f "$conf" ]] && sudo_cmd cat "$conf" > "$backup/$name" 2>/dev/null || true
+    done < <(list_registered_project_names 2>/dev/null)
+    migrated="$(nginx_route_sites_through_fpm_maps)"
+  fi
+
+  ensure_nginx_perf_logging || true
+  if command -v nginx >/dev/null 2>&1; then
+    if sudo_cmd nginx -t >/dev/null 2>&1; then
+      sudo_cmd systemctl reload nginx >/dev/null 2>&1 || sudo_cmd nginx -s reload >/dev/null 2>&1 || true
+      [[ "$migrated" -gt 0 ]] && echo "Updated $migrated site config(s) so their PHP requests can be routed to the debug FPM."
+    else
+      if [[ -n "$backup" && "$migrated" -gt 0 ]]; then
+        for conf in "$backup"/*; do
+          [[ -f "$conf" ]] || continue
+          sudo_cmd tee "$(get_nginx_config_path "$(basename "$conf")")" < "$conf" >/dev/null
+        done
+        echo "Warning: nginx -t failed after updating site configs; they were restored." >&2
+      else
+        echo "Warning: nginx -t failed; nginx was not reloaded." >&2
       fi
     fi
-  }
-
-  if [[ "$action" == "status" ]]; then
-    if php_fpm_debug_pool_enabled "$version"; then
-      echo "Debug pool for PHP $version: enabled ($sock)"
-      return 0
-    else
-      echo "Debug pool for PHP $version: disabled"
-      return 1
-    fi
-  elif [[ "$action" == "disable" ]]; then
-    require_system_access
-    local changed=0
-    if [[ -n "$conf_file" && -f "$conf_file" ]]; then
-      sudo_cmd rm -f "$conf_file"
-      changed=1
-    fi
-    if [[ -n "$legacy_file" && -f "$legacy_file" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "$legacy_file" 2>/dev/null; then
-      sudo_cmd rm -f "$legacy_file"
-      changed=1
-    fi
-    if [[ "$changed" == "1" ]]; then
-      restart_php_fpm "$version"
-    fi
-    _sync_nginx_debug_routing
-    echo "Debug pool for PHP $version disabled."
-    return 0
   fi
+  [[ -n "$backup" ]] && rm -rf -- "$backup"
+  return 0
+}
 
-  require_system_access
-  if [[ -z "$pool_dir" ]]; then
-    echo "Error: PHP-FPM pool directory not found for PHP $version." >&2
+_php_debug_status() {
+  local version="$1" sock
+  sock="$(get_php_debug_socket "$version")"
+  if ! php_fpm_debug_pool_enabled "$version"; then
+    echo "Xdebug on demand for PHP $version: disabled"
     return 1
   fi
+  if php_debug_service_running "$version"; then
+    echo "Xdebug on demand for PHP $version: enabled, running ($sock)"
+  else
+    echo "Xdebug on demand for PHP $version: enabled, NOT running (start it: laravel-dev php-debug-pool $version enable)"
+  fi
+  if php_fpm_main_has_xdebug "$version"; then
+    echo "Note: the regular PHP $version FPM still loads Xdebug, so normal requests are slower than they need to be."
+  else
+    echo "Regular PHP $version FPM runs without Xdebug."
+  fi
+  return 0
+}
 
-  # Ensure Xdebug extension is enabled for FPM if installed, while keeping normal requests fast if not yet configured.
-  if [[ "$(php_xdebug_status "$version")" != "on" ]]; then
-    php_xdebug_toggle "$version" "on" >/dev/null 2>&1 || true
+_php_debug_disable() {
+  local version="$1" dir unit
+  dir="$(php_debug_dir "$version")"
+  unit="$(php_debug_unit "$version")"
+  require_system_access
+
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    sudo_cmd systemctl disable --now "$unit" >/dev/null 2>&1 || true
+  elif [[ -f "$(php_debug_runtime_dir "$version")/fpm.pid" ]]; then
+    sudo_cmd kill "$(cat "$(php_debug_runtime_dir "$version")/fpm.pid")" 2>/dev/null || true
+  fi
+  if [[ -f "/etc/systemd/system/${unit}.service" ]]; then
+    sudo_cmd rm -f "/etc/systemd/system/${unit}.service"
+    sudo_cmd systemctl daemon-reload >/dev/null 2>&1 || true
   fi
 
-  # Remove legacy unversioned file if it belonged to this version so shared pool.d dirs stay clean.
-  if [[ -n "$legacy_file" && -f "$legacy_file" ]] && grep -qs "\[laravel-dev-debug-${version}\]" "$legacy_file" 2>/dev/null; then
-    sudo_cmd rm -f "$legacy_file"
+  # Give the regular FPM its Xdebug back if we were the ones who took it away.
+  local restart_main=0
+  if [[ -f "$dir/restore-fpm-xdebug" ]] && command -v phpenmod >/dev/null 2>&1; then
+    sudo_cmd phpenmod -v "$version" -s fpm xdebug || true
+    restart_main=1
   fi
+  _php_debug_remove_legacy_pools "$version" && restart_main=1
+  sudo_cmd rm -rf "$dir"
+  [[ "$restart_main" == "1" ]] && restart_php_fpm "$version"
+
+  _php_debug_sync_nginx
+  echo "Xdebug on demand for PHP $version disabled."
+}
+
+_php_debug_enable() {
+  local version="$1"
+  local dir unit sock run_dir fpm_bin
+  dir="$(php_debug_dir "$version")"
+  unit="$(php_debug_unit "$version")"
+  sock="$(get_php_debug_socket "$version")"
+  run_dir="$(php_debug_runtime_dir "$version")"
+
+  if ! fpm_bin="$(php_fpm_binary "$version")"; then
+    echo "Error: php-fpm for PHP $version not found. Install php${version}-fpm first." >&2
+    return 1
+  fi
+  if ! php_xdebug_so_exists "$version"; then
+    echo "Error: Xdebug is not installed for PHP $version. Install it first: laravel-dev php-ext $version install xdebug" >&2
+    return 1
+  fi
+  require_system_access
 
   local user="www-data" group="www-data"
-  id -u www-data >/dev/null 2>&1 || user="nginx"
-  id -g www-data >/dev/null 2>&1 || group="nginx"
+  id -u www-data >/dev/null 2>&1 || { user="nginx"; group="nginx"; }
+  id -u "$user" >/dev/null 2>&1 || { user="http"; group="http"; }   # Arch
 
-  sudo_cmd mkdir -p "$(dirname "$sock")"
-  cat <<EOF | sudo_cmd tee "$conf_file" >/dev/null
-[laravel-dev-debug-${version}]
+  sudo_cmd mkdir -p "$dir/conf.d"
+  # Loaded after the normal conf.d, so these values win over a global xdebug.ini
+  # (for example the trigger_value written by `php-jit`). Loading Xdebug twice only
+  # logs a harmless "already loaded" notice.
+  sudo_cmd tee "$dir/conf.d/99-laravel-dev-xdebug.ini" >/dev/null <<EOF
+; Managed by Laravel Dev: Xdebug for the on-demand debug PHP-FPM only.
+zend_extension = xdebug
+xdebug.mode = debug,develop
+xdebug.start_with_request = trigger
+xdebug.trigger_value = ""
+xdebug.client_host = 127.0.0.1
+xdebug.client_port = 9003
+EOF
+
+  sudo_cmd tee "$dir/php-fpm-debug.conf" >/dev/null <<EOF
+; Managed by Laravel Dev: independent PHP-FPM master with Xdebug for PHP $version.
+[global]
+pid = $run_dir/fpm.pid
+error_log = /var/log/laravel-dev-php${version}-fpm-debug.log
+daemonize = no
+
+[laravel-dev-debug]
 user = $user
 group = $group
 listen = $sock
@@ -399,15 +502,89 @@ listen.mode = 0660
 pm = ondemand
 pm.max_children = 5
 pm.process_idle_timeout = 60s
-php_admin_value[xdebug.mode] = debug,develop
-php_admin_value[xdebug.start_with_request] = yes
-php_admin_value[xdebug.client_host] = 127.0.0.1
-php_admin_value[xdebug.client_port] = 9003
+; A paused breakpoint must not be killed by a timeout.
+request_terminate_timeout = 0
+php_admin_value[max_execution_time] = 0
 EOF
 
-  restart_php_fpm "$version"
-  _sync_nginx_debug_routing
-  echo "PHP-FPM debug pool configured for PHP $version at $sock (Nginx \$laravel_dev_xdebug routed automatically)"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    sudo_cmd tee "/etc/systemd/system/${unit}.service" >/dev/null <<EOF
+[Unit]
+Description=Laravel Dev PHP $version FPM with Xdebug (on demand)
+After=network.target
+
+[Service]
+Type=simple
+RuntimeDirectory=laravel-dev-php${version}-debug
+RuntimeDirectoryMode=0755
+Environment=PHP_INI_SCAN_DIR=:$dir/conf.d
+ExecStart=$fpm_bin --nodaemonize --fpm-config $dir/php-fpm-debug.conf
+ExecReload=/bin/kill -USR2 \$MAINPID
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo_cmd systemctl daemon-reload
+    sudo_cmd systemctl enable "$unit" >/dev/null 2>&1 || true
+    sudo_cmd systemctl restart "$unit" || true
+  else
+    # No systemd: start it by hand (it won't come back after a reboot).
+    sudo_cmd mkdir -p "$run_dir"
+    [[ -f "$run_dir/fpm.pid" ]] && sudo_cmd kill "$(cat "$run_dir/fpm.pid")" 2>/dev/null || true
+    sudo_cmd env PHP_INI_SCAN_DIR=":$dir/conf.d" "$fpm_bin" --daemonize --fpm-config "$dir/php-fpm-debug.conf" || true
+  fi
+
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [[ -S "$sock" ]] && break
+    sleep 0.3
+  done
+  if [[ ! -S "$sock" ]]; then
+    echo "Error: the debug PHP-FPM did not start. See: journalctl -u $unit, /var/log/laravel-dev-php${version}-fpm-debug.log" >&2
+    return 1
+  fi
+
+  # The point of all this: the regular FPM should not pay for Xdebug.
+  local restart_main=0
+  _php_debug_remove_legacy_pools "$version" && restart_main=1
+  if php_fpm_main_has_xdebug "$version"; then
+    if command -v phpdismod >/dev/null 2>&1; then
+      sudo_cmd phpdismod -v "$version" -s fpm xdebug || true
+      sudo_cmd touch "$dir/restore-fpm-xdebug"
+      restart_main=1
+      echo "Xdebug unloaded from the regular PHP $version FPM (CLI keeps it; disabling the debug pool restores it)."
+    else
+      echo "Note: the regular PHP $version FPM also loads Xdebug (its xdebug.ini is shared by every SAPI)."
+      echo "      Comment out zend_extension in it to make normal requests faster; the debug pool still works."
+    fi
+  fi
+  [[ "$restart_main" == "1" ]] && restart_php_fpm "$version"
+
+  _php_debug_sync_nginx migrate
+  echo "Xdebug on demand enabled for PHP $version ($sock)."
+  echo "Requests with an Xdebug trigger go to the debug FPM: the XDEBUG_SESSION cookie (Xdebug Helper"
+  echo "browser extension), ?XDEBUG_SESSION_START=1 or XDEBUG_TRIGGER. All other requests skip Xdebug."
+  echo "Your IDE must listen on port 9003."
+}
+
+php_fpm_manage_debug_pool() {
+  local version="$1"
+  local action="${2:-enable}" # enable | disable | status
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: invalid PHP version '$version' (expected e.g. 8.4)." >&2
+    return 1
+  fi
+  case "$action" in
+    status) _php_debug_status "$version" ;;
+    disable) _php_debug_disable "$version" ;;
+    enable) _php_debug_enable "$version" ;;
+    *)
+      echo "Usage: laravel-dev php-debug-pool <version> [enable|disable|status]" >&2
+      return 1
+      ;;
+  esac
 }
 
 php_coverage_command() {

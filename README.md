@@ -477,10 +477,28 @@ gets a random password, stored in `~/.config/laravel-dev/minio.env`.
 **For each installed PHP version** you can:
 
 - turn Xdebug on or off;
+- turn on **Xdebug on demand** (see below);
 - change `php.ini` values such as `memory_limit` and `upload_max_filesize`;
 - install extensions.
 
 Each project uses its own PHP version, which you can change in the site's Overview.
+
+**Xdebug on demand.** Loading Xdebug makes every request slower, even when you aren't debugging.
+**Xdebug on demand** keeps the normal PHP-FPM free of Xdebug and starts a second PHP-FPM that has
+it (`laravel-dev-php8.4-fpm-debug` service). nginx sends a request to the debug PHP-FPM only when it
+carries an Xdebug trigger:
+
+- the `XDEBUG_SESSION` cookie, which the **Xdebug Helper** browser extension sets when you click
+  *Debug*;
+- `?XDEBUG_SESSION_START=1` or `?XDEBUG_TRIGGER=1` in the URL.
+
+Your editor must listen on port `9003`. The site panel can add the VS Code `launch.json` for you.
+On Debian and Ubuntu, Xdebug is unloaded from the normal PHP-FPM only, so the command line keeps it.
+Turning the feature off restores it.
+
+```bash
+laravel-dev php-debug-pool 8.4 enable     # or: disable, status
+```
 
 ---
 
@@ -587,6 +605,7 @@ laravel-dev service restart nginx
 laravel-dev service-install redis              # also: mailpit, meilisearch, minio
 laravel-dev php-versions
 laravel-dev php 8.4 xdebug on
+laravel-dev php-debug-pool 8.4 enable          # Xdebug only for requests with a trigger
 laravel-dev php-ini 8.4 memory_limit 512M
 laravel-dev php-ext 8.4 install redis
 ```

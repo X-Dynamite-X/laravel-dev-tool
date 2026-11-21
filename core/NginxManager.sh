@@ -466,6 +466,25 @@ nginx_php_fpm_target() {
   fi
 }
 
+# Sites created by older releases point fastcgi_pass straight at the FPM socket, so
+# the Xdebug map can't reroute them. Switch Laravel Dev's own vhosts to the
+# per-version variable ($laravel_dev_fpm_X_Y, defined by ensure_nginx_perf_logging).
+# Prints how many files changed.
+nginx_route_sites_through_fpm_maps() {
+  declare -F list_registered_project_names >/dev/null 2>&1 || { echo 0; return 0; }
+  local name conf changed=0
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    conf="$(get_nginx_config_path "$name")"
+    [[ -f "$conf" ]] || continue
+    if sudo_cmd grep -qE '^[[:space:]]*fastcgi_pass unix:[^;]*php[0-9]+\.[0-9]+-fpm\.sock;' "$conf" 2>/dev/null; then
+      sudo_cmd sed -i -E 's#^([[:space:]]*)fastcgi_pass unix:[^;]*php([0-9]+)\.([0-9]+)-fpm\.sock;#\1fastcgi_pass $laravel_dev_fpm_\2_\3;#' "$conf"
+      changed=$((changed + 1))
+    fi
+  done < <(list_registered_project_names 2>/dev/null)
+  echo "$changed"
+}
+
 ensure_nginx_perf_logging() {
   # The format must live in a directory nginx.conf really includes (Arch has no
   # conf.d include), and sort before the site files that reference it.
@@ -483,8 +502,9 @@ ensure_nginx_perf_logging() {
     # The app's once-a-minute uptime ping would otherwise drown out real traffic.
     printf '%s\n' 'map $http_user_agent $laravel_dev_loggable {' '    ~LaravelDev-Uptime 0;' '    default 1;' '}' \
       | sudo_cmd tee -a "$fmt_file" >/dev/null
-    # On-demand Xdebug mapping for browser extensions / Xdebug triggers
-    printf '%s\n' 'map "$cookie_XDEBUG_SESSION$http_x_xdebug_session$cookie_XDEBUG_TRIGGER$arg_XDEBUG_TRIGGER$arg_XDEBUG_SESSION" $laravel_dev_xdebug {' '    default 0;' '    "~.+"   1;' '}' \
+    # On-demand Xdebug: a request carrying a trigger Xdebug understands (cookie from the
+    # Xdebug Helper extension, or a query parameter) goes to the separate debug PHP-FPM.
+    printf '%s\n' 'map "$cookie_XDEBUG_SESSION$cookie_XDEBUG_TRIGGER$arg_XDEBUG_SESSION$arg_XDEBUG_SESSION_START$arg_XDEBUG_TRIGGER" $laravel_dev_xdebug {' '    default 0;' '    "~.+"   1;' '}' \
       | sudo_cmd tee -a "$fmt_file" >/dev/null
 
     # Per-PHP-version socket maps so site vhosts switch automatically when debug pools are enabled/disabled.

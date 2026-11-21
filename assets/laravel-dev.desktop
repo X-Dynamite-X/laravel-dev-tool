@@ -1,21 +1,37 @@
 [Desktop Entry]
 Type=Application
 Name=Laravel Dev
-GenericName=Laravel Development Panel
-Comment=Local Laravel development manager for Linux
+Name[ar]=Laravel Dev
+GenericName=Laravel Development & API Studio
+GenericName[ar]=بيئة تطوير Laravel وأداة اختبار الـ API
+Comment=Local Laravel development manager, Database client, and Postman-compatible API Studio
+Comment[ar]=إدارة مشاريع Laravel المحلية وقواعد البيانات واختبار وتوثيق الـ API (Postman)
 Exec=laravel-dev app
 Icon=laravel-dev
 Terminal=false
-Categories=Development;WebDevelopment;
+Categories=Development;WebDevelopment;IDE;
+Keywords=laravel;php;dev;api;postman;database;mysql;nginx;herd;web;server;
 StartupNotify=true
 StartupWMClass=laravel-dev
-Actions=Sites;GitHub;NewSite;Tinker;Logs;Dumps;Mail;Mailpit;
+Actions=Sites;ApiClient;Database;GitHub;NewSite;Tinker;Logs;Dumps;Mail;Mailpit;
 
 [Desktop Action Sites]
 Name=Sites Dashboard
 Name[ar]=لوحة المواقع
 Exec=laravel-dev app --page=sites
 Icon=applications-internet
+
+[Desktop Action ApiClient]
+Name=Open API Client (Postman Studio)
+Name[ar]=فتح عميل الـ API (Postman)
+Exec=laravel-dev app --page=api-client
+Icon=network-transmit-receive
+
+[Desktop Action Database]
+Name=Open Database Manager
+Name[ar]=فتح مدير قواعد البيانات
+Exec=laravel-dev app --page=database
+Icon=server-database
 
 [Desktop Action GitHub]
 Name=Open GitHub Hub

@@ -651,6 +651,8 @@ class GtkShell(Gtk.Application):
             return entry
 
         item("Open Laravel Dev", self.show_window)
+        item("API Client (Postman)", lambda *_: self._on_navigate_action(None, GLib.Variant.new_string("page=api-client")))
+        item("Database Manager", lambda *_: self._on_navigate_action(None, GLib.Variant.new_string("page=database")))
         menu.append(Gtk.SeparatorMenuItem())
         sites_item = Gtk.MenuItem(label="Sites")
         self.tray_sites_menu = Gtk.Menu()

@@ -237,6 +237,7 @@ function setView(view) {
   if (view === "cloudflare") window.Cloudflare?.show();
   if (view === "github") window.GitHub?.show();
   if (view === "database") window.Database?.show();
+  if (view === "api-client") window.ApiClient?.show();
 }
 
 /* ── sites ──────────────────────────────────────────────────────────────── */
@@ -1214,7 +1215,7 @@ function renderDrawer(force = false) {
 
   // Site details are now a full workspace page. Keep requests & queries (perf)
   // prominent right after overview for live debugging.
-  const primaryTabs = ["overview", "perf", "models", "routes", "logs", "env"];
+  const primaryTabs = ["overview", "perf", "models", "routes", "api_client", "logs", "env"];
   if (site.type === "laravel") primaryTabs.push("packages", "tinker", "studio", "queue", "cache", "vite", "media", "mail", "dumps", "trans", "tests", "checkpoints", "deploy");
   else primaryTabs.push("packages", "studio", "vite", "media");
   if (site.git) primaryTabs.push("git");
@@ -1226,6 +1227,7 @@ function renderDrawer(force = false) {
     perf: window.t ? window.t("requests_and_queries", "Requests & Queries") : "Requests & Queries",
     models: window.t ? window.t("models", "Models") : "Models",
     routes: window.t ? window.t("routes", "Routes") : "Routes",
+    api_client: window.t ? window.t("api_client", "API Client") : "API Client",
     env: window.t ? window.t("env", "Environment") : "Environment",
     logs: window.t ? window.t("logs", "Logs") : "Logs",
     packages: window.t ? window.t("packages", "Packages") : "Packages",
@@ -1248,7 +1250,7 @@ function renderDrawer(force = false) {
   const groups = [
     { id: "overview", label: "Overview", icon: "home", tabs: ["overview"] },
     { id: "debug", label: "Debug", icon: "pulse", tabs: ["perf", "logs", "dumps", "mail", "tests"] },
-    { id: "code", label: "Code", icon: "code", tabs: ["studio", "models", "routes", "tinker", "trans", "packages"] },
+    { id: "code", label: "Code", icon: "code", tabs: ["studio", "models", "routes", "api_client", "tinker", "trans", "packages"] },
     { id: "runtime", label: "Runtime", icon: "layers", tabs: ["env", "queue", "cache", "vite", "media"] },
     { id: "ship", label: "Ship", icon: "rocket", tabs: ["git", "checkpoints", "deploy"] },
   ].map((g) => ({ ...g, tabs: g.tabs.filter((t) => allTabs.includes(t)) })).filter((g) => g.tabs.length);
@@ -1323,6 +1325,9 @@ function renderDrawer(force = false) {
   }
   if (state.drawer.tab === "routes") {
     LaravelDev.mountRoutes(pane, site);
+  }
+  if (state.drawer.tab === "api_client") {
+    window.ApiClient?.mountSite(pane, site);
   }
   if (state.drawer.tab === "trans") {
     LaravelDev.mountTranslations(pane, site);
@@ -2789,7 +2794,7 @@ function renderServices() {
             <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
               ${xdebugBtn}
               <button class="btn sm ghost" data-php-jit="${esc(v)}" title="${esc(t("xdebug_jit_hint", "Configure Xdebug to start only on the XDEBUG_TRIGGER=LARAVEL_DEV trigger, so PHP runs at full speed otherwise"))}">${icon("zap")}${t("xdebug_jit", "JIT mode")}</button>
-              <button class="btn sm ${info.debug_pool ? "" : "ghost"}" data-php-debug-pool="${esc(v)}" data-pool-op="${info.debug_pool ? "disable" : "enable"}" title="${esc(t("xdebug_pool_hint", "Dedicated PHP-FPM debug pool for on-demand browser extension debugging"))}">${icon("activity")}<span style="${info.debug_pool ? "color:var(--green);font-weight:600" : ""}">${t("debug_pool", "Debug Pool")}${info.debug_pool ? ": On" : ""}</span></button>
+              <button class="btn sm ${info.debug_pool ? "" : "ghost"}" data-php-debug-pool="${esc(v)}" data-pool-op="${info.debug_pool && info.debug_pool_running ? "disable" : "enable"}" title="${esc(t("xdebug_pool_hint", "Runs a separate PHP-FPM with Xdebug. Only requests with an Xdebug trigger use it."))}">${icon("activity")}<span style="${info.debug_pool ? `color:var(${info.debug_pool_running ? "--green" : "--amber"});font-weight:600` : ""}">${t("debug_pool", "Xdebug on demand")}${info.debug_pool ? `: ${info.debug_pool_running ? t("on", "On") : t("stopped", "Stopped")}` : ""}</span></button>
             </div>
           </div>
 
@@ -5395,10 +5400,10 @@ document.addEventListener("keydown", (e) => {
 
   if (ctrl && e.key.toLowerCase() === "k") { e.preventDefault(); window.Productivity?.toggleCommandPalette(); }
   if (ctrl && e.key.toLowerCase() === "n" && state.view === "sites") { e.preventDefault(); addSiteModal("new"); }
-  if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
+  if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database" && state.view !== "api-client") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
-  if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "servers", "cloudflare", "github", "services", "settings"][+e.key - 1]); }
+  if (ctrl && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "api-client", "servers", "cloudflare", "github", "services", "settings"][+e.key - 1]); }
 });
 
 function initA11yObserver() {
@@ -5470,11 +5475,12 @@ async function boot() {
 window.LD_navigateRoute = function LD_navigateRoute(routeStr) {
   if (!routeStr) return;
   const params = new URLSearchParams(String(routeStr).replace(/^#/, ""));
-  const page = params.get("page") || params.get("view") || "";
+  let page = params.get("page") || params.get("view") || "";
+  if (page === "postman") page = "api-client";
   const siteName = params.get("site") || "";
   const tabName = params.get("tab") || "";
-  const topViews = new Set(["sites", "database", "servers", "cloudflare", "github", "services", "settings"]);
-  const drawerTabs = new Set(["mail", "dumps", "logs", "tinker", "studio", "perf", "queue", "env", "git", "models", "routes", "trans", "tests", "checkpoints", "cache", "vite", "media", "deploy", "overview"]);
+  const topViews = new Set(["sites", "database", "api-client", "servers", "cloudflare", "github", "services", "settings"]);
+  const drawerTabs = new Set(["mail", "dumps", "logs", "tinker", "studio", "perf", "queue", "env", "git", "models", "routes", "api_client", "trans", "tests", "checkpoints", "cache", "vite", "media", "deploy", "overview"]);
 
   if (page === "new") {
     setView("sites");
@@ -5540,7 +5546,7 @@ const Demo = {
       case "worker_log": return ok({ exists: true, text: "2026-10-22 10:01:12 App\\Jobs\\SendInvoice ........ RUNNING\n2026-10-22 10:01:13 App\\Jobs\\SendInvoice ........ 412ms DONE\n" });
       case "scheduler_log": return ok({ exists: true, text: "2026-10-22 10:05:00 Running ['artisan' inspire] ........ 38ms DONE\n" });
       case "save": return ok({ settings: params.settings, prefs: params.prefs });
-      case "php_info": return ok({ version: params.version || "8.4", xdebug: false, debug_pool: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
+      case "php_info": return ok({ version: params.version || "8.4", xdebug: false, debug_pool: false, debug_pool_running: false, memory_limit: "512M", upload_max_filesize: "64M", max_execution_time: "60", extensions: ["curl", "mbstring", "openssl", "pdo_mysql", "xml", "zip"] });
       case "php_installable": return ok({ versions: [
         { version: "7.4", status: "available" },
         { version: "8.0", status: "available" },
