@@ -46,42 +46,35 @@ const GitHub = (() => {
     loadingSites: false,
     error: "",
     unreadNotifs: 0,
+    statusLoaded: false,
+    reposLoaded: false,
+    reposPage: 0,
+    reposMore: false,
   };
 
   const view = () => $("#view-github");
 
-  async function init() {
+  // Nothing is loaded until the GitHub section is opened (see show()).
+  function init() {
     window.GitHubExplorer?.setRenderCallback?.(render);
-    await refreshStatus();
-    if (S.status.configured) {
-      loadRepos();
-      loadUnreadBadge();
-    }
-    window.addEventListener("langchange", () => {
-      const root = view();
-      if (root && !root.hidden) {
-        render();
-      }
+    window.GitHubExplorer?.setListLoader?.((tab, repo) => {
+      selectRepo(repo);
+      return { pulls: loadPulls, issues: loadIssues, actions: loadActions }[tab]?.();
     });
+    window.addEventListener("langchange", render);
   }
 
   async function loadUnreadBadge() {
-    try {
-      const res = await LD.call("gh_notifications", { all: false, per_page: 20 });
-      if (res && res.ok) {
-        S.unreadNotifs = (res.notifications || []).filter((n) => n.unread).length;
-        const root = view();
-        if (root && !root.hidden) render();
-      }
-    } catch (_) {}
+    const res = await GHApi.call("gh_notifications", { all: false, per_page: 20 });
+    if (!res?.ok) return;
+    S.unreadNotifs = (res.notifications || []).filter((n) => n.unread).length;
+    render();
   }
 
   function openRepoFromBrowser(repoFullName) {
     if (!repoFullName) return;
-    if (window.App && typeof window.App.setView === "function") {
-      window.App.setView("github");
-    }
     S.tab = "repos";
+    setView("github");
     window.GitHubExplorer?.openRepo?.(repoFullName, "code");
   }
 
@@ -90,32 +83,63 @@ const GitHub = (() => {
     openCloneRepoModal(repoFullName);
   }
 
+  // Draw first, load after: opening the section never waits for the network.
   async function show() {
-    if (!S.status.configured) {
-      await refreshStatus();
-    }
-    if (S.status.configured && !S.repos.length) {
-      await loadRepos();
-    }
+    paint();
+    if (!S.statusLoaded || !S.status.configured) await refreshStatus(); // e.g. the vault was unlocked meanwhile
     render();
+    if (!S.status.configured) return;
+    if (!S.reposLoaded && !S.loadingRepos) loadRepos();
+    loadUnreadBadge();
+    loadTab();
+  }
+
+  function selectRepo(fullName) {
+    if (!fullName || fullName === S.selectedRepo) return;
+    S.selectedRepo = fullName;
+    // Never show one repository's lists under another one's name.
+    Object.assign(S, {
+      pulls: [], issues: [], actions: [], workflows: [],
+      pullsErrorObj: null, issuesErrorObj: null, actionsErrorObj: null,
+    });
+  }
+
+  // Load what the current tab shows.
+  function loadTab() {
+    const X = window.GitHubExplorer;
+    if (S.tab === "overview") return X?.loadFeed?.(S.status.username || "");
+    if (S.tab === "pulls") return loadPulls();
+    if (S.tab === "issues") return loadIssues();
+    if (S.tab === "actions") return loadActions();
+    if (S.tab === "sites") return loadSitesGitStatus();
+    if (S.tab === "notifications") return X?.loadNotifications?.();
+    if (S.tab === "gists") return X?.loadGists?.();
+    if (S.tab === "profile") return X?.loadProfileAndOrgs?.();
+    if (S.tab === "repos" && X?.state?.activeRepo && !X.state.loading && X.state.error) return X.state.retry?.();
+    return undefined;
+  }
+
+  function goTab(tab) {
+    S.tab = tab;
+    const X = window.GitHubExplorer;
+    X?.leave?.();
+    if (X && tab === "repos") X.state.activeRepo = "";
+    if (X && tab === "gists") X.state.selectedGist = null;
+    render();
+    return loadTab();
   }
 
   async function refreshStatus() {
-    try {
-      const res = await LD.call("gh_status");
-      S.status = res || { configured: false };
-      if (S.status.configured) {
-        await loadAccounts();
-      }
-    } catch (e) {
-      S.status = { configured: false };
-      S.error = e.message || String(e);
-    }
+    const res = await GHApi.call("gh_status");
+    S.statusLoaded = !res?.timeout;
+    S.status = res && res.configured !== undefined ? res : { configured: false };
+    S.error = S.status.configured || !res || res.configured !== undefined ? "" : (res.error || "");
+    if (S.status.configured) await loadAccounts();
   }
 
   async function loadAccounts() {
     try {
-      const res = await LD.call("gh_accounts");
+      const res = await GHApi.call("gh_accounts");
       if (res && res.ok) {
         S.accounts = res.accounts || [];
         S.activeAccountId = res.active_id || "";
@@ -128,16 +152,18 @@ const GitHub = (() => {
   async function switchAccount(accountId) {
     if (!accountId) return;
     try {
-      const res = await LD.call("gh_switch_account", { account_id: accountId });
+      const res = await GHApi.call("gh_switch_account", { account_id: accountId });
       if (res && res.ok) {
         toast("success", "Switched GitHub Account", res.username || accountId);
+        window.GitHubExplorer?.reset?.();
+        S.repos = [];
+        S.unreadNotifs = 0;
+        S.selectedRepo = "";
         await refreshStatus();
-        await loadRepos();
-        if (S.tab === "pulls") await loadPulls();
-        else if (S.tab === "issues") await loadIssues();
-        else if (S.tab === "actions") await loadActions();
-        else if (S.tab === "sites") await loadSitesGitStatus();
         render();
+        await loadRepos();
+        loadUnreadBadge();
+        loadTab();
       } else {
         toast("error", "Failed to switch account", res?.error || "Unknown error");
       }
@@ -146,121 +172,102 @@ const GitHub = (() => {
     }
   }
 
-  async function loadRepos() {
+  let reposTicket = 0;
+
+  async function loadRepos({ more = false } = {}) {
+    const mine = ++reposTicket;
+    const page = more ? S.reposPage + 1 : 1;
     S.loadingRepos = true;
     S.reposErrorObj = null;
-    try {
-      const res = await LD.call("gh_repos", { visibility: "all" });
-      if (res && res.ok) {
-        S.repos = res.repos || [];
-        if (!S.selectedRepo && S.repos.length > 0) {
-          S.selectedRepo = S.repos[0].full_name;
-        }
-      } else {
-        S.reposErrorObj = res;
-      }
-    } catch (e) {
-      S.reposErrorObj = { error: e.message || String(e) };
-    } finally {
-      S.loadingRepos = false;
-      render();
+    render();
+    const res = await GHApi.call("gh_repos", { visibility: "all", page, per_page: 100 });
+    if (mine !== reposTicket) return;
+    S.loadingRepos = false;
+    if (res?.ok) {
+      const have = more ? S.repos : [];
+      const known = new Set(have.map((r) => r.full_name));
+      S.repos = have.concat((res.repos || []).filter((r) => !known.has(r.full_name)));
+      S.reposPage = page;
+      S.reposMore = Boolean(res.pagination?.next);
+      S.reposLoaded = true;
+      if (!S.selectedRepo && S.repos.length > 0) selectRepo(S.repos[0].full_name);
+      if (["overview", "pulls", "issues", "actions"].includes(S.tab) && page === 1) loadTab();
+    } else {
+      S.reposErrorObj = res;
     }
+    render();
   }
 
-  async function loadPulls(repo) {
-    const target = repo || S.selectedRepo;
-    if (!target || !target.includes("/")) return;
-    const [owner, name] = target.split("/");
-    S.loadingPulls = true;
-    S.pullsErrorObj = null;
+  // Loads one per-repository list. An answer for a repository or filter the user
+  // already moved away from is dropped.
+  const listTickets = {};
+  async function loadList(kind, fetcher) {
+    const full = S.selectedRepo;
+    if (!full || !full.includes("/")) return;
+    const cut = full.indexOf("/");
+    const args = { owner: full.slice(0, cut), repo: full.slice(cut + 1) };
+    const Kind = kind[0].toUpperCase() + kind.slice(1);
+    const mine = (listTickets[kind] = (listTickets[kind] || 0) + 1);
+    S[`loading${Kind}`] = true;
+    S[`${kind}ErrorObj`] = null;
     render();
-    try {
-      const res = await LD.call("gh_pulls", { owner, repo: name, state: S.pullsFilter });
-      if (res && res.ok) {
-        S.pulls = res.pulls || [];
-      } else {
-        S.pullsErrorObj = res;
-      }
-    } catch (e) {
-      S.pullsErrorObj = { error: e.message || String(e) };
-    } finally {
-      S.loadingPulls = false;
-      render();
-    }
+    const res = await fetcher(args);
+    if (mine !== listTickets[kind]) return;
+    S[`loading${Kind}`] = false;
+    S[`${kind}ErrorObj`] = res?.ok ? null : res;
+    render();
   }
 
-  async function loadIssues(repo) {
-    const target = repo || S.selectedRepo;
-    if (!target || !target.includes("/")) return;
-    const [owner, name] = target.split("/");
-    S.loadingIssues = true;
-    S.issuesErrorObj = null;
-    render();
-    try {
-      const res = await LD.call("gh_issues", { owner, repo: name, state: S.issuesFilter });
-      if (res && res.ok) {
-        S.issues = res.issues || [];
-      } else {
-        S.issuesErrorObj = res;
-      }
-    } catch (e) {
-      S.issuesErrorObj = { error: e.message || String(e) };
-    } finally {
-      S.loadingIssues = false;
-      render();
-    }
-  }
+  const loadPulls = () => loadList("pulls", async (args) => {
+    const filter = S.pullsFilter;
+    const res = await GHApi.call("gh_pulls", { ...args, state: filter });
+    if (res?.ok && S.selectedRepo === `${args.owner}/${args.repo}` && S.pullsFilter === filter) S.pulls = res.pulls || [];
+    return res;
+  });
 
-  async function loadActions(repo) {
-    const target = repo || S.selectedRepo;
-    if (!target || !target.includes("/")) return;
-    const [owner, name] = target.split("/");
-    S.loadingActions = true;
-    S.actionsErrorObj = null;
-    render();
-    try {
-      const [res, wfRes] = await Promise.all([
-        LD.call("gh_actions", { owner, repo: name }),
-        LD.call("gh_workflows", { owner, repo: name }).catch(() => null),
-      ]);
-      if (res && res.ok) {
-        S.actions = res.runs || [];
-      } else {
-        S.actionsErrorObj = res;
-      }
+  const loadIssues = () => loadList("issues", async (args) => {
+    const filter = S.issuesFilter;
+    const res = await GHApi.call("gh_issues", { ...args, state: filter });
+    if (res?.ok && S.selectedRepo === `${args.owner}/${args.repo}` && S.issuesFilter === filter) S.issues = res.issues || [];
+    return res;
+  });
+
+  const loadActions = () => loadList("actions", async (args) => {
+    const [res, wfRes] = await Promise.all([
+      GHApi.call("gh_actions", args),
+      GHApi.call("gh_workflows", args),
+    ]);
+    if (S.selectedRepo === `${args.owner}/${args.repo}`) {
+      if (res?.ok) S.actions = res.runs || [];
       S.workflows = wfRes?.ok ? (wfRes.workflows || []) : [];
-    } catch (e) {
-      S.actionsErrorObj = { error: e.message || String(e) };
-    } finally {
-      S.loadingActions = false;
-      render();
     }
-  }
+    return res;
+  });
+
+  let sitesTicket = 0;
 
   async function loadSitesGitStatus() {
+    const mine = ++sitesTicket;
+    const sites = state.sites || [];
     S.loadingSites = true;
     S.sitesErrorObj = null;
-    const sites = state.sites || [];
     S.sites = sites;
     render();
-
-    try {
-      await Promise.all(
-        sites.map(async (site) => {
-          try {
-            const res = await LD.call("gh_site_git_status", { site: site.name });
-            if (res && res.ok) {
-              S.sitesGitStatus[site.name] = res;
-            }
-          } catch (e) {
-            console.warn(`Git status check failed for site ${site.name}:`, e);
-          }
-        })
-      );
-    } finally {
-      S.loadingSites = false;
-      render();
-    }
+    // Three at a time, drawn as they arrive: one slow repository doesn't hold the others.
+    const queue = [...sites];
+    const worker = async () => {
+      while (queue.length && mine === sitesTicket) {
+        const site = queue.shift();
+        const res = await GHApi.call("gh_site_git_status", { site: site.name, path: site.path || "" });
+        if (mine !== sitesTicket) return;
+        S.sitesGitStatus[site.name] = res;
+        render();
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (mine !== sitesTicket) return;
+    S.loadingSites = false;
+    render();
   }
 
   // ── Smart Bilingual Error Banner ───────────────────────────────────────────
@@ -338,15 +345,79 @@ const GitHub = (() => {
   }
 
   // ── Render Entrypoint ──────────────────────────────────────────────────────
+  // Many requests finish close together: draw once per frame, and only while visible.
+  let frame = 0;
   function render() {
     const root = view();
-    if (!root) return;
+    if (!root || root.hidden || frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      paint();
+    });
+  }
 
-    if (!S.status.configured) {
+  // What the user is looking at. While it stays the same, a redraw keeps the scroll
+  // position, the focus and anything being typed.
+  function screenKey() {
+    const e = window.GitHubExplorer?.state || {};
+    return [S.status.configured, S.status.account_id, S.tab, S.selectedRepo, e.activeRepo, e.repoSubTab, e.currentRef, e.currentPath,
+      e.activePRNumber, e.prSubTab, e.activeIssueNumber, e.activeRunId, e.selectedCommit?.sha, e.selectedGist?.id,
+      e.editingFile, e.newFileMode].join("|");
+  }
+
+  const SCROLLERS = ".view-body, .gh-sub-nav, .gh-repo-subtabs, .gh-tree-list, .gh-code-scroll, .gh-code-pre";
+  let lastKey = "";
+
+  function keep(root) {
+    const active = document.activeElement;
+    const focus = active && root.contains(active) && active.id ? { id: active.id } : null;
+    if (focus && typeof active.selectionStart === "number") {
+      focus.range = [active.selectionStart, active.selectionEnd];
+    }
+    const edited = [];
+    root.querySelectorAll("input[id], textarea[id], select[id]").forEach((el) => {
+      if (el.type === "checkbox" || el.type === "radio") {
+        if (el.checked !== el.defaultChecked) edited.push([el.id, "checked", el.checked]);
+      } else if (el.tagName !== "SELECT" && el.value !== el.defaultValue) {
+        edited.push([el.id, "value", el.value]);
+      }
+    });
+    const scrolls = [...root.querySelectorAll(SCROLLERS)].map((el) => [el.scrollTop, el.scrollLeft]);
+    return { focus, edited, scrolls, top: root.scrollTop };
+  }
+
+  function putBack(root, kept) {
+    const byId = (id) => root.querySelector(`#${CSS.escape(id)}`);
+    kept.edited.forEach(([id, prop, val]) => {
+      const el = byId(id);
+      if (el) el[prop] = val;
+    });
+    const now = root.querySelectorAll(SCROLLERS);
+    if (now.length === kept.scrolls.length) {
+      now.forEach((el, i) => { [el.scrollTop, el.scrollLeft] = kept.scrolls[i]; });
+    }
+    root.scrollTop = kept.top;
+    const el = kept.focus && byId(kept.focus.id);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (kept.focus.range) try { el.setSelectionRange(...kept.focus.range); } catch (_) { /* not a text field */ }
+    }
+  }
+
+  function paint() {
+    const root = view();
+    if (!root) return;
+    const key = screenKey();
+    const kept = key === lastKey ? keep(root) : null;
+    lastKey = key;
+    if (!S.statusLoaded && !S.status.configured) {
+      root.innerHTML = `<div class="view-body"><div class="card gh-loading-strip"><span class="muted">${icon("refresh", "spin")} ${esc(t("loading", "Loading…"))}</span></div></div>`;
+    } else if (!S.status.configured) {
       renderSetup(root);
     } else {
       renderHub(root);
     }
+    if (kept) putBack(root, kept);
   }
 
   // ── Setup View (Connect GitHub Account) ─────────────────────────────────────
@@ -424,7 +495,7 @@ const GitHub = (() => {
     `;
 
     $("#gh-setup-live-web-btn")?.addEventListener("click", () => {
-      LD.call("gh_browser_open", { url: "https://github.com/login" });
+      GHApi.call("gh_browser_open", { url: "https://github.com/login" });
     });
 
     $("#gh-unlock-vault-btn")?.addEventListener("click", async () => {
@@ -433,7 +504,8 @@ const GitHub = (() => {
       try {
         await LD.call("vault_unlock", { password: pw });
         toast("success", "Vault Unlocked");
-        await refresh();
+        GHApi.clear();
+        await show();
       } catch (err) {
         toast("error", "Vault Unlock Failed", err.message);
       }
@@ -452,7 +524,7 @@ const GitHub = (() => {
       }
 
       try {
-        const verify = await LD.call("gh_verify_token", { token });
+        const verify = await GHApi.call("gh_verify_token", { token });
         if (!verify.valid) {
           S.errorObj = verify;
           render();
@@ -460,7 +532,7 @@ const GitHub = (() => {
         }
 
         const username = verify.username || "";
-        const saveRes = await LD.call("gh_save_credentials", {
+        const saveRes = await GHApi.call("gh_save_credentials", {
           token,
           username,
           account_name: label || verify.name || username,
@@ -508,7 +580,7 @@ const GitHub = (() => {
             <div class="gh-identity-row">
               <h1>${esc(user)}</h1>
               ${label !== user ? `<span class="chip sm">${esc(label)}</span>` : ""}
-              ${S.status.rate_limit_remaining !== null ? `
+              ${S.status.rate_limit_remaining != null ? `
                 <span class="chip sm muted mono" title="${esc(ghStr("gh_rate_limit", "API Rate Limit Remaining"))}">
                   ${S.status.rate_limit_remaining}/${S.status.rate_limit_total || 5000} API
                 </span>
@@ -597,9 +669,10 @@ const GitHub = (() => {
       </div>
 
       <div class="view-body gh-hub-body">
+        ${S.tab !== "repos" ? (window.GitHubExplorer?.renderScreenError?.(renderErrorBanner) || "") : ""}
         ${S.tab === "overview" ? renderOverviewTab() : ""}
         ${S.tab === "repos" ? (window.GitHubExplorer?.state?.activeRepo
-          ? window.GitHubExplorer.renderRepoWorkspace(S, { renderPullsTab, renderIssuesTab, renderActionsTab })
+          ? window.GitHubExplorer.renderRepoWorkspace(S, { renderPullsTab, renderIssuesTab, renderActionsTab, renderErrorBanner })
           : renderReposTab(langColors)) : ""}
         ${S.tab === "notifications" ? (window.GitHubExplorer ? window.GitHubExplorer.renderNotificationsTab() : "") : ""}
         ${S.tab === "pulls" ? renderPullsTab() : ""}
@@ -627,6 +700,7 @@ const GitHub = (() => {
     return `
       <div class="gh-stack">
         ${S.errorObj ? renderErrorBanner(S.errorObj) : ""}
+        ${S.reposErrorObj ? renderErrorBanner(S.reposErrorObj, "repos-retry-btn") : ""}
 
         <div class="gh-stat-grid">
           <div class="card gh-stat-card accent-neutral">
@@ -730,7 +804,7 @@ const GitHub = (() => {
           </div>
         </div>
 
-        ${S.loadingRepos ? `
+        ${S.loadingRepos && !S.repos.length ? `
           <div class="card gh-empty-card">
             <div class="muted">${icon("refresh", "spin")} Loading repositories…</div>
           </div>
@@ -795,9 +869,28 @@ const GitHub = (() => {
               `;
             }).join("")}
           </div>
+          ${S.reposMore ? `
+            <div style="text-align:center;">
+              <button type="button" class="btn sm" id="repos-more-btn" ${S.loadingRepos ? "disabled" : ""}>
+                ${icon("refresh", S.loadingRepos ? "spin" : "")}<span>${esc(ghStr("gh_load_more", "Load more repositories"))}</span>
+              </button>
+            </div>
+          ` : ""}
         `}
       </div>
     `;
+  }
+
+  // Inside a repository's workspace the repository is already chosen.
+  function renderRepoSelect(id) {
+    if (S.tab === "repos") return "";
+    const names = S.repos.map((r) => r.full_name);
+    if (S.selectedRepo && !names.includes(S.selectedRepo)) names.unshift(S.selectedRepo);
+    return `
+      <label for="${id}" style="font-weight:600;font-size:13px;">Repository:</label>
+      <select id="${id}" class="input sm" style="width:240px;">
+        ${names.map((n) => `<option value="${esc(n)}" ${n === S.selectedRepo ? "selected" : ""}>${esc(n)}</option>`).join("")}
+      </select>`;
   }
 
   // ── Tab 3: Pull Requests ───────────────────────────────────────────────────
@@ -809,14 +902,7 @@ const GitHub = (() => {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
           <!-- Repo Selector & Filters -->
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <label style="font-weight:600;font-size:13px;">Repository:</label>
-            <select id="pulls-repo-select" class="input sm" style="width:240px;">
-              ${S.repos.map((r) => `
-                <option value="${esc(r.full_name)}" ${r.full_name === S.selectedRepo ? "selected" : ""}>
-                  ${esc(r.full_name)}
-                </option>
-              `).join("")}
-            </select>
+            ${renderRepoSelect("pulls-repo-select")}
 
             <div style="display:flex;gap:4px;">
               <button class="btn sm ${S.pullsFilter === "open" ? "primary" : "ghost"}" data-prfilter="open">Open</button>
@@ -890,14 +976,7 @@ const GitHub = (() => {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
           <!-- Repo Selector & Filters -->
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <label style="font-weight:600;font-size:13px;">Repository:</label>
-            <select id="issues-repo-select" class="input sm" style="width:240px;">
-              ${S.repos.map((r) => `
-                <option value="${esc(r.full_name)}" ${r.full_name === S.selectedRepo ? "selected" : ""}>
-                  ${esc(r.full_name)}
-                </option>
-              `).join("")}
-            </select>
+            ${renderRepoSelect("issues-repo-select")}
 
             <div style="display:flex;gap:4px;">
               <button class="btn sm ${S.issuesFilter === "open" ? "primary" : "ghost"}" data-issuefilter="open">Open</button>
@@ -970,14 +1049,7 @@ const GitHub = (() => {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
           <!-- Repo Selector -->
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <label style="font-weight:600;font-size:13px;">Repository:</label>
-            <select id="actions-repo-select" class="input sm" style="width:240px;">
-              ${S.repos.map((r) => `
-                <option value="${esc(r.full_name)}" ${r.full_name === S.selectedRepo ? "selected" : ""}>
-                  ${esc(r.full_name)}
-                </option>
-              `).join("")}
-            </select>
+            ${renderRepoSelect("actions-repo-select")}
           </div>
 
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1059,11 +1131,7 @@ const GitHub = (() => {
           </button>
         </div>
 
-        ${S.loadingSites ? `
-          <div class="card" style="padding:32px;text-align:center;">
-            <div class="muted">${icon("refresh", "spin")} Checking git status across local sites…</div>
-          </div>
-        ` : sites.length === 0 ? `
+        ${sites.length === 0 ? `
           <div class="card" style="padding:32px;text-align:center;">
             <div class="muted">No local Laravel sites detected.</div>
           </div>
@@ -1089,6 +1157,8 @@ const GitHub = (() => {
                           <span class="chip sm" style="background:rgba(59,130,246,0.1);color:var(--accent);font-family:var(--mono);">
                             ${esc(repoFull || "linked")}
                           </span>
+                        ` : !git.ok ? `
+                          <span class="chip sm muted">${git.error ? esc(git.error) : `${icon("refresh", "spin")} ${esc(t("loading", "Loading…"))}`}</span>
                         ` : isGit ? `
                           <span class="chip sm muted">local git only</span>
                         ` : `
@@ -1100,7 +1170,7 @@ const GitHub = (() => {
                           Branch: <code>${esc(git.branch || "main")}</code> · 
                           ${git.clean ? `<span style="color:var(--green);">Working tree clean</span>` : `<span style="color:var(--yellow, #eab308);">Uncommitted changes</span>`}
                           ${git.unpushed > 0 ? ` · <span style="color:var(--accent);">${git.unpushed} unpushed</span>` : ""}
-                        ` : `No .git directory found.`}
+                        ` : git.ok ? `No .git directory found.` : ""}
                       </div>
                     </div>
                   </div>
@@ -1110,7 +1180,7 @@ const GitHub = (() => {
                       <a href="https://github.com/${esc(repoFull)}" target="_blank" rel="noopener noreferrer" class="btn sm ghost">
                         ${icon("browser")}<span>View on GitHub</span>
                       </a>
-                    ` : `
+                    ` : !git.ok ? "" : `
                       <button class="btn sm primary btn-publish-site" data-site="${esc(site.name)}">
                         ${icon("upload")}<span>1-Click Publish to GitHub</span>
                       </button>
@@ -1131,21 +1201,8 @@ const GitHub = (() => {
   // ── Event Bindings ─────────────────────────────────────────────────────────
   function bindHubEvents(root) {
     // 1. Tab switching (global hub nav only — excludes nested repo workspace tabs)
-    $$(".sub-nav > .tab-btn[data-tab]", root).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        S.tab = btn.dataset.tab;
-        if (S.tab === "repos" && window.GitHubExplorer?.state?.activeRepo) {
-          window.GitHubExplorer.state.activeRepo = "";
-        }
-        render();
-        if (S.tab === "pulls") loadPulls();
-        else if (S.tab === "issues") loadIssues();
-        else if (S.tab === "actions") loadActions();
-        else if (S.tab === "sites") loadSitesGitStatus();
-        else if (S.tab === "notifications") window.GitHubExplorer?.loadNotifications?.();
-        else if (S.tab === "gists") window.GitHubExplorer?.loadGists?.();
-        else if (S.tab === "profile") window.GitHubExplorer?.loadProfileAndOrgs?.();
-      });
+    $$(".gh-sub-nav > .tab-btn[data-tab]", root).forEach((btn) => {
+      btn.addEventListener("click", () => goTab(btn.dataset.tab));
     });
 
     $("#gh-topbar-search-form", root)?.addEventListener("submit", (e) => {
@@ -1158,23 +1215,17 @@ const GitHub = (() => {
     });
 
     $("#gh-notif-pill", root)?.addEventListener("click", () => {
-      S.tab = "notifications";
-      render();
-      window.GitHubExplorer?.loadNotifications?.();
+      goTab("notifications");
     });
 
     $("#gh-live-web-btn", root)?.addEventListener("click", async () => {
       const targetRepo = window.GitHubExplorer?.state?.activeRepo || S.selectedRepo;
       const url = targetRepo ? `https://github.com/${targetRepo}` : "https://github.com";
-      const st = await LD.call("gh_browser_status").catch(() => null);
-      if (st?.active) {
-        await LD.call("gh_browser_nav", { action: "goto", url });
-      }
-      await LD.call("gh_browser_open", { url });
+      await GHApi.call("gh_browser_open", { url });
     });
 
     $("#ov-open-web", root)?.addEventListener("click", () => {
-      LD.call("gh_browser_open", { url: S.status.username ? `https://github.com/${S.status.username}` : "https://github.com" });
+      GHApi.call("gh_browser_open", { url: S.status.username ? `https://github.com/${S.status.username}` : "https://github.com" });
     });
 
     // 2. Account Switcher Dropdown (in header)
@@ -1195,19 +1246,21 @@ const GitHub = (() => {
 
     // 5. Publish Site from Overview
     $("#ov-publish-site", root)?.addEventListener("click", () => {
-      S.tab = "sites";
-      render();
-      loadSitesGitStatus();
+      goTab("sites");
     });
 
     // 6. Refresh & Disconnect
     $("#gh-refresh-btn", root)?.addEventListener("click", async () => {
+      GHApi.clear();
+      const X = window.GitHubExplorer;
       await refreshStatus();
-      await loadRepos();
-      if (S.tab === "pulls") await loadPulls();
-      else if (S.tab === "issues") await loadIssues();
-      else if (S.tab === "actions") await loadActions();
-      else if (S.tab === "sites") await loadSitesGitStatus();
+      render();
+      await Promise.all([
+        loadRepos(),
+        loadUnreadBadge(),
+        S.tab === "repos" && X?.state?.activeRepo && X.state.retry ? X.state.retry() : loadTab(),
+      ]);
+      await refreshStatus(); // now knows the remaining API quota
       render();
       toast("info", "GitHub Data Refreshed");
     });
@@ -1220,10 +1273,14 @@ const GitHub = (() => {
         danger: true,
       });
       if (!ok) return;
-      await LD.call("gh_disconnect");
-      S.status = { configured: false };
+      await GHApi.call("gh_disconnect");
+      window.GitHubExplorer?.reset?.();
       S.repos = [];
+      S.reposLoaded = false;
+      S.selectedRepo = "";
+      await refreshStatus(); // another saved account may take over
       render();
+      if (S.status.configured) loadRepos();
       toast("info", "GitHub Account Disconnected");
     });
 
@@ -1243,7 +1300,6 @@ const GitHub = (() => {
     $("#repos-search-input", root)?.addEventListener("input", (e) => {
       S.reposSearch = e.target.value;
       render();
-      $("#repos-search-input", view())?.focus();
     });
 
     // 8. Repos Card Actions
@@ -1253,19 +1309,15 @@ const GitHub = (() => {
 
     $$(".btn-view-pulls", root).forEach((btn) => {
       btn.addEventListener("click", () => {
-        S.selectedRepo = btn.dataset.repo;
-        S.tab = "pulls";
-        render();
-        loadPulls();
+        selectRepo(btn.dataset.repo);
+        goTab("pulls");
       });
     });
 
     $$(".btn-view-issues", root).forEach((btn) => {
       btn.addEventListener("click", () => {
-        S.selectedRepo = btn.dataset.repo;
-        S.tab = "issues";
-        render();
-        loadIssues();
+        selectRepo(btn.dataset.repo);
+        goTab("issues");
       });
     });
 
@@ -1275,7 +1327,7 @@ const GitHub = (() => {
 
     // 9. Pulls Controls
     $("#pulls-repo-select", root)?.addEventListener("change", (e) => {
-      S.selectedRepo = e.target.value;
+      selectRepo(e.target.value);
       loadPulls();
     });
 
@@ -1297,15 +1349,15 @@ const GitHub = (() => {
       btn.addEventListener("click", async () => {
         if (!confirm(`Are you sure you want to close PR #${btn.dataset.pr}?`)) return;
         const [owner, name] = btn.dataset.repo.split("/");
-        await LD.call("gh_close_pull", { owner, repo: name, pull_number: parseInt(btn.dataset.pr, 10) });
-        toast("success", "Pull Request Closed", `#${btn.dataset.pr}`);
+        const res = await GHApi.call("gh_close_pull", { owner, repo: name, pull_number: parseInt(btn.dataset.pr, 10) });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Pull Request Closed" : t("error", "Error"), res?.ok ? `#${btn.dataset.pr}` : res?.error || "");
         loadPulls();
       });
     });
 
     // 10. Issues Controls
     $("#issues-repo-select", root)?.addEventListener("change", (e) => {
-      S.selectedRepo = e.target.value;
+      selectRepo(e.target.value);
       loadIssues();
     });
 
@@ -1323,8 +1375,8 @@ const GitHub = (() => {
       btn.addEventListener("click", async () => {
         if (!confirm(`Close issue #${btn.dataset.issue}?`)) return;
         const [owner, name] = btn.dataset.repo.split("/");
-        await LD.call("gh_close_issue", { owner, repo: name, issue_number: parseInt(btn.dataset.issue, 10), state: "closed" });
-        toast("success", "Issue Closed", `#${btn.dataset.issue}`);
+        const res = await GHApi.call("gh_close_issue", { owner, repo: name, issue_number: parseInt(btn.dataset.issue, 10), state: "closed" });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Issue Closed" : t("error", "Error"), res?.ok ? `#${btn.dataset.issue}` : res?.error || "");
         loadIssues();
       });
     });
@@ -1332,15 +1384,15 @@ const GitHub = (() => {
     $$(".btn-reopen-issue", root).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const [owner, name] = btn.dataset.repo.split("/");
-        await LD.call("gh_close_issue", { owner, repo: name, issue_number: parseInt(btn.dataset.issue, 10), state: "open" });
-        toast("success", "Issue Reopened", `#${btn.dataset.issue}`);
+        const res = await GHApi.call("gh_close_issue", { owner, repo: name, issue_number: parseInt(btn.dataset.issue, 10), state: "open" });
+        toast(res?.ok ? "success" : "error", res?.ok ? "Issue Reopened" : t("error", "Error"), res?.ok ? `#${btn.dataset.issue}` : res?.error || "");
         loadIssues();
       });
     });
 
     // 11. Actions Controls
     $("#actions-repo-select", root)?.addEventListener("change", (e) => {
-      S.selectedRepo = e.target.value;
+      selectRepo(e.target.value);
       loadActions();
     });
 
@@ -1358,6 +1410,7 @@ const GitHub = (() => {
     });
 
     // 13. Retry Buttons
+    $("#repos-more-btn", root)?.addEventListener("click", () => loadRepos({ more: true }));
     $("#repos-retry-btn", root)?.addEventListener("click", () => loadRepos());
     $("#pulls-retry-btn", root)?.addEventListener("click", () => loadPulls());
     $("#issues-retry-btn", root)?.addEventListener("click", () => loadIssues());
@@ -1370,7 +1423,7 @@ const GitHub = (() => {
         e.preventDefault();
         const repoFull = btn.dataset.repo;
         if (!repoFull) return;
-        S.selectedRepo = repoFull;
+        selectRepo(repoFull);
         S.tab = "repos";
         window.GitHubExplorer?.openRepo?.(repoFull, "code");
       });
@@ -1381,7 +1434,7 @@ const GitHub = (() => {
         e.preventDefault();
         const repoFull = btn.dataset.repo;
         if (!repoFull) return;
-        S.selectedRepo = repoFull;
+        selectRepo(repoFull);
         S.tab = "repos";
         window.GitHubExplorer?.openRepo?.(repoFull, "cicd");
       });
@@ -1422,7 +1475,7 @@ const GitHub = (() => {
       openMergePRModal: openMergePRModal,
       switchToRepoWorkspace: (repoFull, customFn) => {
         if (!repoFull) return;
-        S.selectedRepo = repoFull;
+        selectRepo(repoFull);
         S.tab = "repos";
         if (typeof customFn === "function") {
           customFn();
@@ -1480,7 +1533,7 @@ const GitHub = (() => {
         }
 
         try {
-          const verify = await LD.call("gh_verify_token", { token });
+          const verify = await GHApi.call("gh_verify_token", { token });
           if (!verify.valid) {
             alert(verify.error || "Token verification failed. Please check token permissions.");
             if (submitBtn) {
@@ -1490,7 +1543,7 @@ const GitHub = (() => {
             return;
           }
 
-          await LD.call("gh_save_credentials", {
+          await GHApi.call("gh_save_credentials", {
             token,
             username: verify.username || "",
             account_name: label || verify.name || verify.username,
@@ -1585,7 +1638,7 @@ const GitHub = (() => {
         btn.addEventListener("click", async () => {
           const id = btn.dataset.id;
           if (!confirm("Are you sure you want to remove this GitHub account from the tool?")) return;
-          const res = await LD.call("gh_remove_account", { account_id: id });
+          const res = await GHApi.call("gh_remove_account", { account_id: id });
           if (res.ok) {
             closeModal();
             await refreshStatus();
@@ -1602,13 +1655,13 @@ const GitHub = (() => {
         const label = $("#modal-add-acc-label", mRoot)?.value.trim();
         if (!token) return;
 
-        const verify = await LD.call("gh_verify_token", { token });
+        const verify = await GHApi.call("gh_verify_token", { token });
         if (!verify.valid) {
           alert(verify.error || "Token verification failed");
           return;
         }
 
-        await LD.call("gh_save_credentials", {
+        await GHApi.call("gh_save_credentials", {
           token,
           username: verify.username || "",
           account_name: label || verify.name || verify.username,
@@ -1689,7 +1742,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_create_repo", {
+          const res = await GHApi.call("gh_create_repo", {
             name,
             description: desc,
             private: isPrivate,
@@ -1757,7 +1810,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_clone_repo", {
+          const res = await GHApi.call("gh_clone_repo", {
             repo_full_name: repoFullName,
             target_dir: siteName,
           });
@@ -1827,7 +1880,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_delete_repo", { full_name: repoFullName });
+          const res = await GHApi.call("gh_delete_repo", { full_name: repoFullName });
           if (res && res.ok) {
             closeModal();
             await loadRepos();
@@ -1904,7 +1957,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_create_pull", {
+          const res = await GHApi.call("gh_create_pull", {
             owner,
             repo: name,
             title: prTitle,
@@ -1994,7 +2047,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_merge_pull", {
+          const res = await GHApi.call("gh_merge_pull", {
             owner,
             repo: name,
             pull_number: parseInt(prNumber, 10),
@@ -2073,7 +2126,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_create_issue", {
+          const res = await GHApi.call("gh_create_issue", {
             owner,
             repo: name,
             title: iTitle,
@@ -2146,7 +2199,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_trigger_workflow", {
+          const res = await GHApi.call("gh_trigger_workflow", {
             owner,
             repo: name,
             workflow_id: wfId,
@@ -2236,7 +2289,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_publish_site", {
+          const res = await GHApi.call("gh_publish_site", {
             site: siteName,
             repo_name: rName,
             private: isPriv,
@@ -2309,7 +2362,7 @@ const GitHub = (() => {
         }
 
         try {
-          const res = await LD.call("gh_link_site", {
+          const res = await GHApi.call("gh_link_site", {
             site: siteName,
             repo_full_name: targetRepo,
           });

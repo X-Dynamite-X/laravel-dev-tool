@@ -6,9 +6,8 @@
 ───────────────────────────────────────────────────────────────────────────── */
 
 const Productivity = (() => {
-  function init() {
-    setupCommandPaletteTrigger();
-  }
+  // Ctrl+K itself belongs to app.js (openCommandPalette); two handlers would open two palettes.
+  function init() {}
 
   // ── 1. Command Palette (Ctrl+K) ───────────────────────────────────────────
 
@@ -16,16 +15,6 @@ const Productivity = (() => {
   let activeIndex = 0;
   let filteredCommands = [];
   const siteArtisanCommands = new Map();
-
-  function setupCommandPaletteTrigger() {
-    document.addEventListener("keydown", (e) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      if (ctrl && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        toggleCommandPalette();
-      }
-    });
-  }
 
   function toggleCommandPalette() {
     if (paletteOpen) {
@@ -634,3 +623,5 @@ const Productivity = (() => {
     openMakeModal,
   };
 })();
+
+window.Productivity = Productivity;

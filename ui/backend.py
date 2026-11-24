@@ -3,6 +3,7 @@ web view on macOS/Windows) only carries messages: see shell_gtk.py and
 shell_webview.py. Every api_* method here is callable from app.js.
 """
 
+import base64
 import datetime
 import json
 import os
@@ -107,8 +108,11 @@ DUMPS_FORMAT = "tcp://127.0.0.1:9912"  # dumps.DUMPS_PORT
 
 # Called on the UI thread: they start tasks or touch UI state.
 MAIN_THREAD = ("run", "cancel", "save")
+# Run in the network pool (see Backend.net_workers).
+NETWORK_PREFIXES = ("gh_", "cf_")
 # Answer later, after a native file dialog: api_x(params, done).
-DIALOGS = ("pick_folder", "pick_file", "server_download", "server_upload", "db_export", "db_import", "db_pick_sqlite")
+DIALOGS = ("pick_folder", "pick_file", "server_download", "server_upload", "db_export", "db_import", "db_pick_sqlite",
+           "site_preview_capture")
 
 
 class Backend:
@@ -126,6 +130,9 @@ class Backend:
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.api_client = api_client.ApiClientStore(CONFIG_DIR / "api_client")
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
+        # GitHub and Cloudflare calls wait on the network (and clones take minutes): in their
+        # own pool a slow connection can't block the rest of the app.
+        self.net_workers = ThreadPoolExecutor(max_workers=10, thread_name_prefix="ld-net")
         self._auto_cache = (0.0, [])
         self._watcher_stop = threading.Event()
         self._last_log_errors = {}
@@ -304,7 +311,8 @@ class Backend:
                 payload = fail(exc)
             self.shell.post(reply, payload)
 
-        self.workers.submit(work)
+        pool = self.net_workers if method.startswith(NETWORK_PREFIXES) else self.workers
+        pool.submit(work)
 
     def start_action(self, action, params):
         if action.startswith("remote-") or action.startswith("forge-"):
@@ -346,10 +354,13 @@ class Backend:
         for site in sites.list_sites():  # dev servers belong to the app's session
             if site.get("running"):
                 PROCESSES.stop(site["name"], site["path"])
+        import vite_watcher
+        vite_watcher.stop_all()
         self.db.close_all()
         if not self.remote.mux:
             self.remote.disconnect_all()
         self.workers.shutdown(wait=False, cancel_futures=True)
+        self.net_workers.shutdown(wait=False, cancel_futures=True)
 
     # ── app ─────────────────────────────────────────────────
     def api_init(self, _p):
@@ -1083,6 +1094,16 @@ class Backend:
         if target == "browser":
             if not site.get("url"):
                 raise ValueError("Start the site first — it gets its address when it runs.")
+            if site["name"] in (self.prefs.get("auto_dev_sites") or []):
+                # Wait for Vite, so the first page doesn't load with missing assets.
+                import vite_watcher
+                if vite_watcher.has_dev_server(path):
+                    res = vite_watcher.ensure_vite_running(path, wait=True, timeout=25)
+                    osutil.open_path(site["url"])
+                    if not res.get("ok") or not res.get("ready"):
+                        raise ValueError(res.get("error") or "The site was opened, but its dev server is not ready yet. "
+                                                             "See the Vite & Assets tab.")
+                    return True
             return osutil.open_path(site["url"])
         if target == "folder":
             return osutil.open_path(path)
@@ -1098,6 +1119,36 @@ class Backend:
     def api_cancel(self, p):
         self.runner.cancel(p.get("id"))
         return True
+
+    # ── site previews ───────────────────────────────────────
+    @staticmethod
+    def _preview_path(name):
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "laravel-dev" / "previews"
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return base / f"{name}.png"
+
+    def api_site_previews(self, _p):
+        """Saved previews as {site: data URI}; supported says whether this window can take new ones."""
+        out = {}
+        for site in sites.list_sites():
+            path = self._preview_path(site["name"])
+            if path.is_file():
+                out[site["name"]] = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+        return {"supported": hasattr(self.shell, "capture_page"), "previews": out}
+
+    def api_site_preview_capture(self, p, done):
+        site = sites.find_site(str(p.get("name") or ""))
+        if not hasattr(self.shell, "capture_page"):
+            raise ValueError("Previews need the GTK window.")
+        path = self._preview_path(site["name"])
+
+        def finished(error):
+            if error or not path.is_file():
+                done({"ok": False, "error": error or "No picture was taken."})
+            else:
+                done({"ok": True, "image": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")})
+
+        self.shell.capture_page(site["url"], path, finished)
 
     def api_pick_folder(self, p, done):
         start = os.path.expanduser(p.get("current") or "")
@@ -2647,6 +2698,13 @@ cat "$KEY_FILE.pub"
         import vite_watcher
         return vite_watcher.ensure_vite_running(site_path, wait=wait, timeout=timeout)
 
+    def api_shortcuts(self, p):
+        import shortcuts
+        op = p.get("op") or "status"
+        if op not in ("status", "install", "remove"):
+            raise ValueError("Unknown operation")
+        return getattr(shortcuts, op)()
+
     def api_vite_touch(self, p):
         site_path = str(p.get("site_path") or "").strip()
         if not site_path:
@@ -3964,14 +4022,24 @@ cat "$KEY_FILE.pub"
             return {"ok": False, "error": "Owner, repo, and workflow_id are required"}
         return self.gh.trigger_workflow(owner, repo, workflow_id, ref=ref, inputs=inputs)
 
+    @staticmethod
+    def _gh_site_target(p):
+        """A site's real folder: sites may live anywhere, not only in ~/Sites."""
+        path = str(p.get("path") or "").strip()
+        if path and os.path.isabs(path) and os.path.isdir(path):
+            return path
+        name = str(p.get("site") or "").strip()
+        found = next((s for s in sites.list_sites() if s.get("name") == name), None) if name else None
+        return str(found["path"]) if found and found.get("path") else name
+
     def api_gh_site_git_status(self, p):
-        site = str(p.get("site") or "").strip()
+        site = self._gh_site_target(p)
         if not site:
             return {"ok": False, "error": "Site name or path is required"}
         return self.gh.get_site_git_status(site)
 
     def api_gh_publish_site(self, p):
-        site = str(p.get("site") or "").strip()
+        site = self._gh_site_target(p)
         repo_name = str(p.get("repo_name") or "").strip()
         private = bool(p.get("private", True))
         description = str(p.get("description") or "").strip()
@@ -3980,7 +4048,7 @@ cat "$KEY_FILE.pub"
         return self.gh.publish_site(site, repo_name=repo_name, private=private, description=description)
 
     def api_gh_link_site(self, p):
-        site = str(p.get("site") or "").strip()
+        site = self._gh_site_target(p)
         repo_full_name = str(p.get("repo_full_name") or "").strip()
         if not site or not repo_full_name:
             return {"ok": False, "error": "Site name and repo_full_name are required"}

@@ -182,6 +182,65 @@ MCP_TOOLS += [
      "inputSchema": {"type": "object", "properties": {**_P, "category": {"type": "string"}, "option": {"type": "string"}, "database_name": {"type": "string"}}, "required": ["project", "category", "option"]}},
 ]
 
+_SUDO_NOTE = (" Needs administrator rights: it never shows a password prompt. If no session is open, it returns an error "
+              "asking the user to do it in the Laravel Dev app.")
+
+MCP_TOOLS += [
+    {"name": "service_control",
+     "description": "Start, stop or restart a local service." + _SUDO_NOTE,
+     "inputSchema": {"type": "object", "properties": {
+         "service": {"type": "string", "description": "nginx, mysql, mariadb, postgresql, redis-server, supervisor, cron, mailpit, meilisearch, minio or phpX.Y-fpm"},
+         "action": {"type": "string", "enum": ["start", "stop", "restart"]}}, "required": ["service", "action"]}},
+    {"name": "site_secure",
+     "description": "Enable trusted local HTTPS for a site." + _SUDO_NOTE,
+     "inputSchema": {"type": "object", "properties": dict(_P), "required": ["project"]}},
+    {"name": "site_php_set",
+     "description": "Make a site use one of the installed PHP versions (see list_php_versions)." + _SUDO_NOTE,
+     "inputSchema": {"type": "object", "properties": {**_P, "version": {"type": "string", "description": "e.g. 8.4"}},
+                     "required": ["project", "version"]}},
+    {"name": "xdebug_on_demand",
+     "description": "Turn Xdebug on demand on or off for a PHP version, or read its status." + _SUDO_NOTE,
+     "inputSchema": {"type": "object", "properties": {"version": {"type": "string", "description": "e.g. 8.4"},
+                     "action": {"type": "string", "enum": ["enable", "disable", "status"]}}, "required": ["version", "action"]}},
+]
+
+CONTROLLABLE_SERVICE_RE = re.compile(
+    r"(nginx|mysql|mariadb|postgresql|redis-server|supervisor|cron|mailpit|meilisearch|minio|php[0-9]+\.[0-9]+-fpm)")
+
+
+def privileged_argv(name: str, args: dict) -> list[str]:
+    """The exact CLI command of a privileged tool. Every value is checked against a closed list:
+    a known service, a registered site, an installed PHP version."""
+    import sites
+    action = str(args.get("action") or "")
+
+    def php() -> str:
+        version = str(args.get("version") or "")
+        installed = sites.php_versions()
+        if version not in installed:
+            raise ValueError(f"PHP '{version}' is not installed. Installed: {', '.join(installed) or 'none'}")
+        return version
+
+    if name == "service_control":
+        service = str(args.get("service") or "")
+        if not CONTROLLABLE_SERVICE_RE.fullmatch(service):
+            raise ValueError(f"Unknown service '{service}'.")
+        if action not in ("start", "stop", "restart"):
+            raise ValueError("action must be start, stop or restart.")
+        return [sites.CLI, "service", action, service]
+    if name == "site_secure":
+        return [sites.CLI, "secure", _find_project(args.get("project", ""))["name"]]
+    if name == "site_php_set":
+        return [sites.CLI, "isolate", _find_project(args.get("project", ""))["name"], php()]
+    if name == "xdebug_on_demand":
+        if action not in ("enable", "disable", "status"):
+            raise ValueError("action must be enable, disable or status.")
+        return [sites.CLI, "php-debug-pool", php(), action]
+    raise ValueError(f"Unknown tool: {name}")
+
+
+PRIVILEGED_TOOLS = ("service_control", "site_secure", "site_php_set", "xdebug_on_demand")
+
 MCP_PROMPTS = [
     {"name": "debug_site",
      "description": "Debug a site using its runtime context: recent requests and queries, problems found by the profiler, logs and mails.",
@@ -507,6 +566,15 @@ def handle_tool_call(name: str, args: dict):
             database_name=args.get("database_name"),
         )
 
+    if name in PRIVILEGED_TOOLS:
+        # "status" of a pool that is off exits with 1: that is an answer, not a failure.
+        if name == "xdebug_on_demand" and args.get("action") == "status":
+            proc = subprocess.run(privileged_argv(name, args), capture_output=True, text=True, timeout=30,
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "LARAVEL_DEV_NONINTERACTIVE": "1"})
+            return {"ok": True, "output": (proc.stdout or proc.stderr).strip()}
+        res = run_privileged_cli(privileged_argv(name, args), timeout=120)
+        return {"ok": True, "output": res["stdout"].strip()}
+
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -650,7 +718,8 @@ def run_privileged_cli(argv: list[str], timeout: int = 30) -> dict:
     """Execute a CLI helper strictly non-interactively so MCP calls never hang on sudo prompts."""
     env = dict(os.environ)
     env["LARAVEL_DEV_NONINTERACTIVE"] = "1"
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    # stdin is the JSON-RPC stream: a child must never read from it.
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         if "elevated privileges" in err.lower() or "sudo password" in err.lower():

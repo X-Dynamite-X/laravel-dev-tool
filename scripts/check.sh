@@ -12,6 +12,9 @@ for f in ui/web/*.js; do
   node --check "$f"
 done
 
+echo "==> 2b. Looking for undefined names in the frontend..."
+node scripts/js_undefined.cjs
+
 echo "==> 3. Syntax-checking Bash core scripts..."
 bash -n bin/laravel-dev core/*.sh
 

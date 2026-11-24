@@ -1,4 +1,5 @@
 import subprocess
+import tempfile
 import unittest
 import sys
 from pathlib import Path
@@ -355,6 +356,23 @@ class TestBuildAction(unittest.TestCase):
         self.assertIn("laravel-dev-php8.3-fpm-debug", out)
         self.assertIn("invalid PHP version", out)
         self.assertIn("rc=1", out)
+
+    def test_migrated_vhosts_keep_their_php_version(self):
+        """Routing a site through the FPM map must not make it fall back to the default PHP."""
+        repo = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, ver in (("a", "8.5"), ("b", "7.4")):
+                Path(tmp, name).write_text(f"    fastcgi_pass unix:/run/php/php{ver}-fpm.sock;\n")
+            script = (
+                'set -euo pipefail; sudo_cmd(){ cat >/dev/null; "$@"; }; source core/NginxManager.sh; '
+                "list_registered_project_names(){ printf 'a\\nb\\n'; }; default_php_version(){ echo 8.4; }; "
+                f'get_nginx_config_path(){{ echo "{tmp}/$1"; }}; '
+                "nginx_route_sites_through_fpm_maps; detect_project_php_version a; detect_project_php_version b; "
+                f"sed -i '/php-socket/d' {tmp}/a; detect_project_php_version a"
+            )
+            out = subprocess.run(["bash", "-c", script], cwd=repo, capture_output=True, text=True, timeout=20)
+            self.assertEqual(out.stdout.split(), ["2", "8.5", "7.4", "8.5"], out.stderr)
+            self.assertIn("fastcgi_pass $laravel_dev_fpm_8_5;", Path(tmp, "a").read_text())
 
     def test_php_debug_pool_status_paths(self):
         with patch.object(sites.Path, "is_file", return_value=True), \

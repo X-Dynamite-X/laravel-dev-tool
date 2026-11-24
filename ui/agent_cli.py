@@ -1244,6 +1244,20 @@ def cmd_init(args, options):
         "node": req_node,
         "services": cfg.get("services") or {},
     }
+    # What the file asks for and the site doesn't use yet (services are started by --apply).
+    wanted = {k: v for k, v in (cfg.get("services") or {}).items() if v} if isinstance(cfg.get("services"), dict) else {}
+    diff = team_config.inspect_team_config(str(project_path), {
+        "php": site.get("php") or "", "node": site.get("node_version") or "", "services": dict.fromkeys(wanted, True),
+    })["differences"]
+    data["differences"] = diff
+    apply = options.get("apply") is True
+    as_json = options.get("json") is True
+    if apply and (diff or wanted):
+        import sites
+        proc = subprocess.run([sites.CLI, "team", "apply", site["name"]],
+                              stdout=subprocess.DEVNULL if as_json else None, stderr=subprocess.DEVNULL if as_json else None)
+        data["applied"] = proc.returncode == 0
+
     def render(d):
         print(f"Initialized project configuration: {d['file']}")
         print(f"Site: {d['site']}")
@@ -1251,8 +1265,12 @@ def cmd_init(args, options):
             print("Created .env from .env.example")
         if d.get("nvmrc_updated"):
             print(f"Pinned Node.js version in .nvmrc: {d['node']}")
-    emit(data, options.get("json") is True, render)
-    return 0
+        if not apply and d["differences"]:
+            for item in d["differences"]:
+                print(f"  {item['component']}: the file asks for {item['required']}, the site uses {item['current']}")
+            print("Apply it with: laravel-dev init --apply")
+    emit(data, as_json, render)
+    return 0 if data.get("applied", True) else 1
 
 
 def cmd_cloud(args: list[str], options: dict) -> int:
@@ -1312,7 +1330,7 @@ def cmd_cloud(args: list[str], options: dict) -> int:
 # ── dispatch ──────────────────────────────────────────────────────────────────
 
 COMMANDS = {
-    "init": (cmd_init, "[--fresh]  Initialize or update laravel-dev.yml based on .env"),
+    "init": (cmd_init, "[--fresh] [--apply]  Create laravel-dev.yml from .env, or with --apply use an existing one (PHP, Node, services)"),
     "status": (cmd_status, "Health check of the local environment"),
     "which": (cmd_which, "Determine the framework driver and public root serving this site"),
     "cloud": (cmd_cloud, "[status|deploy|link|login] Laravel Cloud CLI integration"),

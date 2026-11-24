@@ -373,7 +373,7 @@ _php_debug_sync_nginx() {
     backup="$(mktemp -d)"
     while IFS= read -r name; do
       conf="$(get_nginx_config_path "$name")"
-      [[ -n "$name" && -f "$conf" ]] && sudo_cmd cat "$conf" > "$backup/$name" 2>/dev/null || true
+      [[ -n "$name" && -f "$conf" ]] && sudo_cmd cat "$conf" </dev/null > "$backup/$name" 2>/dev/null || true
     done < <(list_registered_project_names 2>/dev/null)
     migrated="$(nginx_route_sites_through_fpm_maps)"
   fi

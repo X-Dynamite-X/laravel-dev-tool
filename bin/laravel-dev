@@ -162,6 +162,7 @@ Usage:
   laravel-dev php-debug-pool <version> [enable|disable|status]
   laravel-dev coverage <project> [command...]
   laravel-dev mcp
+  laravel-dev shortcuts [status|install|remove]
   laravel-dev list
   laravel-dev php-versions
   laravel-dev php-fpm-services
@@ -939,14 +940,14 @@ case "$COMMAND" in
     ;;
 
   init)
-    INIT_PROJECT="${ARG1:-}"
     INIT_ARGS=()
-    if [[ "$INIT_PROJECT" == "--fresh" ]]; then
-      INIT_PROJECT=""
-      INIT_ARGS+=(--fresh)
-    fi
-    [[ "${ARG2:-}" == "--fresh" ]] && INIT_ARGS+=(--fresh)
-    [[ -n "$INIT_PROJECT" ]] && INIT_ARGS+=("--site=$INIT_PROJECT")
+    shift || true
+    for init_arg in "$@"; do
+      case "$init_arg" in
+        -*) INIT_ARGS+=("$init_arg") ;;
+        *)  INIT_ARGS+=("--site=$init_arg") ;;
+      esac
+    done
     "$LD_PYTHON" "$BASE_DIR/ui/agent_cli.py" init "${INIT_ARGS[@]}"
     ;;
 
@@ -1488,10 +1489,10 @@ for s in site_list:
         service_instance_delete "${ARG2:-}" "${ARG3:-}"
         ;;
       clone)
-        service_instance_clone "${ARG2:-}" "${ARG3:-}" "${ARG4:-}" "${5:-}"
+        service_instance_clone "${ARG2:-}" "${ARG3:-}" "${ARG4:-}" "${6:-}"
         ;;
       *)
-        echo "Usage: laravel-dev instance <list|create|start|stop|delete|clone> <redis|mysql|postgresql> [name] [port]"
+        echo "Usage: laravel-dev instance <list|create|start|stop|delete|clone> <redis|mysql|postgresql> [name] [port] [version]"
         exit 1
         ;;
     esac
@@ -1514,6 +1515,11 @@ for s in site_list:
   tinkerwell)
     shift
     python3 -c "import sys, os, urllib.parse, subprocess; p = sys.argv[1] if len(sys.argv) > 1 else '.'; path = os.path.realpath(p); url = f'tinkerwell://?project={urllib.parse.quote(path)}'; print(f'Opening in Tinkerwell: {url}'); subprocess.run(['xdg-open', url])" "$@"
+    ;;
+
+  shortcuts)
+    shift
+    exec "$LD_PYTHON" "$BASE_DIR/ui/shortcuts.py" "$@"
     ;;
 
   app|dashboard)

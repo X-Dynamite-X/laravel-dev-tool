@@ -51,11 +51,11 @@
   طلبات بطيئة)، `insights:clear`.
 - يقرأ `~/.config/laravel-dev/perf/<site>.sqlite` مباشرة (لا يشغّل خادم UDP في عملية الـ CLI).
 
-### 1.7 [~] أدوات MCP جديدة
+### 1.7 [x] أدوات MCP جديدة
 - `site_info`, `site_env_get/set`, `db_connection`, `list_mail`, `wait_for_mail`, `mail_links`,
   `insights_list`, `insights_analyze`, `get_status`, `list_php_versions`، والمورد `site_information`، والبرومبت `debug_site`.
 - ✅ تمت: 11 أداة جديدة (المجموع 19) + المورد `laravel-dev://site/<name>` + البرومبت `debug_site`.
-- ⏳ متبقٍ: الأدوات التي تحتاج root (secure، isolate، تثبيت PHP، تشغيل خدمة). تحتاج طريقة لطلب كلمة المرور من خارج التطبيق (polkit أو تمريرها عبر التطبيق المفتوح)، لأن عملية MCP لا تملك طرفية.
+- ✅ أدوات root: `service_control` و`site_secure` و`site_php_set` و`xdebug_on_demand` (المجموع 25). لا تُظهر نافذة كلمة مرور: تعمل إن وُجدت جلسة صلاحيات، وإلا ترجع رسالة واضحة. القيم مقيّدة بقوائم مغلقة.
 
 ### 1.8 [x] قسم "Local development" في `AGENTS.md`/`CLAUDE.md`
 - زر "وكلاء AI" في الأزرار السريعة للموقع + الأمر `site:agents`. يكتب القسم بين علامتين في `AGENTS.md` (يُحدَّث ولا يتكرر)، ويضيف `@AGENTS.md` إلى `CLAUDE.md`.
@@ -94,13 +94,11 @@
 
 ## المرحلة 4: الخدمات — أولوية متوسطة
 
-- [~] 4.1 MongoDB و RustFS في `ServiceManager.sh` + `apply_service_to_site`.
-  - مراجعة 2026-11-12: كان التثبيت يطبع نجاحاً حتى لو فشل (`|| true`)؛ صار يفشل بوضوح. MongoDB ليس في مستودعات Debian/Kali (يحتاج مستودع MongoDB)، وأوامر تشغيل RustFS (`--port --data-dir`) تحتاج تحقق من توثيقه.
-- [ ] 4.2 نسخ متعددة لنفس الخدمة (MySQL 8.0/8.4، PostgreSQL 14–18) عبر مستودعات التوزيعة أو حاويات/ثنائيات مستقلة، و`services versions`.
-  - مراجعة: الموجود هو `services versions` يعرض المثبت فقط؛ لا يوجد تثبيت نسخ متعددة.
+- [~] 4.1 MongoDB و RustFS. مراجعة 2026-11-24: مستودع MongoDB الرسمي يُضاف تلقائياً (apt/dnf)؛ لم يُجرَّب تثبيت فعلي.
+- [x] 4.2 نسخ متعددة لنفس الخدمة: `instance create <type> <name> <port> <version>` يستخدم النسخة المثبتة، وإلا حاوية Docker/Podman (بمستخدمك وعلى 127.0.0.1 فقط). جُرّب: Redis 6.2 و7، PostgreSQL 16 (حاوية) و17 (محلي)، MySQL 8.4.
+  - أُصلح `instance clone`: كان يستقبل اسم النسخة مكان المنفذ فيفشل دائماً، وكان ينسخ البيانات قبل توقف الخادم (بدون systemd).
 - [x] 4.3 `instance clone` (نسخ مثيل مع بياناته).
-- [~] 4.4 إضافات PostgreSQL: pgvector و PostGIS (حزم `postgresql-XX-pgvector`, `postgis`).
-  - مراجعة: يثبّت الحزمة ويتحقق من وجود ملفات الإضافة الآن؛ لا ينفّذ `CREATE EXTENSION` لقاعدة الموقع.
+- [x] 4.4 إضافات PostgreSQL: pgvector و PostGIS، و`service-install pgvector <database>` ينفّذ `CREATE EXTENSION`.
 - [x] 4.5 زر "فتح في TablePlus/DBeaver" مع بيانات الدخول.
 
 ## المرحلة 5: Xdebug عند الطلب — أولوية متوسطة
@@ -124,25 +122,22 @@
   - مراجعة: أُصلح `park_dispatcher.php` (كان يعرض مصدر ملفات PHP مثل `wp-config.php` كنص، ولا يقرأ المجلدات تحت PHP-FPM لأنه يعتمد على HOME واسم مستخدم ثابت). المجلدات تُمرَّر الآن عبر `fastcgi_param`.
 - [x] 7.2 `proxy NAME URL` / `unproxy` / `proxies` لأي منفذ أو حاوية Docker (باستخدام `nginx-proxy-template.conf`).
 - [x] 7.3 `secured`: قائمة الشهادات وتاريخ انتهائها، وتنبيه/تجديد قبل انتهاء شهادة mkcert CA.
-- [ ] 7.4 مشاركة بكلمة مرور (basic auth في nginx للنفق) واختيار subdomain.
-  - مراجعة: غير منفّذ؛ كان `share` يعلن `--auth/--subdomain` ويتجاهلهما (أُزيلا من نص الاستخدام).
+- [x] 7.4 مشاركة بكلمة مرور (`share --auth user:pass` عبر `ui/tunnel_auth_proxy.py`) واختيار `--subdomain`.
 - [x] 7.5 مسار OAuth: صفحة توضح رابط callback عبر النفق العام.
 - [x] 7.6 `directory-listing on|off`.
 
 ## المرحلة 8: ملف إعداد المشروع — أولوية متوسطة
 
 - [x] 8.1 `laravel-dev.yml`: `aliases`، `secured`، نسخة/منفذ كل خدمة (`port: '${DB_PORT}'`)، `integrations.forge`.
-- [~] 8.2 `init` تفاعلي يقترح الخدمات من `.env` + `init --fresh`، ونسخ `.env.example` إن لم يوجد `.env`.
-  - مراجعة: كان `init` يمرّر `--fresh` دائماً فيكتب فوق الملف (أُصلح). لا يطبّق إعدادات ملف موجود (PHP/الخدمات) ولا ينسخ `.env.example`.
+- [x] 8.2 `init`: ينسخ `.env.example`، يعرض الفروق بين الملف والموقع، و`init --apply` يطبّقها (PHP، Node، الخدمات). `team apply` يفشل بوضوح إن لم تبدأ خدمة.
 
 ## المرحلة 9: واجهة التطبيقات — أولوية متوسطة
 
 - [x] 9.1 مفضلة + مجموعات قابلة للطي (محفوظة في prefs).
 - [x] 9.2 عرض شبكي/قائمة + ترتيب (الاسم، PHP، Node، المسار، التاريخ).
-- [ ] 9.3 صورة معاينة لكل موقع (لقطة WebKit عند الطلب، مخزنة مؤقتاً).
+- [x] 9.3 صورة معاينة لكل موقع في العرض الشبكي (لقطة WebKit عند الطلب، في `~/.cache/laravel-dev/previews`). نافذة GTK فقط.
 - [x] 9.4 تخصيص الأزرار السريعة وترتيبها.
-- [ ] 9.5 اختصارات نظام عامة (Tinker للمشروع النشط، طرفية، بريد، سجلات، تطبيق جديد) عبر Keybinder أو ملف `.desktop` actions.
-  - مراجعة: إجراءات `.desktop` كانت تستدعي أوامر غير موجودة (`laravel-dev tinker/terminal/logs/new`)؛ بقي إجراء البريد فقط. يحتاج التطبيق دعم فتح صفحة محددة من سطر الأوامر.
+- [x] 9.5 اختصارات نظام: `laravel-dev shortcuts install|remove|status` وبطاقة في الإعدادات (GNOME عبر gsettings، Xfce عبر xfconf). جُرّب Xfce؛ GNOME لم يُجرَّب على سطح مكتب فعلي.
 
 ## المرحلة 10: إنشاء التطبيقات و PHP/Node — أولوية متوسطة
 
@@ -159,18 +154,14 @@
 
 ## المرحلة 12: Laravel Cloud — أولوية منخفضة
 
-- [~] 12.1 تكامل مع `cloud` CLI: ربط الحساب، نشر بمراحل Prepare/Build/Release، عرض الرابط.
-  - مراجعة: كان يعرض نشراً ناجحاً مزيفاً بدون CLI ورسائل migrations مختلقة (أُصلح: يفشل بوضوح). `link` يكتب ملفاً محلياً ويخمّن الرابط ولا يتصل بـ Cloud.
+- [~] 12.1 تكامل `cloud` CLI: موجود (`cloud link`/deploy)؛ لم يُجرَّب بحساب فعلي.
 
 ## المرحلة 13: Studio في المتصفح — أولوية منخفضة (مشروع كبير)
 
-- [ ] 13.1 تشغيل خادم التطوير تلقائياً عند فتح الموقع (`composer run dev`/Vite) مع تأخير أول طلب حتى يجهز Vite، وإيقافه بعد خمول.
-  - مراجعة: `vite_ensure` موجود في backend لكن لا يستدعيه شيء (لا nginx ولا PHP ولا الواجهة).
-- [~] 13.2 تبويب Agent chat في شريط Studio يستدعي وكيلاً محلياً (opencode / Claude Code) مع diff للمراجعة.
-  - مراجعة: كان يصنع diff وهمياً لملف `StudioController.php` ويستدعي opencode بأمر خاطئ (أُصلحا). `claude -p` بدون صلاحيات لا يعدّل الملفات، والطلب ينتظر حتى 5 دقائق داخل استدعاء API.
-- [~] 13.3 إشعار عند انتهاء الوكيل، وإملاء صوتي محلي (whisper.cpp) — اختياري.
-- [ ] 13.4 تكامل Tinkerwell إن وُجد.
-  - مراجعة (13.3 و13.4): `studio_voice_transcribe` و`tinkerwell_open` موجودان في backend ولا تستدعيهما الواجهة.
+- [~] 13.1 تشغيل خادم التطوير تلقائياً عند فتح الموقع **من التطبيق** (خيار لكل موقع)، مع انتظار جاهزيته وإيقافه بعد خمول. لا يعمل عند فتح الرابط مباشرة من المتصفح.
+- [x] 13.2 Studio Agent: محادثات محفوظة، إذن قبل التعديل، وتراجع عن التعديلات.
+- [~] 13.3 إشعار عند انتهاء الوكيل موجود؛ الإملاء الصوتي (whisper.cpp) موجود ولم يُجرَّب.
+- [x] 13.4 زر Tinkerwell في تبويب Tinker.
 
 ---
 

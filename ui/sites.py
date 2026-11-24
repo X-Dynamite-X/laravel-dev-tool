@@ -81,6 +81,7 @@ DEFAULT_PREFS = {
     "site_view": "list",
     "site_sort": "name",
     "quick_actions": ["browser", "editor", "folder", "terminal"],
+    "auto_dev_sites": [],
 }
 
 PROCESSES = apps.AppProcesses(CONFIG_DIR / "runtime")
@@ -2145,8 +2146,11 @@ def build_action(action, p):
                 raise ValueError("Port must be a number.")
             if not 1024 <= srv_port <= 65535:
                 raise ValueError("Port must be between 1024 and 65535.")
+            version = str(p.get("version") or "").strip()
+            if version:
+                require(re.compile(r"^[0-9]+(\.[0-9]+)*$"), version, "version")
             return task(f"Create Service Instance {srv_type}:{srv_name}",
-                        [run_step([CLI, "instance", "create", srv_type, srv_name, str(srv_port)])])
+                        [run_step([CLI, "instance", "create", srv_type, srv_name, str(srv_port), *([version] if version else [])])])
         return task(f"{verb.capitalize()} Service Instance {srv_type}:{srv_name}",
                     [run_step([CLI, "instance", verb, srv_type, srv_name])])
 

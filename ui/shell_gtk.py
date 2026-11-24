@@ -20,7 +20,7 @@ try:
     gi.require_version("WebKit2", "4.1")
 except ValueError:
     gi.require_version("WebKit2", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, WebKit2  # noqa: E402
 
 try:
     gi.require_version("AyatanaAppIndicator3", "0.1")
@@ -591,6 +591,64 @@ class GtkShell(Gtk.Application):
 
     def get_cf_browser_status(self):
         return self._get_web_pane_status("cloudflare")
+
+    def capture_page(self, url, path, done, width=480, timeout=20):
+        """Load url in an invisible WebView and save a picture of it to path, then call done(error).
+
+        Nothing is kept: the view has its own throw-away session, apart from the app's."""
+        state = {"finished": False, "timer": 0}
+        ctx = WebKit2.WebContext.new_ephemeral()
+        # Local certificates may not be trusted yet; only the user's own sites are loaded here.
+        ctx.get_website_data_manager().set_tls_errors_policy(WebKit2.TLSErrorsPolicy.IGNORE)
+        view = WebKit2.WebView.new_with_context(ctx)
+        holder = Gtk.OffscreenWindow()
+        holder.set_default_size(1280, 800)
+        view.set_size_request(1280, 800)
+        holder.add(view)
+        holder.show_all()
+
+        def finish(error=""):
+            if state["finished"]:
+                return False
+            state["finished"] = True
+            if state["timer"]:
+                GLib.source_remove(state["timer"])
+                state["timer"] = 0
+            GLib.idle_add(holder.destroy)
+            done(error)
+            return False
+
+        def on_timeout():
+            state["timer"] = 0
+            return finish("The site did not load in time.")
+
+        def on_snapshot(_view, result):
+            try:
+                surface = view.get_snapshot_finish(result)
+                pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, surface.get_width(), surface.get_height())
+                height = max(1, round(pixbuf.get_height() * width / pixbuf.get_width()))
+                pixbuf.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR).savev(str(path), "png", [], [])
+            except Exception as exc:  # noqa: BLE001 — shown to the user
+                return finish(str(exc))
+            finish()
+
+        def shoot():
+            if not state["finished"]:
+                view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE, None, on_snapshot)
+            return False
+
+        def on_load(_view, event):
+            if event == WebKit2.LoadEvent.FINISHED:
+                GLib.timeout_add(700, shoot)  # let fonts and scripts draw
+
+        def on_failed(_view, _event, _uri, error):
+            finish(error.message)
+            return True
+
+        view.connect("load-changed", on_load)
+        view.connect("load-failed", on_failed)
+        state["timer"] = GLib.timeout_add_seconds(timeout, on_timeout)
+        view.load_uri(url)
 
     def on_close(self, *_):
         if self.indicator and self.backend.prefs.get("close_to_tray", True):

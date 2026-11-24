@@ -328,6 +328,7 @@ const LaravelDev = (() => {
   let logStats = { total: 0, errors: 0, warnings: 0, info: 0 }; // whole tail, not just the last increment
   let rawLogText = "";
   const openTraces = new Set();
+  const hiddenPatterns = new Set(); // "hide similar entries"
   let availableLogFiles = [];
 
   function mountLogs(container, site) {
@@ -341,7 +342,7 @@ const LaravelDev = (() => {
     selectedLogFile = "laravel.log";
     availableLogFiles = [];
     let aggFilter = "all";
-    const hiddenPatterns = new Set();
+    hiddenPatterns.clear();
     let activeCardIdx = -1;
 
     const isAppLog = logSource(site) === "app";
@@ -5206,9 +5207,9 @@ ${d.html || esc(d.raw || '')}
           formattedBody = JSON.stringify(JSON.parse(wh.body), null, 2);
         } catch {}
 
-        modal({
-          title: `Webhook: ${wh.method} ${wh.uri}`,
-          html: `
+        openModal(`
+          <div class="modal card" style="max-width:760px;padding:18px">
+            <div class="modal-header" style="padding:0 0 12px"><h2>${esc(`Webhook: ${wh.method} ${wh.uri}`)}</h2></div>
             <div style="display:flex;flex-direction:column;gap:14px;max-height:75vh;overflow-y:auto">
               <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--border)">
                 <div style="display:flex;align-items:center;gap:8px">
@@ -5249,8 +5250,7 @@ ${d.html || esc(d.raw || '')}
                 </div>
               </div>
             </div>
-          `,
-          onOpen: (modalEl) => {
+          </div>`, (modalEl) => {
             $("#modal-btn-copy-body", modalEl)?.addEventListener("click", () => {
               const ta = $("#modal-webhook-body", modalEl);
               navigator.clipboard.writeText(ta.value);
@@ -5291,7 +5291,6 @@ ${d.html || esc(d.raw || '')}
                 replayBtn.disabled = false;
               }
             });
-          }
         });
       } catch (err) {
         toast("error", "Failed to inspect webhook", err.message);
@@ -6133,6 +6132,10 @@ ${d.html || esc(d.raw || '')}
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
+            <label class="sm" style="display:inline-flex;align-items:center;gap:8px" title="${esc(t("auto_dev_hint", "When you open this site from the app, start its dev server first and wait until it is ready. It stops by itself after 15 minutes without use."))}">
+              <input type="checkbox" class="switch" id="vite-auto" ${(state.prefs?.auto_dev_sites || []).includes(site.name) ? "checked" : ""}>
+              <span>${esc(t("auto_dev", "Start when I open the site"))}</span>
+            </label>
             <button id="btn-vite-start" class="btn sm primary">${icon("play")} Start Watcher</button>
             <button id="btn-vite-ensure" class="btn sm" title="Ensure Vite is running and warm for HMR">${icon("zap")} Auto-Start</button>
             <button id="btn-vite-stop" class="btn sm danger" style="display:none">${icon("stop")} Stop Watcher</button>
@@ -6153,6 +6156,12 @@ ${d.html || esc(d.raw || '')}
       </div>
     `;
 
+    $("#vite-auto", container)?.addEventListener("change", (e) => {
+      const names = new Set(state.prefs.auto_dev_sites || []);
+      if (e.target.checked) names.add(site.name); else names.delete(site.name);
+      state.prefs.auto_dev_sites = [...names];
+      savePrefs();
+    });
     const statusBadge = $("#vite-status-badge", container);
     const portBadge = $("#vite-port-badge", container);
     const pidBadge = $("#vite-pid-badge", container);

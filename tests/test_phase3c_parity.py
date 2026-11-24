@@ -211,6 +211,15 @@ class TestPhase3CParity(unittest.TestCase):
         self.assertIn("APP_NAME=Clone", (clone_proj / ".env").read_text(encoding="utf-8"))
         self.assertEqual((clone_proj / ".nvmrc").read_text(encoding="utf-8").strip(), "22")
 
+        site = {"name": "cloned", "path": str(clone_proj), "php": "8.3"}
+        for rc in (0, 1):
+            with patch("ui.agent_cli.resolve_site", return_value=site), \
+                 patch("ui.agent_cli.subprocess.run", return_value=type("P", (), {"returncode": rc})()) as run:
+                self.assertEqual(cmd_init([], {"json": True}), 0)
+                run.assert_not_called()  # never applies without being asked
+                self.assertEqual(cmd_init([], {"json": True, "apply": True}), rc)
+                self.assertEqual(run.call_args.args[0][1:], ["team", "apply", "cloned"])
+
     def test_app_launch_args_and_desktop_actions(self):
         hidden, route = app_entry.parse_launch_args(["--hidden", "--page=github"])
         self.assertTrue(hidden)

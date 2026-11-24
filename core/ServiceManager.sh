@@ -1224,6 +1224,113 @@ _instance_find_pg_bindir() {
   return 1
 }
 
+# ── Versions ──
+# An instance may ask for a version (PostgreSQL 15, MySQL 8.0, MariaDB 10.11, Redis 7...).
+# When that version is installed on this machine it's used directly; otherwise the official
+# container image runs it, with Docker or Podman, as the current user and on 127.0.0.1 only.
+
+# "8.0" matches 8.0.43; "17" matches 17.2.
+_instance_version_matches() {
+  [[ "$2" == "$1" || "$2" == "$1".* ]]
+}
+
+_instance_native_version() {
+  local type="$1" out=""
+  case "$type" in
+    redis) out="$(redis-server --version 2>/dev/null | grep -oE 'v=[0-9.]+' | cut -d= -f2)" ;;
+    mysql)
+      local mysqld
+      mysqld="$(_instance_find_mysqld)" || return 1
+      out="$("$mysqld" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)" ;;
+  esac
+  [[ -n "$out" ]] && echo "$out"
+}
+
+# Can this machine run the version without a container?
+_instance_has_native() {
+  local type="$1" version="$2" native
+  if [[ "$type" == "postgresql" ]]; then
+    _instance_find_pg_bindir "$version" >/dev/null
+    return
+  fi
+  [[ -z "$version" ]] && return 0
+  native="$(_instance_native_version "$type")" || return 1
+  _instance_version_matches "$version" "$native"
+}
+
+_instance_image() {
+  local type="$1" version="$2"
+  case "$type" in
+    redis) echo "docker.io/library/redis:${version}" ;;
+    postgresql) echo "docker.io/library/postgres:${version}" ;;
+    # MariaDB has been on 10.x and later since 2012; MySQL is 5.x, 8.x and 9.x.
+    mysql) if (( ${version%%.*} >= 10 )); then echo "docker.io/library/mariadb:${version}"; else echo "docker.io/library/mysql:${version}"; fi ;;
+  esac
+}
+
+_instance_container_engine() {
+  local c
+  for c in podman docker; do
+    if command -v "$c" >/dev/null 2>&1 && timeout 10 "$c" info >/dev/null 2>&1; then
+      echo "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_instance_container_name() { echo "laravel-dev-$1-$2"; }
+
+# The run script stays in the foreground, so systemd (or the pid file) controls the container.
+_instance_write_container_run() {
+  local type="$1" name="$2" port="$3" data_dir="$4" engine="$5" image="$6"
+  local cname inner target
+  cname="$(_instance_container_name "$type" "$name")"
+  local -a opts=()
+  case "$type" in
+    redis) inner=6379; target=/data ;;
+    postgresql)
+      inner=5432
+      # Outside /var/lib/postgresql: PostgreSQL 18 images refuse a mount on its data folder.
+      target=/laravel-dev
+      opts+=(-e POSTGRES_HOST_AUTH_METHOD=trust -e PGDATA=/laravel-dev/pgdata) ;;
+    mysql) inner=3306; target=/var/lib/mysql; opts+=(-e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1) ;;
+  esac
+  # Files in the data folder must belong to the user, not to root.
+  if [[ "$engine" == "podman" ]]; then
+    opts+=(--userns=keep-id)
+  fi
+  opts+=(--user "$(id -u):$(id -g)")
+  mkdir -p "$data_dir/data"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '%q rm -f %q >/dev/null 2>&1 || true\n' "$engine" "$cname"
+    printf 'exec %q run --rm --name %q -p %q -v %q' "$engine" "$cname" "127.0.0.1:${port}:${inner}" "$data_dir/data:$target"
+    printf ' %q' "${opts[@]}"
+    printf ' %q\n' "$image"
+  } > "$data_dir/run.sh"
+  chmod 700 "$data_dir/run.sh"
+}
+
+# Docker opens the port before the server inside is ready, so ask the server itself.
+_instance_wait_container() {
+  local type="$1" name="$2" engine="$3" cname i
+  cname="$(_instance_container_name "$type" "$name")"
+  for i in $(seq 1 120); do
+    case "$type" in
+      redis) "$engine" exec "$cname" redis-cli ping >/dev/null 2>&1 && return 0 ;;
+      postgresql) "$engine" exec "$cname" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && return 0 ;;
+      mysql) "$engine" exec "$cname" sh -c 'if command -v mariadb-admin >/dev/null; then A=mariadb-admin; else A=mysqladmin; fi; $A ping -h 127.0.0.1 -u root --silent' >/dev/null 2>&1 && return 0 ;;
+    esac
+    sleep 0.5
+  done
+  return 1
+}
+
+_instance_conf_get() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$1" "$2" 2>/dev/null || true
+}
+
 _instance_wait_port() {
   local port="$1" i
   for i in $(seq 1 30); do
@@ -1300,6 +1407,26 @@ service_instance_create() {
     return 1
   fi
 
+  # Decide how to run it, and download the image, before anything is created.
+  local engine="" image=""
+  if ! _instance_has_native "$type" "$version"; then
+    if [[ -z "$version" ]]; then
+      echo "Error: ${type} is not installed. Install it (laravel-dev service-install ${type}) or ask for a version to run it in a container." >&2
+      return 1
+    fi
+    if ! engine="$(_instance_container_engine)"; then
+      echo "Error: ${type} ${version} is not installed here, and no working Docker or Podman was found to run it in a container." >&2
+      echo "Start Docker (sudo systemctl start docker) and make sure you may use it, or install Podman." >&2
+      return 1
+    fi
+    image="$(_instance_image "$type" "$version")"
+    echo "${type} ${version} is not installed here; using the container image ${image} with ${engine}."
+    if ! "$engine" image inspect "$image" >/dev/null 2>&1 && ! "$engine" pull "$image"; then
+      echo "Error: could not download ${image}. Check the version and your connection." >&2
+      return 1
+    fi
+  fi
+
   mkdir -p "$data_dir"
   chmod 700 "$data_dir"
   local run_script="$data_dir/run.sh"
@@ -1311,7 +1438,9 @@ service_instance_create() {
   chmod 700 "$sock_dir"
 
   echo "Creating ${type} instance '${name}' on 127.0.0.1:${port}..."
-  case "$type" in
+  if [[ -n "$engine" ]]; then
+    _instance_write_container_run "$type" "$name" "$port" "$data_dir" "$engine" "$image"
+  else case "$type" in
     redis)
       command -v redis-server >/dev/null 2>&1 || { echo "Error: redis-server is not installed (laravel-dev service-install redis)." >&2; return 1; }
       cat > "$data_dir/redis.conf" <<EOF
@@ -1358,7 +1487,7 @@ EOF
       printf '#!/usr/bin/env bash\nexec %q -D %q -p %q -k %q -c listen_addresses=127.0.0.1\n' \
         "$pgbin/postgres" "$data_dir/data" "$port" "$sock_dir" > "$run_script"
       ;;
-  esac
+  esac; fi
   chmod 700 "$run_script"
 
   local manager="process" unit=""
@@ -1384,9 +1513,9 @@ EOF
     systemctl --user enable "$unit" >/dev/null 2>&1 || true
   fi
 
-  python3 - "$conf_file" "$name" "$type" "$port" "$data_dir" "$manager" "$unit" "$version" <<'PY'
+  python3 - "$conf_file" "$name" "$type" "$port" "$data_dir" "$manager" "$unit" "$version" "$engine" "$image" <<'PY'
 import json, sys
-f, name, typ, port, data_dir, manager, unit, version = sys.argv[1:9]
+f, name, typ, port, data_dir, manager, unit, version, engine, image = sys.argv[1:11]
 users = {"redis": "", "mysql": "root", "postgresql": "postgres"}
 with open(f, "w") as fp:
     payload = {"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
@@ -1394,6 +1523,8 @@ with open(f, "w") as fp:
                "manager": manager, "unit": unit}
     if version:
         payload["version"] = version
+    if engine:
+        payload.update(engine=engine, image=image)
     json.dump(payload, fp, indent=2)
 PY
 
@@ -1425,12 +1556,21 @@ service_instance_control() {
       echo $! > "$data_dir/instance.pid"
     fi
   elif [[ -f "$data_dir/instance.pid" ]]; then
-    kill "$(cat "$data_dir/instance.pid")" 2>/dev/null || true
+    local pid i
+    pid="$(cat "$data_dir/instance.pid")"
+    kill "$pid" 2>/dev/null || true
+    # Wait until it has really stopped: its files are copied (clone) or deleted next.
+    for i in $(seq 1 60); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
     rm -f -- "${data_dir:?}/instance.pid"
   fi
 
   if [[ "$action" == "start" ]]; then
-    if ! _instance_wait_port "$port"; then
+    local engine
+    engine="$(_instance_conf_get "$conf_file" engine)"
+    if { [[ -n "$engine" ]] && ! _instance_wait_container "$type" "$name" "$engine"; } || ! _instance_wait_port "$port"; then
       echo "Error: instance '$id' did not start listening on port $port. Logs: $data_dir" >&2
       return 1
     fi
@@ -1451,6 +1591,11 @@ service_instance_delete() {
 
   if [[ -f "$conf_file" ]]; then
     service_instance_control stop "$type" "$name" >/dev/null 2>&1 || true
+    local engine
+    engine="$(_instance_conf_get "$conf_file" engine)"
+    if [[ -n "$engine" ]]; then
+      "$engine" rm -f "$(_instance_container_name "$type" "$name")" >/dev/null 2>&1 || true
+    fi
   fi
   if [[ -f "$INSTANCE_UNIT_DIR/$unit" ]]; then
     systemctl --user disable "$unit" >/dev/null 2>&1 || true
@@ -1513,17 +1658,30 @@ service_instance_clone() {
   fi
 
   mkdir -p "$INSTANCE_DATA_ROOT"
-  cp -a "$src_data" "$tgt_data"
-  chmod 700 "$tgt_data"
+  local copied=1
+  cp -a "$src_data" "$tgt_data" || copied=0
 
   if [[ "$was_running" -eq 1 ]]; then
     service_instance_control start "$type" "$source_name" >/dev/null 2>&1 || true
   fi
+  if [[ "$copied" -eq 0 ]]; then
+    rm -rf -- "${INSTANCE_DATA_ROOT:?}/${tgt_id:?}"
+    echo "Error: could not copy the data of '$src_id'." >&2
+    return 1
+  fi
+  chmod 700 "$tgt_data"
+  rm -f -- "$tgt_data/instance.pid" "$tgt_data/instance.log"
 
   local sock_dir="${XDG_RUNTIME_DIR:-/tmp}/laravel-dev-instances"
   local run_script="$tgt_data/run.sh"
+  local engine image version
+  engine="$(_instance_conf_get "$src_conf" engine)"
+  image="$(_instance_conf_get "$src_conf" image)"
+  version="$(_instance_conf_get "$src_conf" version)"
 
-  case "$type" in
+  if [[ -n "$engine" ]]; then
+    _instance_write_container_run "$type" "$target_name" "$port" "$tgt_data" "$engine" "$image"
+  else case "$type" in
     redis)
       sed -i "s|^port .*|port $port|" "$tgt_data/redis.conf"
       sed -i "s|^dir .*|dir $tgt_data|" "$tgt_data/redis.conf"
@@ -1540,7 +1698,7 @@ service_instance_clone() {
       sed -i "s|-p [0-9]*|-p $port|g" "$run_script"
       sed -i "s|-D [^ ]*|-D $tgt_data/data|g" "$run_script"
       ;;
-  esac
+  esac; fi
   chmod 700 "$run_script"
 
   local manager="process" unit=""
@@ -1566,14 +1724,19 @@ EOF
     systemctl --user enable "$unit" >/dev/null 2>&1 || true
   fi
 
-  python3 - "$tgt_conf" "$target_name" "$type" "$port" "$tgt_data" "$manager" "$unit" <<'PY'
+  python3 - "$tgt_conf" "$target_name" "$type" "$port" "$tgt_data" "$manager" "$unit" "$version" "$engine" "$image" <<'PY'
 import json, sys
-f, name, typ, port, data_dir, manager, unit = sys.argv[1:8]
+f, name, typ, port, data_dir, manager, unit, version, engine, image = sys.argv[1:11]
 users = {"redis": "", "mysql": "root", "postgresql": "postgres"}
+payload = {"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
+           "username": users[typ], "password": "", "data_dir": data_dir,
+           "manager": manager, "unit": unit}
+if version:
+    payload["version"] = version
+if engine:
+    payload.update(engine=engine, image=image)
 with open(f, "w") as fp:
-    json.dump({"name": name, "type": typ, "port": int(port), "host": "127.0.0.1",
-               "username": users[typ], "password": "", "data_dir": data_dir,
-               "manager": manager, "unit": unit}, fp, indent=2)
+    json.dump(payload, fp, indent=2)
 PY
 
   service_instance_control start "$type" "$target_name" || return 1

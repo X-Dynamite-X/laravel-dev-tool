@@ -111,20 +111,24 @@ print(json.dumps({
   fi
 
   if [[ -n "$req_services" ]]; then
-    local srv
+    local srv failed=()
     for srv in $req_services; do
       echo "-> Ensuring service '$srv' is running..."
       case "$srv" in
-        mysql|mariadb) control_service "start" "mysql" 2>/dev/null || control_service "start" "mariadb" 2>/dev/null || true ;;
-        postgresql|pgsql|postgres) control_service "start" "postgresql" 2>/dev/null || true ;;
-        redis) control_service "start" "redis-server" 2>/dev/null || control_service "start" "redis" 2>/dev/null || true ;;
-        mail|mailpit) control_service "start" "mailpit" 2>/dev/null || true ;;
-        meilisearch) control_service "start" "meilisearch" 2>/dev/null || true ;;
-        minio) control_service "start" "minio" 2>/dev/null || true ;;
-        mongodb|mongod) control_service "start" "mongod" 2>/dev/null || control_service "start" "mongodb" 2>/dev/null || true ;;
-        rustfs) control_service "start" "rustfs" 2>/dev/null || true ;;
+        mysql|mariadb) control_service "start" "mysql" 2>/dev/null || control_service "start" "mariadb" 2>/dev/null || failed+=("$srv") ;;
+        postgresql|pgsql|postgres) control_service "start" "postgresql" 2>/dev/null || failed+=("$srv") ;;
+        redis) control_service "start" "redis-server" 2>/dev/null || control_service "start" "redis" 2>/dev/null || failed+=("$srv") ;;
+        mail|mailpit) control_service "start" "mailpit" 2>/dev/null || failed+=("$srv") ;;
+        meilisearch) control_service "start" "meilisearch" 2>/dev/null || failed+=("$srv") ;;
+        minio) control_service "start" "minio" 2>/dev/null || failed+=("$srv") ;;
+        mongodb|mongod) control_service "start" "mongod" 2>/dev/null || control_service "start" "mongodb" 2>/dev/null || failed+=("$srv") ;;
+        rustfs) control_service "start" "rustfs" 2>/dev/null || failed+=("$srv") ;;
       esac
     done
+    if [[ ${#failed[@]} -gt 0 ]]; then
+      echo "Error: these services could not be started: ${failed[*]}. Install them with: laravel-dev service-install <name>" >&2
+      return 1
+    fi
   fi
 
   echo "Team configuration applied successfully."

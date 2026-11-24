@@ -40,6 +40,22 @@ const ICONS = {
   loader: '<path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
   cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 1 1 0 9z"/>',
+  arrow_left: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
+  tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z"/><path d="M7 7h.01"/>',
+  star: '<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3"/>',
+  "layout-grid": '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+  spinner: '<path d="M21 12a9 9 0 1 1-6.2-8.6"/>',
+  unlock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+  box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+  chart: '<path d="M3 3v18h18"/><path d="M8 17v-5M13 17V8M18 17v-8"/>',
+  "check-circle": '<circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/>',
+  "arrow-up": '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+  "external-link": '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14 21 3"/>',
+  "eye-off": '<path d="M10.6 5.1A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-2.7 3.5M6.6 6.6A17 17 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5.4-1.6M14.1 14.1a3 3 0 0 1-4.2-4.2M2 2l20 20"/>',
+  "git-merge": '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
   up: '<path d="m18 15-6-6-6 6"/>',
   home: '<path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/>',
@@ -328,6 +344,7 @@ function renderSites() {
   const favorites = shownLinked.filter((s) => isFavorite(s.name));
   const nonFavorites = shownLinked.filter((s) => !isFavorite(s.name));
   const isGrid = state.prefs?.site_view === "grid";
+  if (isGrid) loadPreviews();
   const containerClass = isGrid ? "site-grid" : "site-list";
   const renderItem = isGrid ? siteCard : siteRow;
 
@@ -385,6 +402,40 @@ function uptimeChip(site) {
   return `<span class="chip danger sm" title="Site unreachable (HTTP ${esc(String(u.status || 0))})"><span class="dot off"></span>Down</span>`;
 }
 
+/* Choices made in the interface itself (the Settings form saves the others). */
+const UI_PREFS = ["favorites", "collapsed_groups", "site_view", "site_sort", "quick_actions", "auto_dev_sites"];
+function savePrefs() {
+  const prefs = Object.fromEntries(UI_PREFS.filter((k) => k in state.prefs).map((k) => [k, state.prefs[k]]));
+  return api("save", { prefs }).catch(() => {});
+}
+
+async function loadPreviews() {
+  if (state.previews) return;
+  state.previews = {};
+  try {
+    const res = await LD.call("site_previews");
+    state.previews = res.previews || {};
+    state.previewsSupported = Boolean(res.supported);
+    renderSites();
+  } catch (_) { /* cards simply have no picture */ }
+}
+
+async function takePreview(name) {
+  if (state.previewBusy) return;
+  state.previewBusy = name;
+  renderSites();
+  try {
+    const res = await LD.call("site_preview_capture", { name });
+    if (res?.ok) state.previews[name] = res.image;
+    else toast("error", t("site_preview_failed", "Couldn't take the preview"), res?.error || "");
+  } catch (err) {
+    toast("error", t("site_preview_failed", "Couldn't take the preview"), err.message);
+  } finally {
+    state.previewBusy = "";
+    renderSites();
+  }
+}
+
 function siteCard(site) {
   const selected = state.drawer.name === site.name ? "selected" : "";
   const chips = [];
@@ -416,8 +467,18 @@ function siteCard(site) {
          <button class="btn sm" data-link-site>${icon("link")}${t("link", "Link")}</button>`
       : `<button class="btn sm" data-link-site>${icon("link")}${t("link", "Link")}</button>`;
 
+  const shot = state.previews?.[site.name];
+  const canShoot = state.previewsSupported && site.linked && site.exists;
+  const preview = shot || canShoot
+    ? `<div class="site-preview ${shot ? "" : "no-shot"}">
+        ${shot ? `<img src="${esc(shot)}" alt="" loading="lazy">` : ""}
+        ${canShoot ? `<button class="btn sm icon-btn site-preview-btn" data-preview="${esc(site.name)}" ${state.previewBusy === site.name ? "disabled" : ""} title="${esc(t("site_preview_take", "Take a preview picture"))}" aria-label="${esc(t("site_preview_take", "Take a preview picture"))}">${icon(state.previewBusy === site.name ? "loader" : "camera", state.previewBusy === site.name ? "spin" : "")}</button>` : ""}
+      </div>`
+    : "";
+
   return `
     <div class="site-card ${selected} ${site.exists ? "" : "missing"}" data-site="${esc(site.name)}">
+      ${preview}
       <div class="site-card-header">
         ${avatar(site.name)}
         <div class="site-card-title">
@@ -536,7 +597,10 @@ function siteByName(name) {
 }
 
 function openOn(target, name) {
-  api("open", { target, name });
+  if (target === "browser" && state.prefs?.auto_dev_sites?.includes(name)) {
+    toast("info", t("auto_dev_starting", "Starting the dev server…"), name);
+  }
+  api("open", { target, name }).catch(() => {});
 }
 
 /* ── site drawer ────────────────────────────────────────────────────────── */
@@ -611,7 +675,7 @@ function startResourceMonitor(siteName) {
       return;
     }
     try {
-      const res = await call("site_resources", { name: siteName });
+      const res = await LD.call("site_resources", { name: siteName });
       const cpuVal = $("#res-val-cpu");
       const ramVal = $("#res-val-ram");
       const cpuChip = $("#res-chip-cpu");
@@ -657,7 +721,7 @@ function startResourceMonitor(siteName) {
       if (!_currentRunawayPid) return;
       killBtn.disabled = true;
       try {
-        await call("site_kill_process", { name: siteName, pid: _currentRunawayPid });
+        await LD.call("site_kill_process", { name: siteName, pid: _currentRunawayPid });
         toast("info", `Process ${_currentRunawayPid} terminated`);
         poll();
       } catch (err) {
@@ -2858,6 +2922,33 @@ function renderSettings() {
   loadParkStatus();
   loadMcpStatus();
   loadAiSettings();
+  loadShortcuts();
+}
+
+async function loadShortcuts(op = "status") {
+  const body = document.getElementById("shortcuts-card-body");
+  if (!body) return;
+  try {
+    const res = await LD.call("shortcuts", { op });
+    const ar = window.I18N?.getLang() === "ar";
+    body.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:10px">
+        <div>
+          <b style="font-size:14px">${t("shortcuts_title", "System-wide shortcuts")}</b>
+          <div class="muted sm" style="margin-top:2px">${res.supported ? t("shortcuts_desc", "Open Laravel Dev pages from any application. Keys that are already taken are left alone.") : t("shortcuts_manual", "This desktop is not set up automatically. Add these commands in its keyboard settings:")}</div>
+        </div>
+        ${res.supported ? `<button type="button" class="btn sm ${res.installed ? "ghost" : "primary"}" data-shortcuts="${res.installed ? "remove" : "install"}">${res.installed ? t("shortcuts_remove", "Remove") : t("shortcuts_install", "Add shortcuts")}</button>` : ""}
+      </div>
+      <div class="shortcut-grid">
+        ${res.shortcuts.map((s) => `
+          <div><kbd dir="ltr">${esc(s.keys)}</kbd><span>${esc(ar ? s.label_ar : s.label)}</span>
+            ${s.installed ? `<span class="chip ok sm">${t("on", "On")}</span>` : s.conflict ? `<span class="chip warn sm" title="${esc(s.conflict)}">${t("shortcuts_taken", "Key in use")}</span>` : ""}
+            ${res.supported ? "" : `<code dir="ltr">${esc(s.command)}</code>`}
+          </div>`).join("")}
+      </div>`;
+  } catch (err) {
+    body.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
+  }
 }
 
 async function loadShimStatus() {
@@ -3435,7 +3526,7 @@ async function loadCustomInstances() {
                     ${icon(inst.type === "redis" ? "zap" : "database")}
                   </div>
                   <div>
-                    <div style="font-weight:600;font-size:13px">${esc(inst.type)}: ${esc(inst.name)}</div>
+                    <div style="font-weight:600;font-size:13px">${esc(inst.type)}${inst.version ? ` ${esc(inst.version)}` : ""}: ${esc(inst.name)}${inst.engine ? ` <span class="chip sm" title="${esc(inst.image || "")}">${esc(inst.engine)}</span>` : ""}</div>
                     <div class="muted sm" style="font-family:var(--mono);font-size:11px">Port: ${esc(inst.port)} · <span class="dot ${inst.active ? 'on' : 'off'}"></span>${inst.active ? 'Running' : 'Stopped'}</div>
                   </div>
                 </div>
@@ -3520,7 +3611,7 @@ function openAddInstanceModal() {
           <span>${t("instance_type", "Service Type")}</span>
           <select name="type" id="instance-type-select">
             <option value="redis">Redis</option>
-            <option value="mysql">MySQL</option>
+            <option value="mysql">MySQL / MariaDB</option>
             <option value="postgresql">PostgreSQL</option>
           </select>
         </label>
@@ -3532,6 +3623,12 @@ function openAddInstanceModal() {
           <span>${t("instance_port", "Port")}</span>
           <input name="port" type="number" value="6380" required min="1024" max="65535">
         </label>
+        <label class="field">
+          <span>${t("instance_version", "Version (optional)")}</span>
+          <input name="version" list="instance-versions" pattern="[0-9]+(\\.[0-9]+)*" placeholder="${esc(t("instance_version_ph", "The installed one"))}" autocomplete="off" dir="ltr">
+          <datalist id="instance-versions"></datalist>
+          <small class="muted">${t("instance_version_hint", "A version that is not installed runs in a container (needs Docker or Podman).")}</small>
+        </label>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn" data-dismiss>Cancel</button>
@@ -3542,7 +3639,18 @@ function openAddInstanceModal() {
     const form = $("#add-instance-form", root);
     const typeSelect = $("#instance-type-select", form);
     const portInput = form.elements.port;
+    const VERSIONS = {
+      redis: ["8", "7", "6.2"],
+      mysql: ["9", "8.4", "8.0", "5.7", "11.8", "11.4", "10.11", "10.6"],
+      postgresql: ["18", "17", "16", "15", "14"],
+    };
+    const listVersions = () => {
+      $("#instance-versions", form).innerHTML = VERSIONS[typeSelect.value]
+        .map((v) => `<option value="${v}">${typeSelect.value === "mysql" ? (parseInt(v, 10) >= 10 ? "MariaDB" : "MySQL") : ""}</option>`).join("");
+    };
+    listVersions();
     typeSelect.addEventListener("change", () => {
+      listVersions();
       if (typeSelect.value === "redis") portInput.value = "6380";
       else if (typeSelect.value === "mysql") portInput.value = "3307";
       else if (typeSelect.value === "postgresql") portInput.value = "5433";
@@ -3553,7 +3661,7 @@ function openAddInstanceModal() {
       const name = form.elements.name.value.trim();
       const port = form.elements.port.value.trim();
       closeModal();
-      await runAction("service-instance-create", { type, instance_name: name, port });
+      await runAction("service-instance-create", { type, instance_name: name, port, version: form.elements.version.value.trim() });
       setTimeout(() => loadCustomInstances(), 1200);
     });
   });
@@ -3755,6 +3863,41 @@ function promptModal(title, label, value) {
         observer.disconnect();
         resolve("");
       }
+    });
+    observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
+  });
+}
+
+/* Ask for several values at once. Resolves to {name: value}, or null when dismissed. */
+function formModal({ title, message = "", confirm = "OK", danger = false, fields = [] }) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      observer.disconnect();
+      closeModal();
+      resolve(val);
+    };
+    // Closed any other way (Esc, backdrop, ✕).
+    const observer = new MutationObserver(() => { if ($("#modal-root").hidden) finish(null); });
+    openModal(`
+      <form class="modal sm" id="form-modal">
+        <div class="modal-header"><h2>${esc(title)}</h2></div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          ${message ? `<p style="margin:0">${esc(message)}</p>` : ""}
+          ${fields.map((f) => `<label class="field"><span>${esc(f.label)}</span><input name="${esc(f.name)}" type="${esc(f.type || "text")}" value="${esc(f.value || "")}" ${f.required ? "required" : ""} ${f.minlength ? `minlength="${f.minlength}"` : ""} autocomplete="off" spellcheck="false"></label>`).join("")}
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-dismiss>${t("cancel", "Cancel")}</button>
+          <button type="submit" class="btn ${danger ? "danger solid" : "primary"}">${esc(confirm)}</button>
+        </div>
+      </form>`, (root) => {
+      const form = $("#form-modal", root);
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        finish(Object.fromEntries(fields.map((f) => [f.name, form.elements[f.name].value])));
+      });
     });
     observer.observe($("#modal-root"), { attributes: true, attributeFilter: ["hidden"] });
   });
@@ -4430,7 +4573,7 @@ async function openDomainManagerModal(siteName) {
     const saveBtn = $("#btn-save-domains", root);
 
     try {
-      const data = await call("domains_get", { name: site.name });
+      const data = await LD.call("domains_get", { name: site.name });
       const primaryDomain = data.primary_domain || site.domain || `${site.name}.test`;
       let aliases = data.aliases ? [...data.aliases] : [];
       let wildcard = data.wildcard !== false;
@@ -4515,7 +4658,7 @@ async function openDomainManagerModal(siteName) {
         saveBtn.disabled = true;
         saveBtn.innerHTML = `${icon("spinner")} Applying...`;
         try {
-          const res = await call("domains_update", { name: site.name, aliases, wildcard });
+          const res = await LD.call("domains_update", { name: site.name, aliases, wildcard });
           closeModal();
           if (res && res.needs_repair) {
             // Regenerating the nginx config runs as a task so its output (and any sudo prompt) is visible.
@@ -4574,23 +4717,20 @@ async function openCommandPalette() {
       } else if (item.action === "nav") {
         setView(item.params.view);
       } else if (item.action === "open_modal") {
-        addSiteModal(item.params.modal);
+        addSiteModal("new");
       } else if (item.action === "artisan_run") {
         const site = siteByName(item.params.name);
         if (site) {
           openDrawer(site.name, "overview");
-          toast("info", `Running php artisan ${item.params.command}...`);
           try {
-            const ret = await call("artisan_run", { name: site.name, command: item.params.command });
-            toast("success", ret.output || `artisan ${item.params.command} finished`);
+            await runAction("artisan", { name: site.name, args: item.params.command });
           } catch (err) {
             toast("error", `Artisan ${item.params.command} failed`, err.message);
           }
         }
       } else if (item.action === "service_action") {
         try {
-          await call("service_action", { service: item.params.service, op: item.params.operation });
-          toast("success", `Service ${item.params.service} ${item.params.operation}ed`);
+          await runAction("service", { unit: item.params.service, op: item.params.operation });
         } catch (err) {
           toast("error", `Service action failed`, err.message);
         }
@@ -4656,7 +4796,7 @@ async function openCommandPalette() {
 
     async function search(q = "") {
       try {
-        const res = await call("palette_search", { query: q, site_name: currentSite });
+        const res = await LD.call("palette_search", { query: q, site_name: currentSite });
         _paletteItems = res.items || [];
         _paletteSelectedIndex = 0;
         renderItems();
@@ -4767,6 +4907,18 @@ document.addEventListener("click", async (e) => {
   if (linkBtn) {
     const site = siteByName(siteFromEvent(linkBtn));
     return addSiteModal("link", { path: site.path, name: slugify(site.name), type: site.type });
+  }
+
+  const keysBtn = t.closest("[data-shortcuts]");
+  if (keysBtn) {
+    keysBtn.disabled = true;
+    return loadShortcuts(keysBtn.dataset.shortcuts);
+  }
+
+  const previewBtn = t.closest("[data-preview]");
+  if (previewBtn) {
+    e.stopPropagation();
+    return takePreview(previewBtn.dataset.preview);
   }
 
   const favBtn = t.closest("[data-fav]");
@@ -5398,7 +5550,6 @@ document.addEventListener("keydown", (e) => {
     }
   }
 
-  if (ctrl && e.key.toLowerCase() === "k") { e.preventDefault(); window.Productivity?.toggleCommandPalette(); }
   if (ctrl && e.key.toLowerCase() === "n" && state.view === "sites") { e.preventDefault(); addSiteModal("new"); }
   if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database" && state.view !== "api-client") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
@@ -5490,7 +5641,7 @@ window.LD_navigateRoute = function LD_navigateRoute(routeStr) {
   const targetTab = tabName || (drawerTabs.has(page) ? page : "");
   if (siteName || targetTab) {
     setView("sites");
-    const targetSite = siteByName(siteName) || state.sites.find((s) => s.linked) || state.sites[0];
+    const targetSite = siteByName(siteName || state.drawer.name) || state.sites.find((s) => s.linked) || state.sites[0];
     if (targetSite) {
       openDrawer(targetSite.name, targetTab || "overview");
     }
@@ -5525,7 +5676,7 @@ const Demo = {
     const ok = (data) => setTimeout(() => LD.resolve(id, { ok: true, data }), 120);
     const site = this.sites.find((s) => s.name === params.name);
     switch (method) {
-      case "init": return ok({ version: "1.1.0-demo", home: "/home/you", settings: { LARAVEL_SITES_DIR: "/home/you/Sites", DB_TYPE: "mysql", DB_HOST: "127.0.0.1", DB_PORT: "3306", DB_USER: "root", DB_PASSWORD: "" }, prefs: { theme: "system", close_to_tray: true, editor: "code", default_php: "8.4", autostart: false }, php_versions: ["8.3", "8.4"], editors: [{ bin: "code", label: "VS Code" }], tray: true, sites: this.sites, services: this.services, tasks: [] });
+      case "init": return ok({ version: "2.5.0-demo", home: "/home/you", settings: { LARAVEL_SITES_DIR: "/home/you/Sites", DB_TYPE: "mysql", DB_HOST: "127.0.0.1", DB_PORT: "3306", DB_USER: "root", DB_PASSWORD: "" }, prefs: { theme: "system", close_to_tray: true, editor: "code", default_php: "8.4", autostart: false }, php_versions: ["8.3", "8.4"], editors: [{ bin: "code", label: "VS Code" }], tray: true, sites: this.sites, services: this.services, tasks: [] });
       case "sites": return ok(this.sites);
       case "services": return ok(this.services);
       case "site": return ok({ ...site, scripts: site.type === "nuxt" ? { dev: "nuxt dev", build: "nuxt build", generate: "nuxt generate", lint: "eslint ." } : {}, package_manager: site.type === "django" ? "" : "npm", python: site.type === "django" ? "/home/you/code/admin/.venv/bin/python" : "", has_deps: true, deps_installed: site.type !== "django", default_commands: { dev: site.command, prod: "npm run preview" }, laravel: "12.3.0", worker_configured: site.name === "shop", worker_settings: { mode: "", queues: "default", processes: "2", tries: "3", timeout: "90", sleep: "3", has_horizon: false, effective_mode: "queue" }, scheduler: { installed: true, enabled: site.name === "shop", service: "active", unit: "cron" }, has_env: true, git: site.branch ? { branch: site.branch, upstream: true, ahead: 1, behind: 2, changes: 3 } : null, dev_tools: site.dev_tools || { horizon: false, telescope: false, pulse: false } });
@@ -6037,6 +6188,13 @@ const Demo = {
           }
         ]
       });
+      case "shortcuts": {
+        this.shortcutsOn = params.op === "install" ? true : params.op === "remove" ? false : !!this.shortcutsOn;
+        const rows = [["open", "Open Laravel Dev", "فتح Laravel Dev", "D"], ["tinker", "Tinker", "Tinker", "T"], ["logs", "Logs", "السجلات", "G"], ["mail", "Mail", "البريد", "M"], ["database", "Database", "قواعد البيانات", "B"], ["new", "New site", "موقع جديد", "N"]];
+        return ok({ ok: true, supported: true, desktop: "GNOME", installed: this.shortcutsOn, shortcuts: rows.map(([id, label, label_ar, k]) => ({ id, label, label_ar, keys: `Alt+Super+${k}`, command: `laravel-dev app --page=${id}`, installed: this.shortcutsOn, conflict: "" })) });
+      }
+      case "site_previews": return ok({ supported: true, previews: {} });
+      case "site_preview_capture": return ok({ ok: true, image: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 300"><rect width="480" height="300" fill="#f53003"/></svg>') });
       case "gh_create_issue": return ok({ ok: true, number: 9, title: params.title });
       case "gh_close_issue": return ok({ ok: true });
       case "gh_actions": return ok({
@@ -6786,7 +6944,8 @@ const Demo = {
       case "instances_list": return ok({
         instances: [
           { type: "redis", name: "cache", port: 6380, active: true, created_at: "2026-11-01" },
-          { type: "mysql", name: "analytics", port: 3307, active: false, created_at: "2026-11-05" }
+          { type: "mysql", name: "analytics", port: 3307, active: true, version: "8.0", engine: "docker", image: "docker.io/library/mysql:8.0" },
+          { type: "postgresql", name: "legacy", port: 5433, active: false, version: "15", engine: "docker", image: "docker.io/library/postgres:15" }
         ]
       });
       case "mcp_test": return ok({ ok: true, elapsed_ms: 1268, protocol: "2025-06-18", tools: 8, projects: 5, server: { name: "laravel-dev-mcp" } });

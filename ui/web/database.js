@@ -3448,7 +3448,7 @@ const Database = (() => {
     const tDb = tgtDb || conn(tConn)?.database || (conn(tConn)?.driver === "sqlite" ? "main" : "");
 
     const t = {
-      id: fId(),
+      id: `t${++seq}`,
       kind: "diff",
       srcConn: sConn,
       srcDb: sDb,

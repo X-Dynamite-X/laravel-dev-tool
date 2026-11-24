@@ -6,6 +6,78 @@
    Commits & Compare, Releases, Webhooks/Security/Settings, Notifications,
    Organizations, Global Search, Gists, Stars, and Profile/Activity Feed. */
 
+/* Every gh_* call goes through here. It never rejects and never hangs: failures and timeouts
+   come back as {ok:false, error}. Reads are shared while in flight and cached for a short
+   time, so moving between tabs doesn't refetch; any write clears the cache. */
+const GHApi = (() => {
+  const READS = new Map(Object.entries({
+    gh_repos: 60, gh_pulls: 30, gh_issues: 30, gh_actions: 15, gh_workflows: 120, gh_notifications: 30,
+    gh_repo_detail: 120, gh_branches: 120, gh_languages: 600, gh_star_status: 120, gh_contents: 60,
+    gh_readme: 120, gh_tree: 120, gh_markdown: 600, gh_commits: 30, gh_commit_detail: 600, gh_contributors: 600,
+    gh_compare: 30, gh_releases: 60, gh_tags: 60, gh_webhooks: 30, gh_deploy_keys: 30, gh_collaborators: 60,
+    gh_security_alerts: 60, gh_repo_capabilities: 60, gh_cicd_inspect: 60, gh_environments_list: 30,
+    gh_secrets_list: 30, gh_variables_list: 30, gh_pull_detail: 20, gh_pull_commits: 30, gh_pull_files: 60,
+    gh_pull_reviews: 20, gh_issue_detail: 20, gh_issue_comments: 20, gh_labels: 120, gh_check_runs: 15,
+    gh_workflow_jobs: 10, gh_run_artifacts: 30, gh_job_logs: 10, gh_events: 120, gh_search: 60, gh_gists: 60,
+    gh_gist_detail: 60, gh_profile: 300, gh_starred: 120, gh_orgs: 300, gh_org_repos: 120, gh_org_members: 300,
+    gh_ssh_keys: 120, gh_site_git_status: 5,
+  }));
+  // Neither cached nor a change on GitHub.
+  const NEUTRAL = /^gh_(status|accounts|verify_token|browser_|cicd_preview_yaml)/;
+  const MAX_ENTRIES = 300;
+  const cache = new Map(); // key -> {at, value}
+  const inflight = new Map(); // key -> promise
+  let epoch = 0;
+
+  function clear() {
+    epoch += 1;
+    cache.clear();
+    inflight.clear();
+  }
+
+  function send(method, params, seconds) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({
+        ok: false,
+        timeout: true,
+        error: window.t ? window.t("gh_err_timeout", "GitHub did not answer in time. Check your connection and try again.") : "GitHub did not answer in time.",
+      }), seconds * 1000);
+      LD.call(method, params).then(
+        (res) => { clearTimeout(timer); resolve(res ?? { ok: false, error: "Empty response" }); },
+        (err) => { clearTimeout(timer); resolve({ ok: false, error: err?.message || String(err) }); },
+      );
+    });
+  }
+
+  function call(method, params = {}) {
+    const ttl = READS.get(method);
+    if (ttl === undefined) {
+      if (NEUTRAL.test(method)) return send(method, params, 30);
+      // A write: what we cached may be out of date, whether it succeeds or not.
+      clear();
+      return send(method, params, 660).then((res) => { clear(); return res; });
+    }
+    const key = `${method}|${JSON.stringify(params)}`;
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < ttl * 1000) return Promise.resolve(hit.value);
+    if (inflight.has(key)) return inflight.get(key);
+    const started = epoch;
+    const promise = send(method, params, 45).then((res) => {
+      if (inflight.get(key) === promise) inflight.delete(key);
+      if (res?.ok && started === epoch) {
+        if (cache.size >= MAX_ENTRIES) cache.delete(cache.keys().next().value);
+        cache.set(key, { at: Date.now(), value: res });
+      }
+      return res;
+    });
+    inflight.set(key, promise);
+    return promise;
+  }
+
+  return { call, clear };
+})();
+window.GHApi = GHApi;
+
 const GitHubExplorer = (() => {
   const LANG_COLORS = {
     PHP: "#4F5D95", JavaScript: "#f1e05a", TypeScript: "#3178c6",
@@ -93,6 +165,11 @@ const GitHubExplorer = (() => {
     sshKeys: [],
 
     loading: false,
+    error: null, // last failed response of the open repository screen
+    retry: null, // function that loads it again
+    treeKey: "",
+    feedError: "",
+    orgError: "",
     // CI/CD, Env Keys & VPS Linker
     cicdCaps: null,
     cicdInspect: null,
@@ -118,7 +195,19 @@ const GitHubExplorer = (() => {
     },
 
     onRender: null,
+    onLoadList: null,
   };
+
+  // Every navigation takes a new ticket. An answer that comes back for an older ticket
+  // belongs to a screen the user already left, so it's dropped.
+  let ticket = 0;
+  let contentsTicket = 0; // same, for moving between folders and files
+  const go = () => { contentsTicket += 1; return ++ticket; };
+  const isCurrent = (mine) => mine === ticket;
+
+  function setListLoader(fn) {
+    E.onLoadList = fn;
+  }
 
   function setRenderCallback(fn) {
     E.onRender = fn;
@@ -134,8 +223,19 @@ const GitHubExplorer = (() => {
     return [full.slice(0, idx), full.slice(idx + 1)];
   }
 
+  const cleanHtml = new Map(); // sanitizing is slow and the same README is drawn many times
+
   function sanitizeHtml(rawHtml) {
     if (!rawHtml) return "";
+    const known = cleanHtml.get(rawHtml);
+    if (known !== undefined) return known;
+    const clean = sanitizeHtmlUncached(rawHtml);
+    if (cleanHtml.size >= 12) cleanHtml.delete(cleanHtml.keys().next().value);
+    cleanHtml.set(rawHtml, clean);
+    return clean;
+  }
+
+  function sanitizeHtmlUncached(rawHtml) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(String(rawHtml), "text/html");
     // The main window holds the backend bridge, so remote HTML must never run script.
@@ -172,130 +272,171 @@ const GitHubExplorer = (() => {
 
   // ── Navigation Entry Points ─────────────────────────────────────────────
 
-  async function openRepo(fullName, subTab = "code", opts = {}) {
-    if (!fullName || !fullName.includes("/")) return;
-    const isNewRepo = E.activeRepo !== fullName;
-    E.activeRepo = fullName;
+  function resetRepo(fullName) {
+    Object.assign(E, {
+      activeRepo: fullName, repoMeta: null, starred: false, branches: [], tags: [], languages: [],
+      currentPath: "", currentRef: "", fileData: null, readmeData: null, dirEntries: [],
+      treeItems: [], treeKey: "", treeFilter: "", commits: [], contributors: [], releases: [],
+      compareResult: null, compareBase: "", compareHead: "", hooks: [], deployKeys: [],
+      collaborators: [], securityAlerts: [], securityError: "",
+      prDetail: null, issueDetail: null, runJobs: [], runArtifacts: [],
+      cicdCaps: null, cicdInspect: null, cicdEnvs: [], cicdSelectedEnv: "", cicdSecrets: [],
+      cicdVariables: [], cicdPreviewYaml: "", cicdLastResult: null,
+    });
+  }
+
+  function enterRepo(fullName, subTab) {
+    if (E.activeRepo !== fullName) resetRepo(fullName);
     E.repoSubTab = subTab || "code";
     E.editingFile = false;
     E.newFileMode = false;
     E.selectedCommit = null;
-    if (opts.clearDetails !== false) {
-      E.activePRNumber = null;
-      E.activeIssueNumber = null;
-      E.activeRunId = null;
-    }
-    if (isNewRepo) {
-      E.repoMeta = null;
-      E.currentPath = "";
-      E.currentRef = "";
-      E.fileData = null;
-      E.readmeData = null;
-      E.dirEntries = [];
-      E.treeItems = [];
-      E.commits = [];
-      E.releases = [];
-      E.cicdCaps = null;
-      E.cicdInspect = null;
-      E.cicdEnvs = [];
-      E.cicdSelectedEnv = "";
-      E.cicdSecrets = [];
-      E.cicdVariables = [];
-      E.cicdPreviewYaml = "";
-      E.cicdLastResult = null;
-    }
-    E.loading = true;
-    triggerRender();
+    E.activePRNumber = null;
+    E.activeIssueNumber = null;
+    E.activeRunId = null;
+    E.error = null;
+    E.retry = null;
+  }
 
-    const [owner, repo] = splitRepo(fullName);
+  // Runs one screen's loader: spinner, error box with Retry, and no stale answers.
+  async function screen(mine, loader) {
+    E.loading = true;
+    E.error = null;
+    E.retry = () => screen(go(), loader);
+    triggerRender();
     try {
-      const [repoRes, brRes, langRes, starRes] = await Promise.all([
-        LD.call("gh_repo_detail", { owner, repo }),
-        LD.call("gh_branches", { owner, repo }),
-        LD.call("gh_languages", { owner, repo }),
-        LD.call("gh_star_status", { owner, repo }),
-      ]);
-      if (repoRes?.ok && repoRes.repo) {
-        E.repoMeta = repoRes.repo;
-      }
-      if (brRes?.ok) {
-        E.branches = brRes.branches || [];
-      }
-      if (!E.currentRef) {
-        E.currentRef = E.repoMeta?.default_branch || E.branches[0] || "main";
-      }
-      if (langRes?.ok) {
-        E.languages = langRes.breakdown || [];
-      }
-      if (starRes?.ok) {
-        E.starred = Boolean(starRes.starred);
-      }
-      await loadRepoSubTabData();
+      const failed = await loader(mine);
+      if (isCurrent(mine) && failed) E.error = failed;
+    } catch (err) {
+      if (isCurrent(mine)) E.error = { error: err?.message || String(err) };
     } finally {
-      E.loading = false;
-      triggerRender();
+      if (isCurrent(mine)) {
+        E.loading = false;
+        triggerRender();
+      }
     }
   }
 
+  // Header data (stars, branches, languages). Independent of the tab, so it never delays it.
+  async function loadRepoHeader(fullName) {
+    const [owner, repo] = splitRepo(fullName);
+    const same = () => E.activeRepo === fullName;
+    const step = (promise, apply) => promise.then((res) => {
+      if (!same() || !res?.ok) return;
+      apply(res);
+      triggerRender();
+    });
+    await Promise.all([
+      step(GHApi.call("gh_repo_detail", { owner, repo }), (res) => {
+        if (res.repo) E.repoMeta = res.repo;
+        if (!E.currentRef) E.currentRef = E.repoMeta?.default_branch || "main";
+      }),
+      step(GHApi.call("gh_branches", { owner, repo }), (res) => { E.branches = res.branches || []; }),
+      step(GHApi.call("gh_languages", { owner, repo }), (res) => { E.languages = res.breakdown || []; }),
+      step(GHApi.call("gh_star_status", { owner, repo }), (res) => { E.starred = Boolean(res.starred); }),
+    ]);
+  }
+
+  async function openRepo(fullName, subTab = "code") {
+    if (!fullName || !fullName.includes("/")) return;
+    const mine = go();
+    enterRepo(fullName, subTab);
+    loadRepoHeader(fullName);
+    await screen(mine, loadRepoSubTabData);
+  }
+
   function closeRepo() {
+    go();
     E.activeRepo = "";
     E.activePRNumber = null;
     E.activeIssueNumber = null;
     E.activeRunId = null;
+    E.loading = false;
+    E.error = null;
     triggerRender();
   }
 
-  async function loadRepoSubTabData() {
-    if (!E.activeRepo) return;
-    const [owner, repo] = splitRepo(E.activeRepo);
-    if (E.repoSubTab === "code") {
-      await loadContents(E.currentPath);
-      LD.call("gh_tree", { owner, repo, ref: E.currentRef || "main" }).then((tr) => {
-        if (tr?.ok) {
-          E.treeItems = tr.tree || [];
-          triggerRender();
-        }
-      });
-    } else if (E.repoSubTab === "commits") {
+  // Returns the failed response, or nothing when everything loaded.
+  async function loadRepoSubTabData(mine) {
+    if (!E.activeRepo) return null;
+    const full = E.activeRepo;
+    const [owner, repo] = splitRepo(full);
+    const tab = E.repoSubTab;
+    if (tab === "code") {
+      loadTree(full);
+      return loadContents(E.currentPath, { quiet: true });
+    }
+    if (tab === "issues" || tab === "pulls" || tab === "actions") {
+      // The list itself (with its own spinner and error box) belongs to the GitHub hub.
+      E.loading = false;
+      await E.onLoadList?.(tab, full);
+      return null;
+    }
+    if (tab === "commits") {
       const [res, contribRes] = await Promise.all([
-        LD.call("gh_commits", { owner, repo, sha: E.currentRef || "" }),
-        LD.call("gh_contributors", { owner, repo }).catch(() => null),
+        GHApi.call("gh_commits", { owner, repo, sha: E.currentRef || "" }),
+        GHApi.call("gh_contributors", { owner, repo }),
       ]);
-      if (res?.ok) E.commits = res.commits || [];
+      if (!isCurrent(mine)) return null;
       E.contributors = contribRes?.ok ? (contribRes.contributors || []) : [];
       if (!E.compareBase) E.compareBase = E.repoMeta?.default_branch || "main";
       if (!E.compareHead) E.compareHead = E.branches.find((b) => b !== E.compareBase) || E.compareBase;
-    } else if (E.repoSubTab === "releases") {
+      if (!res?.ok) return res;
+      E.commits = res.commits || [];
+    } else if (tab === "releases") {
       const [relRes, tagRes] = await Promise.all([
-        LD.call("gh_releases", { owner, repo }),
-        LD.call("gh_tags", { owner, repo }),
+        GHApi.call("gh_releases", { owner, repo }),
+        GHApi.call("gh_tags", { owner, repo }),
       ]);
-      if (relRes?.ok) E.releases = relRes.releases || [];
+      if (!isCurrent(mine)) return null;
       if (tagRes?.ok) E.tags = tagRes.tags || [];
-    } else if (E.repoSubTab === "settings") {
+      if (!relRes?.ok) return relRes;
+      E.releases = relRes.releases || [];
+    } else if (tab === "settings") {
       const [hk, dk, col, sec] = await Promise.all([
-        LD.call("gh_webhooks", { owner, repo }),
-        LD.call("gh_deploy_keys", { owner, repo }),
-        LD.call("gh_collaborators", { owner, repo }),
-        LD.call("gh_security_alerts", { owner, repo }),
+        GHApi.call("gh_webhooks", { owner, repo }),
+        GHApi.call("gh_deploy_keys", { owner, repo }),
+        GHApi.call("gh_collaborators", { owner, repo }),
+        GHApi.call("gh_security_alerts", { owner, repo }),
       ]);
+      if (!isCurrent(mine)) return null;
       E.hooks = hk?.ok ? (hk.hooks || []) : [];
       E.deployKeys = dk?.ok ? (dk.keys || []) : [];
       E.collaborators = col?.ok ? (col.collaborators || []) : [];
       E.securityAlerts = sec?.ok ? (sec.alerts || []) : [];
       E.securityError = sec?.ok ? "" : (sec?.error || "Security alerts unavailable or disabled.");
-    } else if (E.repoSubTab === "cicd") {
+    } else if (tab === "cicd") {
       await loadCicdTabData(owner, repo);
     }
+    return null;
+  }
+
+  async function loadTree(full) {
+    const [owner, repo] = splitRepo(full);
+    if (!E.currentRef) {
+      const meta = await GHApi.call("gh_repo_detail", { owner, repo });
+      if (E.activeRepo !== full) return;
+      if (!E.currentRef) E.currentRef = meta?.repo?.default_branch || "main";
+    }
+    const ref = E.currentRef;
+    const key = `${full}@${ref}`;
+    if (E.treeKey === key && E.treeItems.length) return;
+    const tr = await GHApi.call("gh_tree", { owner, repo, ref });
+    if (E.activeRepo !== full || E.currentRef !== ref || !tr?.ok) return;
+    E.treeItems = tr.tree || [];
+    E.treeKey = key;
+    triggerRender();
   }
 
   async function loadCicdTabData(owner, repo) {
+    const full = `${owner}/${repo}`;
     const [capsRes, inspRes, envRes, srvRes] = await Promise.all([
-      LD.call("gh_repo_capabilities", { owner, repo }).catch((e) => ({ ok: false, error: e.message })),
-      LD.call("gh_cicd_inspect", { owner, repo, ref: E.currentRef || "" }).catch(() => ({ ok: false })),
-      LD.call("gh_environments_list", { owner, repo }).catch(() => ({ ok: false, environments: [] })),
+      GHApi.call("gh_repo_capabilities", { owner, repo }).catch((e) => ({ ok: false, error: e.message })),
+      GHApi.call("gh_cicd_inspect", { owner, repo, ref: E.currentRef || "" }).catch(() => ({ ok: false })),
+      GHApi.call("gh_environments_list", { owner, repo }).catch(() => ({ ok: false, environments: [] })),
       LD.call("servers", {}).catch(() => ({ servers: [] })),
     ]);
+    if (E.activeRepo !== full) return;
     E.cicdCaps = capsRes || null;
     E.cicdInspect = inspRes || null;
     E.cicdEnvs = envRes?.ok ? (envRes.environments || []) : [];
@@ -306,12 +447,13 @@ const GitHubExplorer = (() => {
     if (E.cicdCaps?.can_manage_secrets || E.cicdCaps?.can_manage_variables) {
       const [secRes, varRes] = await Promise.all([
         E.cicdCaps.can_manage_secrets
-          ? LD.call("gh_secrets_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, secrets: [] }))
+          ? GHApi.call("gh_secrets_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, secrets: [] }))
           : Promise.resolve({ ok: false, secrets: [] }),
         E.cicdCaps.can_manage_variables
-          ? LD.call("gh_variables_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, variables: [] }))
+          ? GHApi.call("gh_variables_list", { owner, repo, env: E.cicdSelectedEnv }).catch(() => ({ ok: false, variables: [] }))
           : Promise.resolve({ ok: false, variables: [] }),
       ]);
+      if (E.activeRepo !== full) return;
       E.cicdSecrets = secRes?.ok ? (secRes.secrets || []) : [];
       E.cicdVariables = varRes?.ok ? (varRes.variables || []) : [];
     } else {
@@ -337,213 +479,250 @@ const GitHubExplorer = (() => {
     }
   }
 
-  async function loadContents(path = "") {
-    if (!E.activeRepo) return;
-    const [owner, repo] = splitRepo(E.activeRepo);
+  async function loadContents(path = "", { quiet = false } = {}) {
+    if (!E.activeRepo) return null;
+    const full = E.activeRepo;
+    const mine = ++contentsTicket;
+    const stale = () => mine !== contentsTicket || E.activeRepo !== full;
+    const [owner, repo] = splitRepo(full);
+    const ref = E.currentRef;
     E.currentPath = (path || "").replace(/^\/+/, "");
     E.editingFile = false;
     E.newFileMode = false;
-    const res = await LD.call("gh_contents", { owner, repo, path: E.currentPath, ref: E.currentRef });
-    if (res?.ok) {
-      if (res.kind === "dir") {
-        E.dirEntries = res.entries || [];
-        E.fileData = null;
-        if (!E.currentPath) {
-          const rm = await LD.call("gh_readme", { owner, repo, ref: E.currentRef, render_html: true });
-          E.readmeData = rm?.ok ? rm : null;
-        } else {
-          const subRm = E.dirEntries.find((ent) => ent.name && ent.name.toLowerCase() === "readme.md");
-          if (subRm) {
-            const subFile = await LD.call("gh_contents", { owner, repo, path: subRm.path, ref: E.currentRef });
-            if (subFile?.ok && subFile.content) {
-              const mdRes = await LD.call("gh_markdown", { text: subFile.content, context_repo: E.activeRepo });
-              E.readmeData = { name: subRm.name, content: subFile.content, html: mdRes?.ok ? mdRes.html : "" };
-            } else {
-              E.readmeData = null;
-            }
-          } else {
-            E.readmeData = null;
-          }
-        }
-      } else if (res.kind === "file") {
-        E.fileData = res;
-        E.readmeData = null;
-        if (res.is_markdown && res.content) {
-          const mdRes = await LD.call("gh_markdown", { text: res.content, context_repo: E.activeRepo });
-          E.fileData.renderedHtml = mdRes?.ok ? mdRes.html : "";
-        }
-      }
+    E.error = null;
+    if (!quiet) {
+      E.loading = true;
+      E.retry = () => loadContents(E.currentPath);
+      triggerRender();
     }
-    triggerRender();
+    const here = E.currentPath;
+    const res = await GHApi.call("gh_contents", { owner, repo, path: here, ref });
+    if (stale()) return null;
+    if (!quiet) E.loading = false;
+    if (!res?.ok) {
+      if (!quiet) {
+        E.error = res;
+        triggerRender();
+      }
+      return res;
+    }
+    // Show the listing now; the README or rendered Markdown follows on its own.
+    E.readmeData = null;
+    if (res.kind === "file") {
+      E.fileData = { ...res };
+      if (!quiet) triggerRender();
+      if (res.is_markdown && res.content) {
+        GHApi.call("gh_markdown", { text: res.content, context_repo: full }).then((md) => {
+          if (stale() || !md?.ok) return;
+          E.fileData.renderedHtml = md.html || "";
+          triggerRender();
+        });
+      }
+      return null;
+    }
+    E.fileData = null;
+    E.dirEntries = res.entries || [];
+    if (!quiet) triggerRender();
+    loadDirReadme(owner, repo, here, ref).then((readme) => {
+      if (stale() || !readme) return;
+      E.readmeData = readme;
+      triggerRender();
+    });
+    return null;
+  }
+
+  async function loadDirReadme(owner, repo, path, ref) {
+    if (!path) {
+      const rm = await GHApi.call("gh_readme", { owner, repo, ref, render_html: true });
+      return rm?.ok ? rm : null;
+    }
+    const entry = E.dirEntries.find((ent) => (ent.name || "").toLowerCase() === "readme.md");
+    if (!entry) return null;
+    const file = await GHApi.call("gh_contents", { owner, repo, path: entry.path, ref });
+    if (!file?.ok || !file.content) return null;
+    const md = await GHApi.call("gh_markdown", { text: file.content, context_repo: `${owner}/${repo}` });
+    return { name: entry.name, content: file.content, html: md?.ok ? md.html : "" };
   }
 
   async function openPullDetail(fullName, number) {
     if (!fullName || !number) return;
-    if (E.activeRepo !== fullName) {
-      await openRepo(fullName, "pulls", { clearDetails: false });
-    } else {
-      E.repoSubTab = "pulls";
-    }
-    E.activePRNumber = parseInt(number, 10);
-    E.activeIssueNumber = null;
-    E.activeRunId = null;
+    const mine = go();
+    const num = parseInt(number, 10);
+    if (E.activeRepo !== fullName || E.prDetail?.number !== num) E.prDetail = null;
+    enterRepo(fullName, "pulls");
+    E.activePRNumber = num;
     E.prSubTab = "conversation";
-    E.loading = true;
-    triggerRender();
-
+    loadRepoHeader(fullName);
     const [owner, repo] = splitRepo(fullName);
-    const num = E.activePRNumber;
-    const [det, cmts, fls, revs, icmts] = await Promise.all([
-      LD.call("gh_pull_detail", { owner, repo, pull_number: num }),
-      LD.call("gh_pull_commits", { owner, repo, pull_number: num }),
-      LD.call("gh_pull_files", { owner, repo, pull_number: num }),
-      LD.call("gh_pull_reviews", { owner, repo, pull_number: num }),
-      LD.call("gh_issue_comments", { owner, repo, issue_number: num }),
-    ]);
-    E.prDetail = det?.ok ? det.pull : null;
-    E.prCommits = cmts?.ok ? (cmts.commits || []) : [];
-    E.prFiles = fls?.ok ? (fls.files || []) : [];
-    E.prReviews = revs?.ok ? (revs.reviews || []) : [];
-    E.prComments = icmts?.ok ? (icmts.comments || []) : [];
-    if (E.prDetail?.head_sha) {
-      const chk = await LD.call("gh_check_runs", { owner, repo, ref: E.prDetail.head_sha });
-      E.prChecks = chk?.ok ? (chk.check_runs || []) : [];
-    } else {
+    await screen(mine, async (tk) => {
+      const [det, cmts, fls, revs, icmts] = await Promise.all([
+        GHApi.call("gh_pull_detail", { owner, repo, pull_number: num }),
+        GHApi.call("gh_pull_commits", { owner, repo, pull_number: num }),
+        GHApi.call("gh_pull_files", { owner, repo, pull_number: num }),
+        GHApi.call("gh_pull_reviews", { owner, repo, pull_number: num }),
+        GHApi.call("gh_issue_comments", { owner, repo, issue_number: num }),
+      ]);
+      if (!isCurrent(tk)) return null;
+      E.prDetail = det?.ok ? det.pull : null;
+      E.prCommits = cmts?.ok ? (cmts.commits || []) : [];
+      E.prFiles = fls?.ok ? (fls.files || []) : [];
+      E.prReviews = revs?.ok ? (revs.reviews || []) : [];
+      E.prComments = icmts?.ok ? (icmts.comments || []) : [];
       E.prChecks = [];
-    }
-    E.loading = false;
-    triggerRender();
+      if (!det?.ok) return det;
+      if (E.prDetail?.head_sha) {
+        GHApi.call("gh_check_runs", { owner, repo, ref: E.prDetail.head_sha }).then((chk) => {
+          if (!isCurrent(tk)) return;
+          E.prChecks = chk?.ok ? (chk.check_runs || []) : [];
+          triggerRender();
+        });
+      }
+      return null;
+    });
   }
 
   async function openIssueDetail(fullName, number) {
     if (!fullName || !number) return;
-    if (E.activeRepo !== fullName) {
-      await openRepo(fullName, "issues", { clearDetails: false });
-    } else {
-      E.repoSubTab = "issues";
-    }
-    E.activeIssueNumber = parseInt(number, 10);
-    E.activePRNumber = null;
-    E.activeRunId = null;
-    E.loading = true;
-    triggerRender();
-
+    const mine = go();
+    const num = parseInt(number, 10);
+    if (E.activeRepo !== fullName || E.issueDetail?.number !== num) E.issueDetail = null;
+    enterRepo(fullName, "issues");
+    E.activeIssueNumber = num;
+    loadRepoHeader(fullName);
     const [owner, repo] = splitRepo(fullName);
-    const num = E.activeIssueNumber;
-    const [det, cmts, lbls] = await Promise.all([
-      LD.call("gh_issue_detail", { owner, repo, issue_number: num }),
-      LD.call("gh_issue_comments", { owner, repo, issue_number: num }),
-      LD.call("gh_labels", { owner, repo }).catch(() => null),
-    ]);
-    E.issueDetail = det?.ok ? det.issue : null;
-    E.issueComments = cmts?.ok ? (cmts.comments || []) : [];
-    E.repoLabels = lbls?.ok ? (lbls.labels || []) : [];
-    E.loading = false;
-    triggerRender();
+    await screen(mine, async (tk) => {
+      const [det, cmts, lbls] = await Promise.all([
+        GHApi.call("gh_issue_detail", { owner, repo, issue_number: num }),
+        GHApi.call("gh_issue_comments", { owner, repo, issue_number: num }),
+        GHApi.call("gh_labels", { owner, repo }),
+      ]);
+      if (!isCurrent(tk)) return null;
+      E.issueDetail = det?.ok ? det.issue : null;
+      E.issueComments = cmts?.ok ? (cmts.comments || []) : [];
+      E.repoLabels = lbls?.ok ? (lbls.labels || []) : [];
+      return det?.ok ? null : det;
+    });
   }
 
   async function openRunDetail(fullName, runId) {
     if (!fullName || !runId) return;
-    if (E.activeRepo !== fullName) {
-      await openRepo(fullName, "actions", { clearDetails: false });
-    } else {
-      E.repoSubTab = "actions";
-    }
+    const mine = go();
+    enterRepo(fullName, "actions");
     E.activeRunId = parseInt(runId, 10);
+    E.runJobs = [];
+    E.runArtifacts = [];
     E.selectedJobId = null;
     E.jobLogs = "";
-    E.loading = true;
-    triggerRender();
-
+    loadRepoHeader(fullName);
     const [owner, repo] = splitRepo(fullName);
-    const [jobsRes, artRes] = await Promise.all([
-      LD.call("gh_workflow_jobs", { owner, repo, run_id: E.activeRunId }),
-      LD.call("gh_run_artifacts", { owner, repo, run_id: E.activeRunId }),
-    ]);
-    E.runJobs = jobsRes?.ok ? (jobsRes.jobs || []) : [];
-    E.runArtifacts = artRes?.ok ? (artRes.artifacts || []) : [];
-    E.loading = false;
-    triggerRender();
+    const run = E.activeRunId;
+    await screen(mine, async (tk) => {
+      const [jobsRes, artRes] = await Promise.all([
+        GHApi.call("gh_workflow_jobs", { owner, repo, run_id: run }),
+        GHApi.call("gh_run_artifacts", { owner, repo, run_id: run }),
+      ]);
+      if (!isCurrent(tk)) return null;
+      E.runJobs = jobsRes?.ok ? (jobsRes.jobs || []) : [];
+      E.runArtifacts = artRes?.ok ? (artRes.artifacts || []) : [];
+      return jobsRes?.ok ? null : jobsRes;
+    });
   }
 
   // ── Global Data Loaders ─────────────────────────────────────────────────
 
   async function loadFeed(username = "") {
-    if (E.eventsLoadedFor === username && E.events.length) return;
-    const res = await LD.call("gh_events", { username, received: true });
+    const res = await GHApi.call("gh_events", { username, received: true });
+    E.feedError = res?.ok ? "" : (res?.error || "Failed");
     if (res?.ok) {
       E.events = res.events || [];
       E.eventsLoadedFor = username;
-      triggerRender();
     }
+    triggerRender();
   }
 
-  async function loadNotifications() {
-    E.loading = true;
-    triggerRender();
-    const res = await LD.call("gh_notifications", { all: E.notifAll, participating: E.notifParticipating });
-    if (res?.ok) E.notifications = res.notifications || [];
-    E.loading = false;
-    triggerRender();
-  }
+  const loadNotifications = () => screen(go(), async (tk) => {
+    const res = await GHApi.call("gh_notifications", { all: E.notifAll, participating: E.notifParticipating });
+    if (!isCurrent(tk)) return null;
+    if (!res?.ok) return res;
+    E.notifications = res.notifications || [];
+    return null;
+  });
 
   async function runGlobalSearch(q = E.searchQuery, kind = E.searchKind) {
     const query = (q || "").trim();
     if (!query) return;
     E.searchQuery = query;
     E.searchKind = kind || "repositories";
-    E.loading = true;
-    triggerRender();
-    const res = await LD.call("gh_search", { kind: E.searchKind, q: query });
-    E.searchResults = res;
-    E.loading = false;
-    triggerRender();
+    await screen(go(), async (tk) => {
+      const res = await GHApi.call("gh_search", { kind: E.searchKind, q: query });
+      if (isCurrent(tk)) E.searchResults = res;
+      return null; // renderSearchTab shows its own error
+    });
   }
 
-  async function loadGists() {
-    E.loading = true;
-    triggerRender();
-    const res = await LD.call("gh_gists", {});
-    if (res?.ok) E.gists = res.gists || [];
-    E.loading = false;
-    triggerRender();
-  }
+  const loadGists = () => screen(go(), async (tk) => {
+    const res = await GHApi.call("gh_gists", {});
+    if (!isCurrent(tk)) return null;
+    if (!res?.ok) return res;
+    E.gists = res.gists || [];
+    return null;
+  });
 
-  async function loadProfileAndOrgs() {
-    E.loading = true;
-    triggerRender();
+  const loadProfileAndOrgs = () => screen(go(), async (tk) => {
     const [prof, stars, orgs, ssh] = await Promise.all([
-      LD.call("gh_profile", {}),
-      LD.call("gh_starred", {}),
-      LD.call("gh_orgs", {}),
-      LD.call("gh_ssh_keys", {}),
+      GHApi.call("gh_profile", {}),
+      GHApi.call("gh_starred", {}),
+      GHApi.call("gh_orgs", {}),
+      GHApi.call("gh_ssh_keys", {}),
     ]);
+    if (!isCurrent(tk)) return null;
     if (prof?.ok) E.profileUser = prof.user;
     if (stars?.ok) E.starredRepos = stars.repos || [];
     if (orgs?.ok) E.orgs = orgs.orgs || [];
     if (ssh?.ok) E.sshKeys = ssh.keys || [];
-    E.loading = false;
-    triggerRender();
-  }
+    return prof?.ok ? null : prof;
+  });
 
   async function selectOrg(orgLogin) {
     E.selectedOrg = orgLogin || "";
+    E.orgRepos = [];
+    E.orgMembers = [];
     if (!E.selectedOrg) {
-      E.orgRepos = [];
-      E.orgMembers = [];
       triggerRender();
       return;
     }
-    E.loading = true;
-    triggerRender();
-    const [rRes, mRes] = await Promise.all([
-      LD.call("gh_org_repos", { org: E.selectedOrg }),
-      LD.call("gh_org_members", { org: E.selectedOrg }),
-    ]);
-    E.orgRepos = rRes?.ok ? (rRes.repos || []) : [];
-    E.orgMembers = mRes?.ok ? (mRes.members || []) : [];
+    await screen(go(), async (tk) => {
+      const [rRes, mRes] = await Promise.all([
+        GHApi.call("gh_org_repos", { org: E.selectedOrg }),
+        GHApi.call("gh_org_members", { org: E.selectedOrg }),
+      ]);
+      if (!isCurrent(tk)) return null;
+      E.orgRepos = rRes?.ok ? (rRes.repos || []) : [];
+      E.orgMembers = mRes?.ok ? (mRes.members || []) : [];
+      return rRes?.ok ? null : rRes;
+    });
+  }
+
+  // Leaving a screen: drop whatever it was still loading.
+  function leave() {
+    go();
     E.loading = false;
-    triggerRender();
+    E.error = null;
+    E.retry = null;
+  }
+
+  // Account changed: nothing of the previous account may stay on screen.
+  function reset() {
+    leave();
+    resetRepo("");
+    Object.assign(E, {
+      events: [], eventsLoadedFor: "", notifications: [], searchResults: null, gists: [], selectedGist: null,
+      orgs: [], selectedOrg: "", orgRepos: [], orgMembers: [], profileUser: null, starredRepos: [], sshKeys: [],
+    });
+  }
+
+  function renderScreenError(renderErrorBanner) {
+    return E.error && renderErrorBanner ? renderErrorBanner(E.error, E.retry ? "ghx-retry-btn" : "") : "";
   }
 
   // ── Rendering: Repository Workspace ─────────────────────────────────────
@@ -614,9 +793,10 @@ const GitHubExplorer = (() => {
           `).join("")}
         </div>
 
-        ${E.loading ? `<div class="card" style="padding:28px;text-align:center;"><span class="muted">${icon("refresh", "spin")} Loading…</span></div>` : ""}
+        ${renderScreenError(helpers.renderErrorBanner)}
+        ${E.loading ? `<div class="card gh-loading-strip"><span class="muted">${icon("refresh", "spin")} ${esc(window.t("loading", "Loading…"))}</span></div>` : ""}
 
-        <div class="gh-repo-stage">
+        <div class="gh-repo-stage" ${E.loading ? `aria-busy="true"` : ""}>
           ${E.repoSubTab === "code" ? renderCodeTab() : ""}
           ${E.repoSubTab === "cicd" ? renderCicdTab() : ""}
           ${E.repoSubTab === "commits" ? renderCommitsTab() : ""}
@@ -654,7 +834,7 @@ const GitHubExplorer = (() => {
               ${icon("folder")}<span>${esc(window.t ? window.t("gh_tree_btn", "Files") : "Files")}</span>
             </button>
             <select id="ghx-ref-select" class="input sm" style="width:170px;">
-              ${E.branches.map((b) => `<option value="${esc(b)}" ${b === E.currentRef ? "selected" : ""}>🌿 ${esc(b)}</option>`).join("")}
+              ${(E.branches.includes(E.currentRef) || !E.currentRef ? E.branches : [E.currentRef, ...E.branches]).map((b) => `<option value="${esc(b)}" ${b === E.currentRef ? "selected" : ""}>🌿 ${esc(b)}</option>`).join("")}
             </select>
             <div class="gh-breadcrumbs">${breadcrumbs}</div>
           </div>
@@ -716,7 +896,7 @@ const GitHubExplorer = (() => {
                 <td class="muted sm" style="text-align:end;">${ent.type === "file" ? `${ent.size} B` : "dir"}</td>
               </tr>
             `).join("")}
-            ${!E.dirEntries.length ? `<tr><td colspan="3" class="muted sm" style="padding:18px;text-align:center;">Empty directory</td></tr>` : ""}
+            ${!E.dirEntries.length && !E.loading && !E.error ? `<tr><td colspan="3" class="muted sm" style="padding:18px;text-align:center;">Empty directory</td></tr>` : ""}
           </tbody>
         </table>
       </div>
@@ -745,9 +925,10 @@ const GitHubExplorer = (() => {
           <div class="gh-markdown-body" style="padding:18px;">${sanitizeHtml(file.renderedHtml)}</div>
         ` : `
           <div class="gh-code-scroll">
-            <table class="gh-code-table"><tbody>
-              ${lines.map((ln, idx) => `<tr><td class="gh-ln">${idx + 1}</td><td class="gh-lc">${esc(ln)}</td></tr>`).join("")}
-            </tbody></table>
+            <div class="gh-code-view">
+              <pre class="gh-code-gutter" aria-hidden="true">${lines.map((_l, idx) => idx + 1).join("\n")}</pre>
+              <pre class="gh-code-text">${esc(lines.join("\n"))}</pre>
+            </div>
           </div>
         `}
       </div>
@@ -776,7 +957,7 @@ const GitHubExplorer = (() => {
 
   function renderIssueDetail() {
     const iss = E.issueDetail;
-    if (!iss) return `<div class="card" style="padding:20px;">Issue not loaded.</div>`;
+    if (!iss) return E.loading || E.error ? "" : `<div class="card" style="padding:20px;">Issue not loaded.</div>`;
     const isOpen = iss.state === "open";
     return `
       <div style="display:flex;flex-direction:column;gap:14px;">
@@ -829,7 +1010,7 @@ const GitHubExplorer = (() => {
 
   function renderPRDetail() {
     const pr = E.prDetail;
-    if (!pr) return `<div class="card" style="padding:20px;">Pull Request not loaded.</div>`;
+    if (!pr) return E.loading || E.error ? "" : `<div class="card" style="padding:20px;">Pull Request not loaded.</div>`;
     const isOpen = pr.state === "open";
     const statusLabel = pr.merged ? "Merged" : pr.state;
     const statusColor = pr.merged ? "#a855f7" : isOpen ? "var(--green)" : "var(--red)";
@@ -1430,7 +1611,7 @@ const GitHubExplorer = (() => {
         const name = f.name.value.trim().toUpperCase();
         const value = f.value.value;
         const method = isSecret ? "gh_secret_upsert" : "gh_variable_upsert";
-        const res = await LD.call(method, { owner, repo, name, value, env: E.cicdSelectedEnv });
+        const res = await GHApi.call(method, { owner, repo, name, value, env: E.cicdSelectedEnv });
         if (res?.ok) {
           closeModal();
           toast("success", `${isSecret ? "Secret" : "Variable"} saved`, name);
@@ -1481,7 +1662,7 @@ const GitHubExplorer = (() => {
       async function doParse() {
         const local_site = $("#ghx-bulk-site", mRoot).value;
         const env_text = $("#ghx-bulk-text", mRoot).value;
-        const res = await LD.call("gh_env_bulk_parse", { local_site, env_text });
+        const res = await GHApi.call("gh_env_bulk_parse", { local_site, env_text });
         if (!res?.ok || !res.items?.length) {
           preview.innerHTML = `<p class="muted sm">No valid .env keys found.</p>`;
           importBtn.disabled = true;
@@ -1519,7 +1700,7 @@ const GitHubExplorer = (() => {
           if (parsedItems[i]) parsedItems[i].kind = sel.value;
         });
         importBtn.disabled = true;
-        const res = await LD.call("gh_env_bulk_import", { owner, repo, env: E.cicdSelectedEnv, items: parsedItems });
+        const res = await GHApi.call("gh_env_bulk_import", { owner, repo, env: E.cicdSelectedEnv, items: parsedItems });
         if (res?.ok) {
           closeModal();
           toast("success", "Bulk import complete", `${(res.secrets_saved || []).length} secrets, ${(res.variables_saved || []).length} variables saved.`);
@@ -1535,10 +1716,7 @@ const GitHubExplorer = (() => {
 
   // ── Global Tabs Renderers ───────────────────────────────────────────────
 
-  function renderFeedSection(username = "") {
-    if (username && E.eventsLoadedFor !== username) {
-      loadFeed(username);
-    }
+  function renderFeedSection() {
     return `
       <div class="card" style="padding:18px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
@@ -1557,7 +1735,7 @@ const GitHubExplorer = (() => {
               </div>
             `).join("")}
           </div>
-        ` : `<div class="muted sm">No recent feed events loaded yet.</div>`}
+        ` : `<div class="muted sm">${E.feedError ? esc(E.feedError) : "No recent activity."}</div>`}
       </div>
     `;
   }
@@ -1782,7 +1960,7 @@ const GitHubExplorer = (() => {
     $("#ghx-back-repos", root)?.addEventListener("click", closeRepo);
     $("#ghx-star-btn", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_star_toggle", { owner, repo, starred: E.starred });
+      const res = await GHApi.call("gh_star_toggle", { owner, repo, starred: E.starred });
       if (res?.ok) {
         E.starred = Boolean(res.starred);
         triggerRender();
@@ -1791,7 +1969,7 @@ const GitHubExplorer = (() => {
     $("#ghx-fork-btn", root)?.addEventListener("click", async () => {
       if (!confirm(`Fork ${E.activeRepo} to your account?`)) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_fork", { owner, repo });
+      const res = await GHApi.call("gh_fork", { owner, repo });
       if (res?.ok) {
         toast("success", "Repository Forked", res.repo?.full_name || "");
       } else {
@@ -1800,8 +1978,10 @@ const GitHubExplorer = (() => {
     });
     $("#ghx-clone-repo", root)?.addEventListener("click", () => parentCallbacks?.openCloneModal?.(E.activeRepo));
     $("#ghx-open-web", root)?.addEventListener("click", () => {
-      LD.call("gh_browser_open", { url: `https://github.com/${E.activeRepo}` });
+      GHApi.call("gh_browser_open", { url: `https://github.com/${E.activeRepo}` });
     });
+
+    $("#ghx-retry-btn", root)?.addEventListener("click", () => E.retry?.());
 
     $$("[data-ghxtab]", root).forEach((btn) => {
       btn.addEventListener("click", () => openRepo(E.activeRepo, btn.dataset.ghxtab));
@@ -1816,6 +1996,10 @@ const GitHubExplorer = (() => {
       E.currentRef = e.target.value;
       E.currentPath = "";
       E.fileData = null;
+      E.dirEntries = [];
+      E.readmeData = null;
+      E.treeItems = [];
+      E.treeKey = "";
       await openRepo(E.activeRepo, "code");
     });
     $$(".ghx-path-crumb, .ghx-entry-row", root).forEach((el) => {
@@ -1827,7 +2011,6 @@ const GitHubExplorer = (() => {
     $("#ghx-tree-filter", root)?.addEventListener("input", (e) => {
       E.treeFilter = e.target.value;
       triggerRender();
-      $("#ghx-tree-filter", root)?.focus();
     });
     $("#ghx-new-file-btn", root)?.addEventListener("click", () => {
       E.newFileMode = true;
@@ -1850,7 +2033,7 @@ const GitHubExplorer = (() => {
       const content = $("#ghx-file-content-input", root)?.value || "";
       const message = $("#ghx-file-msg-input", root)?.value.trim();
       const sha = $("#ghx-file-sha-input", root)?.value.trim() || "";
-      const res = await LD.call("gh_file_save", { owner, repo, path, content, message, branch: E.currentRef, sha });
+      const res = await GHApi.call("gh_file_save", { owner, repo, path, content, message, branch: E.currentRef, sha });
       if (res?.ok) {
         toast("success", "Committed File", path);
         E.editingFile = false;
@@ -1863,7 +2046,7 @@ const GitHubExplorer = (() => {
     $("#ghx-delete-file-btn", root)?.addEventListener("click", async () => {
       if (!E.fileData || !confirm(`Delete ${E.fileData.path} from branch ${E.currentRef}?`)) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_file_delete", {
+      const res = await GHApi.call("gh_file_delete", {
         owner, repo, path: E.fileData.path, sha: E.fileData.sha, branch: E.currentRef, message: `Delete ${E.fileData.path}`,
       });
       if (res?.ok) {
@@ -1876,7 +2059,7 @@ const GitHubExplorer = (() => {
     });
 
     // Issue Detail events
-    $("#ghx-back-issues", root)?.addEventListener("click", () => { E.activeIssueNumber = null; triggerRender(); });
+    $("#ghx-back-issues", root)?.addEventListener("click", () => openRepo(E.activeRepo, "issues"));
     $("#ghx-edit-issue-btn", root)?.addEventListener("click", () => {
       const iss = E.issueDetail;
       if (!iss) return;
@@ -1916,7 +2099,7 @@ const GitHubExplorer = (() => {
             body: $("#ghx-eiss-body", mRoot).value,
           };
           if (E.repoLabels.length) payload.labels = labels;
-          const res = await LD.call("gh_issue_update", payload);
+          const res = await GHApi.call("gh_issue_update", payload);
           if (res?.ok) {
             closeModal();
             toast("success", "Issue Updated");
@@ -1930,7 +2113,7 @@ const GitHubExplorer = (() => {
     $("#ghx-toggle-issue-state", root)?.addEventListener("click", async (e) => {
       const [owner, repo] = splitRepo(E.activeRepo);
       const next = e.currentTarget.dataset.next;
-      const res = await LD.call("gh_close_issue", { owner, repo, issue_number: E.activeIssueNumber, state: next });
+      const res = await GHApi.call("gh_close_issue", { owner, repo, issue_number: E.activeIssueNumber, state: next });
       if (res?.ok) await openIssueDetail(E.activeRepo, E.activeIssueNumber);
     });
     $("#ghx-issue-comment-form", root)?.addEventListener("submit", async (e) => {
@@ -1938,8 +2121,9 @@ const GitHubExplorer = (() => {
       const [owner, repo] = splitRepo(E.activeRepo);
       const body = $("#ghx-issue-comment-body", root)?.value.trim();
       if (!body) return;
-      const res = await LD.call("gh_issue_comment_create", { owner, repo, issue_number: E.activeIssueNumber, body });
+      const res = await GHApi.call("gh_issue_comment_create", { owner, repo, issue_number: E.activeIssueNumber, body });
       if (res?.ok) {
+        e.target.reset();
         toast("success", "Comment Posted");
         await openIssueDetail(E.activeRepo, E.activeIssueNumber);
       } else {
@@ -1948,7 +2132,7 @@ const GitHubExplorer = (() => {
     });
 
     // PR Detail events
-    $("#ghx-back-pulls", root)?.addEventListener("click", () => { E.activePRNumber = null; triggerRender(); });
+    $("#ghx-back-pulls", root)?.addEventListener("click", () => openRepo(E.activeRepo, "pulls"));
     $$("[data-prsub]", root).forEach((btn) => {
       btn.addEventListener("click", () => { E.prSubTab = btn.dataset.prsub; triggerRender(); });
     });
@@ -1957,14 +2141,14 @@ const GitHubExplorer = (() => {
     });
     $("#ghx-pr-update-branch", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_pull_update_branch", { owner, repo, pull_number: E.activePRNumber });
+      const res = await GHApi.call("gh_pull_update_branch", { owner, repo, pull_number: E.activePRNumber });
       toast(res?.ok ? "success" : "error", res?.ok ? "Branch Updated" : "Update Failed", res?.error || "");
     });
     $("#ghx-pr-merge-btn", root)?.addEventListener("click", () => parentCallbacks?.openMergePRModal?.(E.activeRepo, E.activePRNumber));
     $("#ghx-pr-close-btn", root)?.addEventListener("click", async () => {
       if (!confirm(`Close PR #${E.activePRNumber}?`)) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      await LD.call("gh_close_pull", { owner, repo, pull_number: E.activePRNumber });
+      await GHApi.call("gh_close_pull", { owner, repo, pull_number: E.activePRNumber });
       await openPullDetail(E.activeRepo, E.activePRNumber);
     });
     $("#ghx-pr-review-form", root)?.addEventListener("submit", async (e) => {
@@ -1975,11 +2159,12 @@ const GitHubExplorer = (() => {
       let res;
       if (ev === "COMMENT_ONLY") {
         if (!body) return;
-        res = await LD.call("gh_issue_comment_create", { owner, repo, issue_number: E.activePRNumber, body });
+        res = await GHApi.call("gh_issue_comment_create", { owner, repo, issue_number: E.activePRNumber, body });
       } else {
-        res = await LD.call("gh_pull_review_create", { owner, repo, pull_number: E.activePRNumber, event: ev, body });
+        res = await GHApi.call("gh_pull_review_create", { owner, repo, pull_number: E.activePRNumber, event: ev, body });
       }
       if (res?.ok) {
+        e.target.reset();
         toast("success", "Submitted");
         await openPullDetail(E.activeRepo, E.activePRNumber);
       } else {
@@ -1988,14 +2173,14 @@ const GitHubExplorer = (() => {
     });
 
     // Actions Run Detail events
-    $("#ghx-back-actions", root)?.addEventListener("click", () => { E.activeRunId = null; triggerRender(); });
+    $("#ghx-back-actions", root)?.addEventListener("click", () => openRepo(E.activeRepo, "actions"));
     $$(".ghx-load-job-logs", root).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const [owner, repo] = splitRepo(E.activeRepo);
         E.selectedJobId = parseInt(btn.dataset.job, 10);
         E.jobLogs = "Loading logs…";
         triggerRender();
-        const res = await LD.call("gh_job_logs", { owner, repo, job_id: E.selectedJobId });
+        const res = await GHApi.call("gh_job_logs", { owner, repo, job_id: E.selectedJobId });
         E.jobLogs = res?.ok ? (res.text || "(Empty log)") : (res?.error || "Failed to download logs.");
         E.jobLogsTruncated = Boolean(res?.truncated);
         triggerRender();
@@ -2003,17 +2188,17 @@ const GitHubExplorer = (() => {
     });
     $("#ghx-rerun-all", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_workflow_rerun", { owner, repo, run_id: E.activeRunId, failed_only: false });
+      const res = await GHApi.call("gh_workflow_rerun", { owner, repo, run_id: E.activeRunId, failed_only: false });
       toast(res?.ok ? "success" : "error", res?.ok ? "Workflow Re-run Triggered" : "Failed", res?.error || "");
     });
     $("#ghx-rerun-failed", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_workflow_rerun", { owner, repo, run_id: E.activeRunId, failed_only: true });
+      const res = await GHApi.call("gh_workflow_rerun", { owner, repo, run_id: E.activeRunId, failed_only: true });
       toast(res?.ok ? "success" : "error", res?.ok ? "Failed Jobs Re-run Triggered" : "Failed", res?.error || "");
     });
     $("#ghx-cancel-run", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_workflow_cancel", { owner, repo, run_id: E.activeRunId });
+      const res = await GHApi.call("gh_workflow_cancel", { owner, repo, run_id: E.activeRunId });
       toast(res?.ok ? "success" : "error", res?.ok ? "Workflow Run Cancelled" : "Failed", res?.error || "");
     });
 
@@ -2022,10 +2207,12 @@ const GitHubExplorer = (() => {
       el.addEventListener("click", async (e) => {
         e.preventDefault();
         const [owner, repo] = splitRepo(E.activeRepo);
-        const res = await LD.call("gh_commit_detail", { owner, repo, sha: el.dataset.sha });
+        const res = await GHApi.call("gh_commit_detail", { owner, repo, sha: el.dataset.sha });
         if (res?.ok) {
           E.selectedCommit = res.commit;
           triggerRender();
+        } else {
+          toast("error", "Commit", res?.error || "");
         }
       });
     });
@@ -2034,7 +2221,7 @@ const GitHubExplorer = (() => {
       const [owner, repo] = splitRepo(E.activeRepo);
       E.compareBase = $("#ghx-compare-base", root)?.value || "main";
       E.compareHead = $("#ghx-compare-head", root)?.value || "main";
-      const res = await LD.call("gh_compare", { owner, repo, base: E.compareBase, head: E.compareHead });
+      const res = await GHApi.call("gh_compare", { owner, repo, base: E.compareBase, head: E.compareHead });
       if (res?.ok) {
         E.compareResult = res;
         triggerRender();
@@ -2067,7 +2254,7 @@ const GitHubExplorer = (() => {
         $("#ghx-create-rel-form", mRoot)?.addEventListener("submit", async (e) => {
           e.preventDefault();
           const [owner, repo] = splitRepo(E.activeRepo);
-          const res = await LD.call("gh_create_release", {
+          const res = await GHApi.call("gh_create_release", {
             owner, repo,
             tag_name: $("#ghx-rel-tag", mRoot).value.trim(),
             name: $("#ghx-rel-name", mRoot).value.trim(),
@@ -2088,7 +2275,7 @@ const GitHubExplorer = (() => {
       btn.addEventListener("click", async () => {
         if (!confirm("Delete this release?")) return;
         const [owner, repo] = splitRepo(E.activeRepo);
-        await LD.call("gh_delete_release", { owner, repo, release_id: parseInt(btn.dataset.id, 10) });
+        await GHApi.call("gh_delete_release", { owner, repo, release_id: parseInt(btn.dataset.id, 10) });
         await openRepo(E.activeRepo, "releases");
       });
     });
@@ -2097,7 +2284,7 @@ const GitHubExplorer = (() => {
     $("#ghx-repo-settings-form", root)?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_repo_update", {
+      const res = await GHApi.call("gh_repo_update", {
         owner, repo,
         updates: {
           description: $("#ghx-set-desc", root)?.value || "",
@@ -2115,7 +2302,7 @@ const GitHubExplorer = (() => {
       const url = prompt("Webhook Payload URL (https://...):");
       if (!url) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      LD.call("gh_webhook_create", { owner, repo, url, events: ["push", "pull_request"] }).then((res) => {
+      GHApi.call("gh_webhook_create", { owner, repo, url, events: ["push", "pull_request"] }).then((res) => {
         toast(res?.ok ? "success" : "error", res?.ok ? "Webhook Added" : "Error", res?.error || "");
         if (res?.ok) openRepo(E.activeRepo, "settings");
       });
@@ -2124,7 +2311,7 @@ const GitHubExplorer = (() => {
       btn.addEventListener("click", async () => {
         if (!confirm("Delete webhook?")) return;
         const [owner, repo] = splitRepo(E.activeRepo);
-        await LD.call("gh_webhook_delete", { owner, repo, hook_id: parseInt(btn.dataset.id, 10) });
+        await GHApi.call("gh_webhook_delete", { owner, repo, hook_id: parseInt(btn.dataset.id, 10) });
         await openRepo(E.activeRepo, "settings");
       });
     });
@@ -2150,7 +2337,7 @@ const GitHubExplorer = (() => {
         $("#ghx-add-dkey-form", mRoot)?.addEventListener("submit", async (ev) => {
           ev.preventDefault();
           const [owner, repo] = splitRepo(E.activeRepo);
-          const res = await LD.call("gh_add_deploy_key", {
+          const res = await GHApi.call("gh_add_deploy_key", {
             owner, repo,
             title: $("#ghx-dk-title", mRoot).value.trim(),
             key: $("#ghx-dk-key", mRoot).value.trim(),
@@ -2170,7 +2357,7 @@ const GitHubExplorer = (() => {
       btn.addEventListener("click", async () => {
         if (!confirm("Remove deploy key?")) return;
         const [owner, repo] = splitRepo(E.activeRepo);
-        await LD.call("gh_delete_deploy_key", { owner, repo, key_id: parseInt(btn.dataset.id, 10) });
+        await GHApi.call("gh_delete_deploy_key", { owner, repo, key_id: parseInt(btn.dataset.id, 10) });
         await openRepo(E.activeRepo, "settings");
       });
     });
@@ -2194,7 +2381,7 @@ const GitHubExplorer = (() => {
     };
     const refreshCicdYamlPreview = async () => {
       saveCicdFormState();
-      const res = await LD.call("gh_cicd_preview_yaml", {
+      const res = await GHApi.call("gh_cicd_preview_yaml", {
         stack: E.cicdForm.stack,
         branch: E.cicdForm.branch,
         strategy: E.cicdForm.strategy,
@@ -2234,7 +2421,7 @@ const GitHubExplorer = (() => {
       const btn = $("#ghx-cicd-bind-btn", root);
       if (btn) btn.disabled = true;
       try {
-        const res = await LD.call("gh_vps_bind", {
+        const res = await GHApi.call("gh_vps_bind", {
           owner, repo,
           server_id: E.cicdForm.serverId,
           domain: E.cicdForm.domain,
@@ -2265,7 +2452,7 @@ const GitHubExplorer = (() => {
     $$(".ghx-dispatch-wf", root).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const [owner, repo] = splitRepo(E.activeRepo);
-        const res = await LD.call("gh_trigger_workflow", { owner, repo, workflow_id: btn.dataset.wf, ref: E.currentRef || "main" });
+        const res = await GHApi.call("gh_trigger_workflow", { owner, repo, workflow_id: btn.dataset.wf, ref: E.currentRef || "main" });
         toast(res?.ok ? "success" : "error", res?.ok ? "Workflow Triggered" : "Dispatch Failed", res?.error || "");
       });
     });
@@ -2273,16 +2460,14 @@ const GitHubExplorer = (() => {
       btn.addEventListener("click", async () => {
         const [owner, repo] = splitRepo(E.activeRepo);
         E.cicdSelectedEnv = btn.dataset.env || "";
-        E.loading = true;
-        triggerRender();
-        try { await loadCicdTabData(owner, repo); } finally { E.loading = false; triggerRender(); }
+        await screen(go(), () => loadCicdTabData(owner, repo).then(() => null));
       });
     });
     $("#ghx-env-create-btn", root)?.addEventListener("click", async () => {
       const envName = await promptModal("New GitHub Environment", "Name (e.g. production, staging)", "production");
       if (!envName) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_environment_upsert", { owner, repo, env: envName.trim() });
+      const res = await GHApi.call("gh_environment_upsert", { owner, repo, env: envName.trim() });
       if (res?.ok) {
         E.cicdSelectedEnv = envName.trim();
         toast("success", "Environment ready", envName.trim());
@@ -2296,7 +2481,7 @@ const GitHubExplorer = (() => {
       if (!E.cicdSelectedEnv) return;
       if (!confirm(`Delete GitHub Environment "${E.cicdSelectedEnv}"?`)) return;
       const [owner, repo] = splitRepo(E.activeRepo);
-      const res = await LD.call("gh_environment_delete", { owner, repo, env: E.cicdSelectedEnv });
+      const res = await GHApi.call("gh_environment_delete", { owner, repo, env: E.cicdSelectedEnv });
       if (res?.ok) {
         toast("success", "Environment deleted");
         E.cicdSelectedEnv = "";
@@ -2321,7 +2506,7 @@ const GitHubExplorer = (() => {
         const nm = btn.dataset.name;
         if (!confirm(`Delete secret "${nm}"?`)) return;
         const [owner, repo] = splitRepo(E.activeRepo);
-        const res = await LD.call("gh_secret_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
+        const res = await GHApi.call("gh_secret_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
         toast(res?.ok ? "success" : "error", res?.ok ? "Secret deleted" : "Error", res?.error || "");
         await loadCicdTabData(owner, repo);
         triggerRender();
@@ -2342,7 +2527,7 @@ const GitHubExplorer = (() => {
         const nm = btn.dataset.name;
         if (!confirm(`Delete variable "${nm}"?`)) return;
         const [owner, repo] = splitRepo(E.activeRepo);
-        const res = await LD.call("gh_variable_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
+        const res = await GHApi.call("gh_variable_delete", { owner, repo, name: nm, env: E.cicdSelectedEnv });
         toast(res?.ok ? "success" : "error", res?.ok ? "Variable deleted" : "Error", res?.error || "");
         await loadCicdTabData(owner, repo);
         triggerRender();
@@ -2354,7 +2539,7 @@ const GitHubExplorer = (() => {
     });
 
     // Global tab events (Feed, Notifications, Search, Gists, Profile)
-    $("#ghx-refresh-feed", root)?.addEventListener("click", () => { E.eventsLoadedFor = ""; loadFeed(""); });
+    $("#ghx-refresh-feed", root)?.addEventListener("click", () => { GHApi.clear(); loadFeed(E.eventsLoadedFor); });
     $$(".ghx-open-repo-link", root).forEach((el) => {
       el.addEventListener("click", (e) => {
         e.preventDefault();
@@ -2370,15 +2555,15 @@ const GitHubExplorer = (() => {
         loadNotifications();
       });
     });
-    $("#ghx-notif-refresh", root)?.addEventListener("click", loadNotifications);
+    $("#ghx-notif-refresh", root)?.addEventListener("click", () => { GHApi.clear(); loadNotifications(); });
     $("#ghx-notif-read-all", root)?.addEventListener("click", async () => {
-      await LD.call("gh_notifications_read_all");
+      await GHApi.call("gh_notifications_read_all");
       toast("success", "All notifications marked as read");
       await loadNotifications();
     });
     $$(".ghx-notif-read", root).forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await LD.call("gh_notification_read", { thread_id: btn.dataset.id });
+        await GHApi.call("gh_notification_read", { thread_id: btn.dataset.id });
         await loadNotifications();
       });
     });
@@ -2414,8 +2599,8 @@ const GitHubExplorer = (() => {
     $$(".ghx-open-gist", root).forEach((el) => {
       el.addEventListener("click", async (e) => {
         e.preventDefault();
-        const res = await LD.call("gh_gist_detail", { gist_id: el.dataset.id });
-        if (res?.ok) { E.selectedGist = res.gist; triggerRender(); }
+        const res = await GHApi.call("gh_gist_detail", { gist_id: el.dataset.id });
+        if (res?.ok) { E.selectedGist = res.gist; triggerRender(); } else toast("error", "Gist", res?.error || "");
       });
     });
     $("#ghx-back-gists", root)?.addEventListener("click", () => { E.selectedGist = null; triggerRender(); });
@@ -2446,7 +2631,7 @@ const GitHubExplorer = (() => {
         $("#ghx-edit-gist-form", mRoot)?.addEventListener("submit", async (ev) => {
           ev.preventDefault();
           const newFname = $("#ghx-eg-fname", mRoot).value.trim();
-          const res = await LD.call("gh_gist_update", {
+          const res = await GHApi.call("gh_gist_update", {
             gist_id: g.id,
             description: $("#ghx-eg-desc", mRoot).value.trim(),
             files: { [newFname]: $("#ghx-eg-content", mRoot).value },
@@ -2454,7 +2639,7 @@ const GitHubExplorer = (() => {
           if (res?.ok) {
             closeModal();
             toast("success", "Gist Updated");
-            const det = await LD.call("gh_gist_detail", { gist_id: g.id });
+            const det = await GHApi.call("gh_gist_detail", { gist_id: g.id });
             if (det?.ok) E.selectedGist = det.gist;
             triggerRender();
           } else {
@@ -2487,7 +2672,7 @@ const GitHubExplorer = (() => {
           e.preventDefault();
           const fname = $("#ghx-gist-fname", mRoot).value.trim();
           const content = $("#ghx-gist-content", mRoot).value;
-          const res = await LD.call("gh_gist_create", {
+          const res = await GHApi.call("gh_gist_create", {
             description: $("#ghx-gist-desc", mRoot).value.trim(),
             public: $("#ghx-gist-public", mRoot).checked,
             files: { [fname]: content },
@@ -2505,7 +2690,7 @@ const GitHubExplorer = (() => {
 
     $("#ghx-profile-web", root)?.addEventListener("click", () => {
       const login = E.profileUser?.login || "";
-      LD.call("gh_browser_open", { url: login ? `https://github.com/${login}` : "https://github.com" });
+      GHApi.call("gh_browser_open", { url: login ? `https://github.com/${login}` : "https://github.com" });
     });
     $$(".ghx-select-org", root).forEach((btn) => {
       btn.addEventListener("click", () => selectOrg(btn.dataset.org));
@@ -2516,6 +2701,10 @@ const GitHubExplorer = (() => {
     LANG_COLORS,
     state: E,
     setRenderCallback,
+    setListLoader,
+    leave,
+    reset,
+    renderScreenError,
     openRepo,
     closeRepo,
     openPullDetail,

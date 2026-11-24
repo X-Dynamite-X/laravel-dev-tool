@@ -176,6 +176,14 @@ cp "$TARBALL" "$PUBLIC_RELEASE_DIR/laravel-dev-tool.tar.gz"
 cp "$SHA_FILE" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}.tar.gz.sha256"
 cp "$ROOT_DIR/README.USER.md" "$PUBLIC_RELEASE_DIR/INSTALL.md"
 
+# The public README is the project's own, without the developer section, next to its pictures.
+for readme in README.md README.ar.md; do
+  sed -e '/<!-- developers:start -->/,/<!-- developers:end -->/d' -e 's#docs/images/#images/#g' \
+    "$ROOT_DIR/$readme" > "$PUBLIC_RELEASE_DIR/$readme"
+done
+mkdir -p "$PUBLIC_RELEASE_DIR/images"
+cp "$ROOT_DIR"/docs/images/*.png "$PUBLIC_RELEASE_DIR/images/"
+
 echo "Built: $TARBALL"
 echo "Built: $SHA_FILE"
 echo "Built: $INSTALLER"

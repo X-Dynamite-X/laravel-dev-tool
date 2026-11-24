@@ -104,7 +104,7 @@ class TestGitHubApiOperations(unittest.TestCase):
             captured.append((req.get_method(), req.full_url, json.loads(req.data.decode("utf-8"))))
             return _FakeHTTPResponse(json.dumps({"number": 42, "state": "open"}))
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("github._urlopen", side_effect=fake_urlopen):
             res_open = self.gh.close_issue("acme", "web", 42, state="open")
             res_closed = self.gh.close_issue("acme", "web", 42, state="closed", state_reason="not_planned")
 
@@ -126,7 +126,7 @@ class TestGitHubApiOperations(unittest.TestCase):
                 )
             raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", {}, io.BytesIO(b""))
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("github._urlopen", side_effect=fake_urlopen):
             first = self.gh.list_repos()
             second = self.gh.list_repos()
 
@@ -162,7 +162,7 @@ class TestGitHubApiOperations(unittest.TestCase):
                 return _FakeHTTPResponse(json.dumps({"commit": {"sha": "c2"}}))
             raise AssertionError(f"Unexpected call: {method} {url}")
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("github._urlopen", side_effect=fake_urlopen):
             d_res = self.gh.get_repo_contents("octocat", "app")
             self.assertEqual(d_res["kind"], "dir")
             self.assertEqual([e["name"] for e in d_res["entries"]], ["app", "README.md"])
@@ -213,7 +213,7 @@ class TestGitHubApiOperations(unittest.TestCase):
                 return _FakeHTTPResponse(json.dumps([{"id": "e1", "type": "PushEvent", "actor": {"login": "octocat"}, "repo": {"name": "octocat/app"}, "payload": {"ref": "refs/heads/main", "size": 2}}]))
             raise AssertionError(f"Unexpected request: {m} {u}")
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("github._urlopen", side_effect=fake_urlopen):
             files_res = self.gh.list_pull_files("octocat", "app", 5)
             self.assertEqual(files_res["files"][0]["filename"], "a.php")
 

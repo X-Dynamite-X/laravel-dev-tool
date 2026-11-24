@@ -2134,7 +2134,7 @@ async function loadServersCount() {
   Demo.handle = function (id, method, params) {
     const ok = (data) => setTimeout(() => LD.resolve(id, { ok: true, data }), 160);
     switch (method) {
-      case "servers": return ok({ servers: demoServers, ssh_hosts: ["roayat", "do-box"], mux: true });
+      case "servers": return ok({ servers: demoServers, ssh_hosts: ["staging-box", "backup-box"], mux: true });
       case "server_info": return ok({
         hostname: "prod-01", os: "Ubuntu 24.04.1 LTS", kernel: "6.8.0-45-generic", uptime: "1893210", load: "0.42 0.37 0.30",
         cpus: "4", mem_total: "8264736768", mem_used: "5123637248", disk_total: "84321009664", disk_used: "71028514816",

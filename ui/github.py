@@ -8,12 +8,15 @@ issues, GitHub Actions workflows, and local Laravel site publishing via GitHub R
 from __future__ import annotations
 
 import base64
+import http.client
+import io
 import json
 import os
 import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -222,6 +225,157 @@ def analyze_gh_error(
     }
 
 
+class _PooledResponse:
+    """A fully read HTTP response with the few urlopen() features GitHubClient uses."""
+
+    def __init__(self, status: int, headers: Any, body: bytes):
+        self.status = status
+        self.headers = headers
+        self._body = io.BytesIO(body)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+class _HttpsPool:
+    """Keep-alive HTTPS connections.
+
+    urllib opens a new TCP+TLS connection for every call, which is most of the time a
+    GitHub request takes. Opening one repository needs several requests, so reuse connections.
+    """
+
+    IDLE_SECONDS = 50
+    MAX_IDLE = 8
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle: dict[str, list[tuple[http.client.HTTPSConnection, float]]] = {}
+        self._ctx: ssl.SSLContext | None = None
+
+    def context(self) -> ssl.SSLContext:
+        with self._lock:
+            if self._ctx is None:
+                self._ctx = ssl.create_default_context()
+            return self._ctx
+
+    def _take(self, host: str) -> http.client.HTTPSConnection | None:
+        stale = []
+        found = None
+        with self._lock:
+            conns = self._idle.get(host, [])
+            while conns:
+                conn, since = conns.pop()
+                if time.monotonic() - since < self.IDLE_SECONDS:
+                    found = conn
+                    break
+                stale.append(conn)
+        for conn in stale:
+            conn.close()
+        return found
+
+    def _give(self, host: str, conn: http.client.HTTPSConnection) -> None:
+        with self._lock:
+            conns = self._idle.setdefault(host, [])
+            if len(conns) < self.MAX_IDLE:
+                conns.append((conn, time.monotonic()))
+                return
+        conn.close()
+
+    @staticmethod
+    def _proxied(host: str) -> bool:
+        proxies = urllib.request.getproxies()
+        return bool(proxies.get("https") or proxies.get("all")) and not urllib.request.proxy_bypass(host)
+
+    def urlopen(self, req: urllib.request.Request, timeout: float = 15, context: Any = None) -> Any:
+        """Same contract as urllib.request.urlopen (raises HTTPError / URLError)."""
+        parts = urllib.parse.urlsplit(req.full_url)
+        host = parts.netloc
+        if parts.scheme != "https" or self._proxied(parts.hostname or ""):
+            return urllib.request.urlopen(req, timeout=timeout, context=context or self.context())
+
+        method = req.get_method()
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        headers = dict(req.header_items())
+        # A reused connection may have been closed by the server. Only a read can be repeated safely.
+        conn = self._take(host) if method in ("GET", "HEAD") else None
+        while True:
+            reused = conn is not None
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, timeout=timeout, context=self.context())
+            try:
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(method, path, body=req.data, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                break
+            except TimeoutError as exc:
+                conn.close()
+                raise urllib.error.URLError("timed out") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                conn.close()
+                if reused:
+                    conn = None
+                    continue
+                raise urllib.error.URLError(exc) from exc
+        if resp.will_close:
+            conn.close()
+        else:
+            self._give(host, conn)
+
+        if resp.status in (301, 302, 303, 307, 308) and method in ("GET", "HEAD"):
+            # Renamed repositories: let urllib follow it.
+            return urllib.request.urlopen(req, timeout=timeout, context=self.context())
+        if resp.status >= 300:
+            raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(body))
+        return _PooledResponse(resp.status, resp.headers, body)
+
+
+_HTTPS_POOL = _HttpsPool()
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 15, context: Any = None) -> Any:
+    return _HTTPS_POOL.urlopen(req, timeout=timeout, context=context)
+
+
+GIT_TIMEOUT = 8  # seconds, local read-only git commands
+GIT_NET_TIMEOUT = 600  # seconds, clone and push
+
+
+def _git_env(token: str = "") -> dict[str, str]:
+    """Environment for git: never prompt, and authenticate github.com without ever putting
+    the token in the command line or in .git/config."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+        })
+    return env
+
+
+def _run_git(args: list[str], cwd: Path | None = None, timeout: float = GIT_TIMEOUT, token: str = "") -> subprocess.CompletedProcess[str]:
+    """Run git with a timeout; failures come back as a non-zero return code, never an exception."""
+    cmd = ["git"] + (["-C", str(cwd)] if cwd else []) + args
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False,
+                              stdin=subprocess.DEVNULL, timeout=timeout, env=_git_env(token))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"git timed out after {int(timeout)} seconds")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
 class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip GitHub Authorization headers when following cross-origin redirects (e.g., job logs)."""
 
@@ -286,6 +440,7 @@ class GitHubClient:
         self._cached_creds: dict[str, Any] | None = None
         self._cached_vault_unlocked: bool | None = None
         self._etag_cache: dict[str, tuple[str, Any, dict[str, str], dict[str, str], dict[str, int], float]] = {}
+        self._last_rate_limit: tuple[str, dict[str, str]] | None = None
 
     # ── Token Encryption & Vault Integration ─────────────────────────────────
 
@@ -680,9 +835,8 @@ class GitHubClient:
         body_bytes = json.dumps(data).encode("utf-8") if data is not None else None
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
 
-        ctx = ssl.create_default_context()
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 if raw_response:
                     payload: Any = raw
@@ -695,6 +849,8 @@ class GitHubClient:
                     "remaining": resp.headers.get("X-RateLimit-Remaining", "5000"),
                     "reset": resp.headers.get("X-RateLimit-Reset", "0"),
                 }
+                if override_token is None:
+                    self._last_rate_limit = (account_id, rate_limit)
                 pagination = _parse_link_header(resp.headers.get("Link", ""))
                 etag_val = resp.headers.get("ETag", "")
                 if method == "GET" and use_cache and etag_val:
@@ -799,7 +955,7 @@ class GitHubClient:
         }
         req = urllib.request.Request(url, headers=headers, method="GET")
         opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            urllib.request.HTTPSHandler(context=_HTTPS_POOL.context()),
             _NoAuthRedirectHandler(),
         )
         try:
@@ -889,9 +1045,18 @@ class GitHubClient:
         tok = creds.get("token", "")
         masked = creds.get("token_hint") or self._mask_token(tok)
 
+        limit = self._last_rate_limit
+        rate = limit[1] if limit and limit[0] == creds.get("account_id", "") else {}
+
+        def _num(key: str) -> int | None:
+            val = str(rate.get(key, ""))
+            return int(val) if val.isdigit() else None
+
         return {
             "configured": True,
             "vault_locked": False,
+            "rate_limit_remaining": _num("remaining"),
+            "rate_limit_total": _num("limit"),
             "account_id": creds.get("account_id", ""),
             "account_name": creds.get("account_name", ""),
             "username": creds.get("username", ""),
@@ -2731,8 +2896,8 @@ class GitHubClient:
         if not sdir:
             return {"ok": False, "error": f"Site directory '{site_name_or_path}' not found."}
 
-        git_dir = sdir / ".git"
-        if not git_dir.is_dir():
+        # In a worktree or submodule ".git" is a file.
+        if not (sdir / ".git").exists():
             return {
                 "ok": True,
                 "is_git": False,
@@ -2743,27 +2908,27 @@ class GitHubClient:
                 "unpushed": 0,
             }
 
-        def run_git(args: list[str]) -> str:
-            try:
-                res = subprocess.run(["git", "-C", str(sdir)] + args, capture_output=True, text=True, check=False)
-                return res.stdout.strip()
-            except Exception:
-                return ""
-
-        remote_url = run_git(["config", "--get", "remote.origin.url"])
-        branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
-        status_porcelain = run_git(["status", "--porcelain"])
-        unpushed_str = run_git(["rev-list", f"@{'{u}'}..HEAD", "--count"])
-        unpushed = int(unpushed_str) if unpushed_str.isdigit() else 0
+        remote_url = _run_git(["config", "--get", "remote.origin.url"], sdir).stdout.strip()
+        # One command gives the branch, the ahead count and the changed files.
+        st = _run_git(["status", "--porcelain=v2", "--branch"], sdir)
+        if st.returncode != 0:
+            return {"ok": False, "error": (st.stderr or "git status failed").strip()}
+        branch, unpushed, clean = "main", 0, True
+        for line in st.stdout.splitlines():
+            if line.startswith("# branch.head "):
+                branch = line[len("# branch.head "):]
+            elif line.startswith("# branch.ab "):
+                m_ab = re.search(r"\+(\d+)", line)
+                unpushed = int(m_ab.group(1)) if m_ab else 0
+            elif line and not line.startswith("#"):
+                clean = False
 
         # Parse owner and repo name from remote url
         repo_owner = ""
         repo_name = ""
-        if remote_url:
-            m = re.search(r"github\.com[:/]([^/]+)/([^/\.]+)(?:\.git)?", remote_url)
-            if m:
-                repo_owner = m.group(1)
-                repo_name = m.group(2)
+        m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", remote_url)
+        if m:
+            repo_owner, repo_name = m.group(1), m.group(2)
 
         return {
             "ok": True,
@@ -2774,7 +2939,7 @@ class GitHubClient:
             "repo_name": repo_name,
             "repo_full_name": f"{repo_owner}/{repo_name}" if repo_owner and repo_name else "",
             "branch": branch,
-            "clean": not bool(status_porcelain),
+            "clean": clean,
             "unpushed": unpushed,
         }
 
@@ -2812,9 +2977,9 @@ class GitHubClient:
 
         # 2. Local git orchestration
         def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(args, cwd=str(sdir), capture_output=True, text=True, check=False)
+            return _run_git(args[1:], sdir, timeout=120)
 
-        if not (sdir / ".git").is_dir():
+        if not (sdir / ".git").exists():
             run_cmd(["git", "init", "-b", "main"])
 
         # Check default gitignore
@@ -2832,22 +2997,13 @@ class GitHubClient:
             run_cmd(["git", "add", "."])
             run_cmd(["git", "commit", "-m", "Initial commit from Laravel Dev Tool"])
 
-        # Set authenticated remote URL
-        auth_url = f"https://oauth2:{token}@github.com/{owner}/{rname}.git"
-        run_cmd(["git", "remote", "remove", "origin"])
-        add_remote = run_cmd(["git", "remote", "add", "origin", auth_url])
-        if add_remote.returncode != 0:
-            run_cmd(["git", "remote", "set-url", "origin", auth_url])
-
-        # Push to main
-        push_res = run_cmd(["git", "push", "-u", "origin", "main"])
-        if push_res.returncode != 0:
-            # Fallback to master if branch was master
-            push_res = run_cmd(["git", "push", "-u", "origin", "master"])
-
-        # Clean token from remote origin url so plain credentials aren't saved in git config
         clean_remote = f"https://github.com/{owner}/{rname}.git"
-        run_cmd(["git", "remote", "set-url", "origin", clean_remote])
+        if run_cmd(["git", "remote", "set-url", "origin", clean_remote]).returncode != 0:
+            run_cmd(["git", "remote", "add", "origin", clean_remote])
+
+        # Push whatever branch is checked out (not every project uses main/master).
+        branch = run_cmd(["git", "symbolic-ref", "--short", "HEAD"]).stdout.strip() or "main"
+        push_res = _run_git(["push", "-u", "origin", branch], sdir, timeout=GIT_NET_TIMEOUT, token=token)
 
         return {
             "ok": True,
@@ -2871,9 +3027,9 @@ class GitHubClient:
             return {"ok": False, "error": "Repo full name must be in format 'owner/repo'."}
 
         def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(args, cwd=str(sdir), capture_output=True, text=True, check=False)
+            return _run_git(args[1:], sdir, timeout=30)
 
-        if not (sdir / ".git").is_dir():
+        if not (sdir / ".git").exists():
             run_cmd(["git", "init", "-b", "main"])
 
         remote_url = f"https://github.com/{target_repo}.git"
@@ -2912,15 +3068,9 @@ class GitHubClient:
         if dest.exists() and any(dest.iterdir()):
             return {"ok": False, "error": f"Destination directory '{dest}' already exists and is not empty."}
 
-        auth_url = f"https://oauth2:{token}@github.com/{repo_part}.git"
-        clean_url = f"https://github.com/{repo_part}.git"
-
-        res = subprocess.run(["git", "clone", auth_url, str(dest)], capture_output=True, text=True, check=False)
+        res = _run_git(["clone", f"https://github.com/{repo_part}.git", str(dest)], timeout=GIT_NET_TIMEOUT, token=token)
         if res.returncode != 0:
             return {"ok": False, "error": f"Clone failed: {res.stderr or res.stdout}"}
-
-        # Reset remote to clean URL
-        subprocess.run(["git", "-C", str(dest), "remote", "set-url", "origin", clean_url], capture_output=True, check=False)
 
         return {
             "ok": True,

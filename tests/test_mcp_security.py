@@ -41,6 +41,40 @@ class TestArtisanAllowlist(unittest.TestCase):
                 validate_artisan_command(cmd)
 
 
+class TestPrivilegedTools(unittest.TestCase):
+    def argv(self, name, **args):
+        with mock.patch.object(mcp_server, "list_sites", return_value=[{"name": "shop"}]), \
+             mock.patch("sites.php_versions", return_value=["8.4"]):
+            return mcp_server.privileged_argv(name, args)[1:]
+
+    def test_builds_fixed_commands(self):
+        self.assertEqual(self.argv("service_control", service="nginx", action="restart"), ["service", "restart", "nginx"])
+        self.assertEqual(self.argv("site_secure", project="shop"), ["secure", "shop"])
+        self.assertEqual(self.argv("site_php_set", project="shop", version="8.4"), ["isolate", "shop", "8.4"])
+        self.assertEqual(self.argv("xdebug_on_demand", version="8.4", action="enable"), ["php-debug-pool", "8.4", "enable"])
+
+    def test_rejects_anything_else(self):
+        for name, args in [
+            ("service_control", {"service": "ssh", "action": "stop"}),
+            ("service_control", {"service": "nginx; id", "action": "stop"}),
+            ("service_control", {"service": "nginx", "action": "--help"}),
+            ("site_secure", {"project": ""}),
+            ("site_secure", {"project": "../etc"}),
+            ("site_php_set", {"project": "shop", "version": "7.0"}),
+            ("xdebug_on_demand", {"version": "8.4", "action": "rm"}),
+        ]:
+            with self.assertRaises(ValueError, msg=(name, args)):
+                self.argv(name, **args)
+
+    def test_runs_without_prompt_and_without_the_rpc_stdin(self):
+        proc = mock.Mock(returncode=0, stdout="nginx: active", stderr="")
+        with mock.patch.object(mcp_server.subprocess, "run", return_value=proc) as run:
+            res = mcp_server.handle_tool_call("service_control", {"service": "nginx", "action": "restart"})
+        self.assertEqual(res["output"], "nginx: active")
+        self.assertEqual(run.call_args.kwargs["env"]["LARAVEL_DEV_NONINTERACTIVE"], "1")
+        self.assertEqual(run.call_args.kwargs["stdin"], mcp_server.subprocess.DEVNULL)
+
+
 class TestQueryDatabase(unittest.TestCase):
     def test_sql_is_passed_as_base64_and_rolled_back(self):
         captured = {}

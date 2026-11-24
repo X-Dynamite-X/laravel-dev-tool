@@ -19,6 +19,38 @@ from pathlib import Path
 from typing import Any
 
 
+IDLE_SECONDS = 900
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Vite's own line ("➜  Local:   http://localhost:5173/"). `composer run dev` also prints
+# artisan serve's address, which is not the dev server.
+LOCAL_URL_RE = re.compile(r"Local:\s+https?://[^\s:/]+:(\d+)")
+
+
+def _port_open(port: int) -> bool:
+    for host in ("127.0.0.1", "::1"):  # Vite may listen on IPv6 only
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def port_in_use_by_browser(port: int) -> bool:
+    """True while something is connected to the port: a page with Vite keeps a socket open."""
+    want = f"{port:04X}"
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 3 and cols[3] == "01" and cols[1].rsplit(":", 1)[-1] == want:
+                return True
+    return False
+
+
 class ViteSiteWatcher:
     def __init__(self, site_path: str):
         self.site_path = os.path.realpath(site_path)
@@ -51,7 +83,7 @@ class ViteSiteWatcher:
             try:
                 data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
                 scripts = data.get("scripts", {})
-                return "dev" in scripts or "watch" in scripts or "build" in scripts
+                return "dev" in scripts or "watch" in scripts  # the scripts detect_dev_command() runs
             except Exception:
                 pass
         return False
@@ -95,23 +127,36 @@ class ViteSiteWatcher:
         with self.lock:
             self.last_activity = time.time()
 
-    def is_idle(self, timeout_seconds: int = 900) -> bool:
+    def hot_port(self) -> int | None:
+        """Port in public/hot: Laravel's Vite plugin writes that file once the server is up,
+        and removes it when it stops. A left-over file points at a closed port."""
+        try:
+            url = (Path(self.site_path) / "public" / "hot").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        m = re.match(r"https?://(?:\[[^\]]+\]|[^\s:/]+):(\d+)", url)
+        return int(m.group(1)) if m and _port_open(int(m.group(1))) else None
+
+    def is_idle(self, timeout_seconds: int = IDLE_SECONDS) -> bool:
+        if self.ready and port_in_use_by_browser(self.port):
+            self.touch_activity()
         with self.lock:
             return (time.time() - self.last_activity) > timeout_seconds
 
     def wait_ready(self, timeout: float = 10.0) -> bool:
-        """Waits until the local dev server port accepts TCP connections or timeout."""
+        """Waits until this project's dev server is up. Another project may be using the default
+        port, so an open port alone proves nothing: wait for its own output or public/hot."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             if not self.is_alive():
                 return False
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.25):
-                    with self.lock:
-                        self.ready = True
+            hot = self.hot_port()
+            with self.lock:
+                if hot:
+                    self.port, self.ready = hot, True
+                if self.ready and _port_open(self.port):
                     return True
-            except OSError:
-                time.sleep(0.2)
+            time.sleep(0.2)
         return False
 
     def start(self) -> dict[str, Any]:
@@ -144,12 +189,11 @@ class ViteSiteWatcher:
                 def _reader():
                     assert self.process and self.process.stdout
                     for line in iter(self.process.stdout.readline, ""):
-                        stripped = line.rstrip()
+                        stripped = ANSI_RE.sub("", line).rstrip()
                         if stripped:
                             with self.lock:
                                 self.logs.append(stripped)
-                                # Detect port e.g. "http://localhost:5173" or "Local:   http://localhost:5174/"
-                                m = re.search(r"http://localhost:(\d+)", stripped)
+                                m = LOCAL_URL_RE.search(stripped)
                                 if m:
                                     self.port = int(m.group(1))
                                     self.ready = True
@@ -174,6 +218,9 @@ class ViteSiteWatcher:
         """Auto-starts dev server if not running, touches activity, and optionally waits for readiness."""
         self.touch_activity()
         if not self.is_alive():
+            hot = self.hot_port()
+            if hot:  # started by hand in a terminal: use it, don't start a second one
+                return {"ok": True, "running": True, "external": True, "pid": None, "port": hot, "ready": True}
             res = self.start()
             if not res.get("ok"):
                 return res
@@ -276,6 +323,19 @@ def touch_vite_activity(site_path: str) -> None:
     get_watcher(site_path).touch_activity()
 
 
+def has_dev_server(site_path: str) -> bool:
+    return get_watcher(site_path).has_frontend()
+
+
+def stop_all() -> None:
+    """The app is closing: its dev servers belong to its session."""
+    with _WATCHERS_LOCK:
+        watchers = list(_WATCHERS.values())
+    for w in watchers:
+        if w.is_alive():
+            w.stop()
+
+
 # Background Idle Reaper
 _REAPER_THREAD: threading.Thread | None = None
 
@@ -287,7 +347,7 @@ def _idle_reaper_loop():
             with _WATCHERS_LOCK:
                 watchers = list(_WATCHERS.values())
             for w in watchers:
-                if w.is_alive() and w.is_idle(timeout_seconds=900):
+                if w.is_alive() and w.is_idle():
                     w.logs.append(f"[{time.strftime('%H:%M:%S')}] Auto-stopped dev server after 15m idle.")
                     w.stop()
         except Exception:

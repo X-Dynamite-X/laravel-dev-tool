@@ -146,6 +146,10 @@ detect_project_php_version() {
 
   if [[ -f "$config" ]]; then
     parsed="$(grep -Eo 'php[0-9]+\.[0-9]+-fpm\.sock' "$config" | head -n1 | sed -E 's/php([0-9]+\.[0-9]+)-fpm\.sock/\1/' || true)"
+    if [[ -z "$parsed" ]]; then
+      # Vhosts routed through the per-version map: fastcgi_pass $laravel_dev_fpm_8_4
+      parsed="$(grep -Eo 'laravel_dev_fpm_[0-9]+_[0-9]+' "$config" | head -n1 | sed -E 's/laravel_dev_fpm_([0-9]+)_([0-9]+)/\1.\2/' || true)"
+    fi
   fi
 
   if [[ -n "$parsed" ]]; then
@@ -477,8 +481,9 @@ nginx_route_sites_through_fpm_maps() {
     [[ -n "$name" ]] || continue
     conf="$(get_nginx_config_path "$name")"
     [[ -f "$conf" ]] || continue
-    if sudo_cmd grep -qE '^[[:space:]]*fastcgi_pass unix:[^;]*php[0-9]+\.[0-9]+-fpm\.sock;' "$conf" 2>/dev/null; then
-      sudo_cmd sed -i -E 's#^([[:space:]]*)fastcgi_pass unix:[^;]*php([0-9]+)\.([0-9]+)-fpm\.sock;#\1fastcgi_pass $laravel_dev_fpm_\2_\3;#' "$conf"
+    # </dev/null: sudo may otherwise swallow the rest of the site list on stdin.
+    if sudo_cmd grep -qE '^[[:space:]]*fastcgi_pass unix:[^;]*php[0-9]+\.[0-9]+-fpm\.sock;' "$conf" </dev/null 2>/dev/null; then
+      sudo_cmd sed -i -E 's#^([[:space:]]*)fastcgi_pass unix:([^;]*php([0-9]+)\.([0-9]+)-fpm\.sock);#\1\# laravel-dev:php-socket unix:\2\n\1fastcgi_pass $laravel_dev_fpm_\3_\4;#' "$conf" </dev/null
       changed=$((changed + 1))
     fi
   done < <(list_registered_project_names 2>/dev/null)
