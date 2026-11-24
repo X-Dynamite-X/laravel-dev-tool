@@ -4097,6 +4097,10 @@ cat "$KEY_FILE.pub"
         o, r, err = self._gh_repo_parts(p)
         return err or self.gh.get_repo_contents(o, r, path=str(p.get("path") or ""), ref=str(p.get("ref") or ""))
 
+    def api_gh_image(self, p):
+        o, r, err = self._gh_repo_parts(p)
+        return err or self.gh.get_repo_image(o, r, path=str(p.get("path") or ""), ref=str(p.get("ref") or ""))
+
     def api_gh_readme(self, p):
         o, r, err = self._gh_repo_parts(p)
         return err or self.gh.get_repo_readme(

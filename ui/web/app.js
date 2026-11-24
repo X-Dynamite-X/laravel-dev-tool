@@ -6257,7 +6257,8 @@ const Demo = {
             { name: "README.md", path: "README.md", type: "file", size: 640 },
           ],
         });
-      case "gh_readme": return ok({ ok: true, name: "README.md", content: "# Laravel Demo App", html: "<h1>Laravel Demo App</h1><p>Browsed natively inside Laravel Dev.</p>" });
+      case "gh_readme": return ok({ ok: true, name: "README.md", path: "README.md", content: "# Laravel Demo App", html: '<h1>Laravel Demo App</h1><p>Browsed natively inside Laravel Dev.</p><p><img src="docs/logo.svg" alt="Logo" width="96"></p>' });
+      case "gh_image": return ok({ ok: true, path: params.path, mime: "image/svg+xml", data_uri: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'%3E%3Crect width='96' height='96' rx='20' fill='%23ff2d20'/%3E%3C/svg%3E" });
       case "gh_tree": return ok({ ok: true, tree: [{ path: "app", type: "tree" }, { path: "app/Models/User.php", type: "blob" }, { path: "routes/web.php", type: "blob" }, { path: "README.md", type: "blob" }] });
       case "gh_markdown": return ok({ ok: true, html: `<p>${params.text || ""}</p>` });
       case "gh_file_save": return ok({ ok: true, path: params.path, sha: "newsha" });

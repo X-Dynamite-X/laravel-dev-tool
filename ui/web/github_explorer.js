@@ -23,7 +23,7 @@ const GHApi = (() => {
     gh_ssh_keys: 120, gh_site_git_status: 5,
   }));
   // Neither cached nor a change on GitHub.
-  const NEUTRAL = /^gh_(status|accounts|verify_token|browser_|cicd_preview_yaml)/;
+  const NEUTRAL = /^gh_(status|image$|accounts|verify_token|browser_|cicd_preview_yaml)/;
   const MAX_ENTRIES = 300;
   const cache = new Map(); // key -> {at, value}
   const inflight = new Map(); // key -> promise
@@ -225,17 +225,208 @@ const GitHubExplorer = (() => {
 
   const cleanHtml = new Map(); // sanitizing is slow and the same README is drawn many times
 
-  function sanitizeHtml(rawHtml) {
+  /* `file` is the repository path of the Markdown file: its relative images and links start there. */
+  function sanitizeHtml(rawHtml, file = "") {
     if (!rawHtml) return "";
-    const known = cleanHtml.get(rawHtml);
+    const base = { full: E.activeRepo, ref: E.currentRef, file, dark: appIsDark() };
+    const key = `${JSON.stringify(base)}${rawHtml}`;
+    const known = cleanHtml.get(key);
     if (known !== undefined) return known;
-    const clean = sanitizeHtmlUncached(rawHtml);
+    const clean = sanitizeHtmlUncached(rawHtml, base);
     if (cleanHtml.size >= 12) cleanHtml.delete(cleanHtml.keys().next().value);
-    cleanHtml.set(rawHtml, clean);
+    cleanHtml.set(key, clean);
     return clean;
   }
 
-  function sanitizeHtmlUncached(rawHtml) {
+  function appIsDark() {
+    const theme = document.documentElement.getAttribute("data-theme");
+    return theme ? theme === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+
+  /* Where a URL inside a Markdown file points in its own repository, or null when it leads elsewhere. */
+  function repoTarget(url, base) {
+    let rest = String(url || "").trim();
+    let ref = base.ref;
+    let rooted = false;
+    const own = rest.match(/^https:\/\/(?:raw\.githubusercontent\.com\/([^/]+\/[^/]+)\/(?:refs\/heads\/)?|(?:www\.)?github\.com\/([^/]+\/[^/]+)\/(?:raw|blob|tree)\/(?:refs\/heads\/)?)(.+)$/i);
+    if (own) {
+      if ((own[1] || own[2]).toLowerCase() !== base.full.toLowerCase()) return null;
+      rest = own[3];
+      if (base.ref && rest.startsWith(`${base.ref}/`)) rest = rest.slice(base.ref.length + 1);
+      else {
+        const cut = rest.indexOf("/");
+        if (cut < 0) return null;
+        ref = rest.slice(0, cut);
+        rest = rest.slice(cut + 1);
+      }
+      rooted = true;
+    } else if (/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(rest) || !rest) {
+      return null;
+    }
+    rest = rest.split(/[?#]/)[0];
+    try { rest = decodeURIComponent(rest); } catch { /* a literal % in the name */ }
+    const parts = rooted || rest.startsWith("/") ? [] : base.file.split("/").slice(0, -1);
+    for (const part of rest.split("/")) {
+      if (part === "..") parts.pop();
+      else if (part && part !== ".") parts.push(part);
+    }
+    return { path: parts.join("/"), ref };
+  }
+
+  function resolveRepoUrls(doc, base) {
+    doc.querySelectorAll("picture").forEach((pic) => {
+      const img = pic.querySelector("img");
+      if (!img) return;
+      const pick = [...pic.querySelectorAll("source")].find((source) => {
+        const media = source.getAttribute("media") || "";
+        const scheme = media.match(/prefers-color-scheme:\s*(dark|light)/i);
+        if (scheme) return (scheme[1].toLowerCase() === "dark") === base.dark;
+        return !media || window.matchMedia(media).matches;
+      });
+      const first = (pick?.getAttribute("srcset") || "").trim().split(/[\s,]+/)[0];
+      if (first) img.setAttribute("src", first);
+      pic.replaceWith(img);
+    });
+    doc.querySelectorAll("img").forEach((img) => {
+      const src = (img.getAttribute("src") || "").trim();
+      const only = src.match(/#gh-(dark|light)-mode-only$/);
+      if (only && (only[1] === "dark") !== base.dark) {
+        img.remove();
+        return;
+      }
+      img.removeAttribute("srcset");
+      const target = repoTarget(src, base);
+      if (target?.path) {
+        img.removeAttribute("src");
+        img.setAttribute("data-gh-img", target.path);
+        img.setAttribute("data-gh-ref", target.ref);
+      } else if (src.startsWith("//")) {
+        img.setAttribute("src", `https:${src}`);
+      } else {
+        // A "blob" address is a web page, not the picture.
+        img.setAttribute("src", src.replace(/^(https:\/\/github\.com\/[^/]+\/[^/]+)\/blob\//i, "$1/raw/"));
+      }
+    });
+    doc.querySelectorAll("a[href]").forEach((a) => {
+      const href = a.getAttribute("href").trim();
+      if (href.startsWith("#")) {
+        a.setAttribute("data-gh-anchor", href.slice(1));
+        return;
+      }
+      const target = repoTarget(href, base);
+      if (target && target.ref === base.ref && !/^https?:/i.test(href)) a.setAttribute("data-gh-path", target.path);
+    });
+    // GitHub's renderer leaves the headings without ids, so a table of contents has nowhere to go.
+    const used = new Map();
+    doc.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((head) => {
+      const slug = head.textContent.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+      const n = used.get(slug) || 0;
+      used.set(slug, n + 1);
+      head.setAttribute("data-gh-slug", n ? `${slug}-${n}` : slug);
+    });
+  }
+
+  /* Repository images come through the backend, which has the token a private repository needs. */
+  const repoImages = new Map(); // key -> {at, promise, uri, error}
+  const imageQueue = [];
+  let imagesLoading = 0;
+  const IMAGE_TTL = 600000;
+
+  function loadRepoImage(full, ref, path) {
+    const key = `${full}|${ref}|${path}`;
+    const known = repoImages.get(key);
+    if (known && Date.now() - known.at < IMAGE_TTL) return known;
+    if (repoImages.size >= 60) repoImages.delete(repoImages.keys().next().value);
+    const entry = { at: Date.now(), uri: "", error: "" };
+    entry.promise = new Promise((resolve) => imageQueue.push({ full, ref, path, resolve })).then((res) => {
+      if (res?.ok) entry.uri = res.data_uri;
+      else {
+        entry.error = res?.error || "Unable to load image";
+        if (repoImages.get(key) === entry) repoImages.delete(key); // try again next time
+      }
+      return entry;
+    });
+    repoImages.set(key, entry);
+    pumpImages();
+    return entry;
+  }
+
+  function pumpImages() {
+    while (imagesLoading < 4 && imageQueue.length) {
+      const job = imageQueue.shift();
+      if (job.full !== E.activeRepo) { // the user has left that repository
+        job.resolve({ ok: false, error: "cancelled" });
+        continue;
+      }
+      const [owner, repo] = splitRepo(job.full);
+      imagesLoading += 1;
+      GHApi.call("gh_image", { owner, repo, path: job.path, ref: job.ref }).then((res) => {
+        imagesLoading -= 1;
+        job.resolve(res);
+        pumpImages();
+      });
+    }
+  }
+
+  let imageObserver = null;
+
+  function showRepoImages(root) {
+    imageObserver?.disconnect();
+    const show = (img) => {
+      const entry = loadRepoImage(E.activeRepo, img.dataset.ghRef || "", img.dataset.ghImg);
+      const apply = () => {
+        img.classList.remove("gh-img-wait");
+        if (entry.uri) img.src = entry.uri;
+        else if (entry.error !== "cancelled") {
+          img.classList.add("gh-img-failed");
+          img.title = entry.error;
+          if (!img.alt) img.alt = img.dataset.ghImg;
+          img.src = "data:,"; // without a source WebKit does not draw the alt text
+        }
+      };
+      if (entry.uri) apply();
+      else {
+        img.classList.add("gh-img-wait");
+        entry.promise.then(apply);
+      }
+    };
+    const waiting = $$("img[data-gh-img]", root);
+    if (!waiting.length) return;
+    imageObserver = new IntersectionObserver((seen, observer) => {
+      seen.filter((item) => item.isIntersecting).forEach((item) => {
+        observer.unobserve(item.target);
+        show(item.target);
+      });
+    }, { rootMargin: "800px" });
+    waiting.forEach((img) => {
+      const known = repoImages.get(`${E.activeRepo}|${img.dataset.ghRef || ""}|${img.dataset.ghImg}`);
+      if (known?.uri) show(img); // already here: no flash when the page is drawn again
+      else imageObserver.observe(img);
+    });
+  }
+
+  function bindMarkdown(root) {
+    showRepoImages(root);
+    $$(".gh-markdown-body", root).forEach((body) => {
+      body.addEventListener("click", (e) => {
+        const a = e.target.closest("a[data-gh-path], a[data-gh-anchor]");
+        if (!a) return;
+        e.preventDefault();
+        if (a.dataset.ghPath !== undefined) {
+          loadContents(a.dataset.ghPath);
+          return;
+        }
+        let slug = a.dataset.ghAnchor;
+        try { slug = decodeURIComponent(slug); } catch { /* keep it as written */ }
+        slug = slug.replace(/^user-content-/, "");
+        const esc1 = CSS.escape(slug);
+        const head = slug && (body.querySelector(`[data-gh-slug="${esc1}"]`) || body.querySelector(`[id="${esc1}"], [id="user-content-${esc1}"], [name="${esc1}"], [name="user-content-${esc1}"]`));
+        (head || body).scrollIntoView({ block: "start" });
+      });
+    });
+  }
+
+  function sanitizeHtmlUncached(rawHtml, base) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(String(rawHtml), "text/html");
     // The main window holds the backend bridge, so remote HTML must never run script.
@@ -263,6 +454,7 @@ const GitHubExplorer = (() => {
         el.setAttribute("rel", "noopener noreferrer");
       }
     });
+    if (base.full) resolveRepoUrls(doc, base);
     return doc.body ? doc.body.innerHTML : "";
   }
 
@@ -541,7 +733,7 @@ const GitHubExplorer = (() => {
     const file = await GHApi.call("gh_contents", { owner, repo, path: entry.path, ref });
     if (!file?.ok || !file.content) return null;
     const md = await GHApi.call("gh_markdown", { text: file.content, context_repo: `${owner}/${repo}` });
-    return { name: entry.name, content: file.content, html: md?.ok ? md.html : "" };
+    return { name: entry.name, path: entry.path, content: file.content, html: md?.ok ? md.html : "" };
   }
 
   async function openPullDetail(fullName, number) {
@@ -868,7 +1060,7 @@ const GitHubExplorer = (() => {
                   📖 ${esc(E.readmeData.name || "README.md")}
                 </div>
                 <div class="gh-markdown-body">
-                  ${E.readmeData.html ? sanitizeHtml(E.readmeData.html) : renderPlainMarkdownFallback(E.readmeData.content)}
+                  ${E.readmeData.html ? sanitizeHtml(E.readmeData.html, E.readmeData.path) : renderPlainMarkdownFallback(E.readmeData.content)}
                 </div>
               </div>
             ` : ""}
@@ -903,6 +1095,8 @@ const GitHubExplorer = (() => {
     `;
   }
 
+  const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+
   function renderFileViewer(file) {
     if (E.editingFile) {
       return renderFileEditor({ path: file.path, content: file.content || "", sha: file.sha || "", isNew: false });
@@ -919,10 +1113,12 @@ const GitHubExplorer = (() => {
             <button type="button" class="btn xs ghost" id="ghx-delete-file-btn" style="color:var(--red);">${icon("trash")}<span>Delete</span></button>
           </div>
         </div>
-        ${file.is_binary ? `
+        ${IMAGE_FILE.test(file.name || "") && (file.is_binary || /\.svg$/i.test(file.name) || !file.content) ? `
+          <div class="gh-image-view"><img data-gh-img="${esc(file.path)}" data-gh-ref="${esc(E.currentRef)}" alt="${esc(file.name)}"></div>
+        ` : file.is_binary ? `
           <div style="padding:28px;text-align:center;" class="muted">Binary file cannot be previewed (${file.size} bytes).</div>
         ` : file.is_markdown && file.renderedHtml ? `
-          <div class="gh-markdown-body" style="padding:18px;">${sanitizeHtml(file.renderedHtml)}</div>
+          <div class="gh-markdown-body" style="padding:18px;">${sanitizeHtml(file.renderedHtml, file.path)}</div>
         ` : `
           <div class="gh-code-scroll">
             <div class="gh-code-view">
@@ -1957,6 +2153,7 @@ const GitHubExplorer = (() => {
   // ── Event Binding ───────────────────────────────────────────────────────
 
   function bindEvents(root, parentCallbacks) {
+    bindMarkdown(root);
     $("#ghx-back-repos", root)?.addEventListener("click", closeRepo);
     $("#ghx-star-btn", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);

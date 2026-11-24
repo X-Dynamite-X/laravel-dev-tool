@@ -387,6 +387,28 @@ class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def _image_mime(raw: bytes) -> str:
+    """Image type from the bytes themselves; empty when this is not an image we show."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    if raw.startswith(b"BM"):
+        return "image/bmp"
+    if raw.startswith(b"\x00\x00\x01\x00"):
+        return "image/x-icon"
+    head = raw[:4096].lstrip(b"\xef\xbb\xbf").lstrip()
+    if head.startswith(b"<") and re.search(rb"<svg[\s>]", head, re.I):
+        return "image/svg+xml"
+    return ""
+
+
 def _parse_link_header(link_hdr: str) -> dict[str, int]:
     """Parse RFC 5988 Link header pagination page numbers (next, prev, last, first)."""
     pages: dict[str, int] = {}
@@ -943,12 +965,21 @@ class GitHubClient:
 
     def _download_redirect_text(self, endpoint: str, max_bytes: int = 512_000, timeout: int = 20) -> dict[str, Any]:
         """Fetch raw text from a GitHub endpoint that redirects to a pre-signed blob URL (e.g., job logs)."""
+        res = self._download_bytes(endpoint, max_bytes=max_bytes, timeout=timeout)
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "text": res["raw"].decode("utf-8", errors="replace"), "truncated": res["truncated"]}
+
+    def _download_bytes(
+        self, endpoint: str, max_bytes: int, timeout: int = 20, accept: str = "application/vnd.github+json"
+    ) -> dict[str, Any]:
+        """Fetch at most `max_bytes` of a file, without sending the token to another host."""
         token, tok_err = self._get_token_and_error()
         if tok_err:
             return tok_err
         url = f"{GH_API_BASE}{endpoint}" if endpoint.startswith("/") else f"{GH_API_BASE}/{endpoint}"
         headers = {
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "Laravel-Dev-Tool/1.0",
@@ -964,10 +995,10 @@ class GitHubClient:
                 truncated = len(raw_bytes) > max_bytes
                 if truncated:
                     raw_bytes = raw_bytes[:max_bytes]
-                text = raw_bytes.decode("utf-8", errors="replace")
-                return {"ok": True, "text": text, "truncated": truncated}
+                return {"ok": True, "raw": raw_bytes, "truncated": truncated}
         except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", errors="replace")
+            with e:
+                raw = e.read().decode("utf-8", errors="replace")
             return {"ok": False, "error": f"HTTP {e.code}: {raw[:200]}", "status_code": e.code}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1317,6 +1348,28 @@ class GitHubClient:
                 "download_url": data.get("download_url", ""),
             }
         return {"ok": True, "kind": "unknown", "data": data}
+
+    MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+    def get_repo_image(self, owner: str, repo: str, path: str, ref: str = "") -> dict[str, Any]:
+        """One image of a repository as a data: URI. Works for private repositories too."""
+        o, r = _split_repo(owner, repo)
+        enc_path = _encode_repo_path(path)
+        if not enc_path:
+            return {"ok": False, "error": "File path is required."}
+        ep = f"/repos/{o}/{r}/contents/{enc_path}"
+        if ref.strip():
+            ep += f"?{urllib.parse.urlencode({'ref': ref.strip()})}"
+        res = self._download_bytes(ep, max_bytes=self.MAX_IMAGE_BYTES, accept="application/vnd.github.raw+json")
+        if not res.get("ok"):
+            return res
+        if res["truncated"]:
+            return {"ok": False, "error": "This image is too large to show (over 8 MB)."}
+        mime = _image_mime(res["raw"])
+        if not mime:
+            return {"ok": False, "error": "This file is not an image."}
+        data = base64.b64encode(res["raw"]).decode("ascii")
+        return {"ok": True, "path": path, "mime": mime, "size": len(res["raw"]), "data_uri": f"data:{mime};base64,{data}"}
 
     def get_repo_readme(self, owner: str, repo: str, ref: str = "", render_html: bool = True) -> dict[str, Any]:
         """Fetch repository README metadata, raw text, and optional GitHub-rendered HTML."""

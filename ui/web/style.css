@@ -3907,6 +3907,10 @@ label.check { display: inline-flex; align-items: center; gap: 7px; font-size: 13
 .gh-markdown-body table { border-collapse: collapse; width: 100%; margin: 10px 0; }
 .gh-markdown-body th, .gh-markdown-body td { border: 1px solid var(--border); padding: 6px 10px; }
 .gh-markdown-body img { max-width: 100%; border-radius: 6px; }
+.gh-img-wait { min-width: 48px; min-height: 48px; background: var(--surface-2, rgba(127,127,127,0.12)); }
+.gh-img-failed { padding: 4px 8px; border: 1px dashed var(--border); color: var(--muted); font-size: 12px; }
+.gh-image-view { padding: 18px; text-align: center; }
+.gh-image-view img { max-width: 100%; border-radius: 6px; }
 .gh-log-viewer { margin: 0; padding: 12px; border-radius: 8px; background: var(--term-bg, #111827); color: var(--term-text, #e5e7eb); font: 11.5px/1.45 var(--mono); max-height: 540px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 
 .diff-file-card { margin-bottom: 10px; overflow: hidden; }
