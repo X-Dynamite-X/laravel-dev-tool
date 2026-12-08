@@ -17,7 +17,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import ai_assistant
@@ -49,15 +49,30 @@ def detect_installed_agents(ai_settings=None) -> List[Dict[str, Any]]:
     agy_bin = shutil.which("agy") or shutil.which("antigravity")
     agents.append({
         "id": "antigravity", "name": "Antigravity", "kind": "cli", "installed": bool(agy_bin), "path": agy_bin,
-        "source": "cli", "mcp": False,
-        "description": "Google Antigravity CLI (agy) with your Antigravity account and the MCP servers configured in agy",
+        "source": "cli", "mcp": True,
+        "description": "Google Antigravity CLI (agy) with your Antigravity account and laravel-dev + MCP Hub servers",
     })
 
     opencode_bin = shutil.which("opencode")
     agents.append({
         "id": "opencode", "name": "OpenCode", "kind": "cli", "installed": bool(opencode_bin), "path": opencode_bin,
-        "source": "cli", "mcp": False, "description": "OpenCode CLI with the providers configured in opencode",
+        "source": "cli", "mcp": True, "description": "OpenCode CLI with your configured providers and MCP servers",
     })
+
+    copilot_bin = shutil.which("copilot")
+    agents.append({
+        "id": "copilot", "name": "GitHub Copilot", "kind": "cli", "installed": bool(copilot_bin), "path": copilot_bin,
+        "source": "cli", "mcp": True,
+        "description": "GitHub Copilot CLI via official ACP (copilot --acp) with your GitHub Copilot plan and MCP tools",
+    })
+
+    hermes_bin = shutil.which("hermes")
+    if hermes_bin:
+        agents.append({
+            "id": "hermes", "name": "Hermes Agent", "kind": "cli", "installed": True, "path": hermes_bin,
+            "source": "cli", "mcp": True,
+            "description": "Nous Research Hermes autonomous agent CLI with persistent memory and MCP tools",
+        })
 
     ollama_running = False
     try:
@@ -67,8 +82,8 @@ def detect_installed_agents(ai_settings=None) -> List[Dict[str, Any]]:
         pass
     agents.append({
         "id": "ollama", "name": "Ollama (Local LLM)", "kind": "local_llm", "installed": ollama_running,
-        "path": "http://127.0.0.1:11434", "source": "ollama", "mcp": False,
-        "description": "Local offline model served by Ollama",
+        "path": "http://127.0.0.1:11434", "source": "ollama", "mcp": True,
+        "description": "Local offline model served by Ollama, with laravel-dev + MCP Hub tools",
     })
 
     pub = _settings(ai_settings).public()
@@ -77,8 +92,8 @@ def detect_installed_agents(ai_settings=None) -> List[Dict[str, Any]]:
     label = ai_assistant.provider_label(provider)
     agents.append({
         "id": "cloud_llm", "name": f"{label} (AI settings)", "kind": "cloud_llm", "installed": ready,
-        "path": provider, "source": "settings", "mcp": False, "model": pub.get("model") or "",
-        "description": f"The provider chosen in Settings → AI ({label}{' · ' + pub['model'] if pub.get('model') else ''})",
+        "path": provider, "source": "settings", "mcp": True, "model": pub.get("model") or "",
+        "description": f"The provider chosen in Settings → AI ({label}{' · ' + pub['model'] if pub.get('model') else ''}) with MCP tools",
     })
     return agents
 
@@ -221,15 +236,16 @@ def list_agent_models(agent_id: str, ai_settings=None, refresh: bool = False) ->
         except Exception as exc:
             error = f"Ollama is not reachable: {exc}"
         default = pub.get("model") or ""
+    efforts = CLAUDE_EFFORTS if agent_id == "claude" else (["low", "medium", "high"] if agent_id == "copilot" else [])
     result = {"models": models, "default": default, "selectable": bool(models), "error": error,
-              "efforts": CLAUDE_EFFORTS if agent_id == "claude" else []}
+              "efforts": efforts}
     if models:
         _MODEL_CACHE[agent_id] = (now, result)
     return result
 
 
 # CLI agents that keep their own conversation and can resume it by id.
-RESUMABLE_AGENTS = ("claude", "antigravity", "opencode")
+RESUMABLE_AGENTS = ("claude", "antigravity", "opencode", "copilot")
 AGY_DENIED = "Antigravity stopped without an answer:"
 AGY_DENIED_RETRIES = 2
 AGY_CONTINUE_PROMPT = ("That action is not allowed here, so it was denied. Do not try it again. Continue with the "
@@ -278,7 +294,7 @@ def _opencode_command(cli_bin: str, prompt: str, session_id: str, allow_edits: b
 
 
 def _claude_command(cli_bin: str, prompt: str, session_id: str, allow_edits: bool, mcp_cli: str, model: str = "",
-                    effort: str = "", interactive: bool = False) -> List[str]:
+                    effort: str = "", interactive: bool = False, mcp_config: Optional[Dict[str, Any]] = None) -> List[str]:
     """stream-json + partial messages: one JSON event per line, text arrives as it is written.
     interactive: the prompt goes to stdin as a stream-json message, and every permission request
     comes back as a `can_use_tool` control request that the app answers (--permission-prompt-tool stdio)."""
@@ -294,7 +310,11 @@ def _claude_command(cli_bin: str, prompt: str, session_id: str, allow_edits: boo
     if effort:
         cmd += ["--effort", effort]
     allowed = []
-    if mcp_cli:
+    if mcp_config and isinstance(mcp_config.get("mcpServers"), dict) and mcp_config["mcpServers"]:
+        cmd += ["--mcp-config", json.dumps(mcp_config)]
+        if "laravel-dev" in mcp_config["mcpServers"]:
+            allowed += [f"mcp__laravel-dev__{t}" for t in READONLY_MCP_TOOLS]
+    elif mcp_cli:
         cmd += ["--mcp-config", json.dumps({"mcpServers": {"laravel-dev": {"command": mcp_cli, "args": ["mcp"]}}})]
         allowed += [f"mcp__laravel-dev__{t}" for t in READONLY_MCP_TOOLS]
     if allow_edits:
@@ -302,6 +322,10 @@ def _claude_command(cli_bin: str, prompt: str, session_id: str, allow_edits: boo
     if allowed:
         cmd += ["--allowedTools", ",".join(allowed)]
     return cmd
+
+
+def _hermes_command(cli_bin: str, prompt: str) -> List[str]:
+    return [cli_bin, "chat", "-q", prompt]
 
 
 CLI_TIMEOUT = 300  # seconds of work; time spent waiting for the user's approval does not count
@@ -763,13 +787,24 @@ class AcpUnavailable(Exception):
     """The agent has no working ACP server: Studio falls back to its headless mode."""
 
 
-def _acp_env(agent_id: str, root: Path, allow_edits: bool) -> Dict[str, str]:
+def _acp_env(agent_id: str, root: Path, allow_edits: bool, github_token: str = "") -> Dict[str, str]:
     env = {**os.environ, "PWD": str(root)}
     if agent_id == "opencode":
         # OpenCode allows commands by default; make it ask (Studio approves harmless ones by itself).
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": {
             "edit": "allow" if allow_edits else "ask", "bash": "ask", "webfetch": "ask", "external_directory": "ask"}})
+    elif agent_id == "copilot" and github_token:
+        env.setdefault("COPILOT_GITHUB_TOKEN", github_token)
     return env
+
+
+def _acp_argv(agent: Dict[str, Any], effort: str = "") -> List[str]:
+    if agent["id"] == "copilot":
+        cmd = [agent["path"], "--acp"]
+        if effort and effort in ("low", "medium", "high"):
+            cmd += ["--effort", effort]
+        return cmd
+    return [agent["path"], "acp"]
 
 
 def _acp_answer(params: Dict[str, Any], gate, root: Path) -> Optional[str]:
@@ -792,13 +827,17 @@ def _acp_answer(params: Dict[str, Any], gate, root: Path) -> Optional[str]:
 
 
 def _run_acp(agent: Dict[str, Any], root: Path, prompt: str, fresh_prompt: str, session_id: str, model: str,
-             allow_edits: bool, on_delta, cancel, activity, gate):
+             allow_edits: bool, on_delta, cancel, activity, gate,
+             mcp_servers: Optional[List[Dict[str, Any]]] = None, effort: str = "", github_token: str = ""):
     """One turn with an ACP agent. Returns (reply, session_id, error). fresh_prompt (the prompt with the
     recent messages) is sent when the earlier session cannot be reopened."""
     import threading
 
+    servers_payload = list(mcp_servers or [])
     try:
-        conn = acp_client.AcpConnection([agent["path"], "acp"], str(root), env=_acp_env(agent["id"], root, allow_edits))
+        conn = acp_client.AcpConnection(
+            _acp_argv(agent, effort=effort), str(root), env=_acp_env(agent["id"], root, allow_edits, github_token=github_token)
+        )
     except OSError as exc:
         raise AcpUnavailable(str(exc)) from exc
     try:
@@ -810,19 +849,33 @@ def _run_acp(agent: Dict[str, Any], root: Path, prompt: str, fresh_prompt: str, 
         sid, text = "", prompt
         if session_id:
             try:  # replays the history as updates: not shown (on_update is not set yet)
-                conn.request("session/load", {"sessionId": session_id, "cwd": str(root), "mcpServers": []},
+                conn.request("session/load", {"sessionId": session_id, "cwd": str(root), "mcpServers": servers_payload},
                              timeout=ACP_LOAD_TIMEOUT)
                 sid = session_id
             except acp_client.AcpError:
                 activity({"kind": "note", "text": "The earlier session could not be reopened; a new one was started with the recent messages."})
         if not sid:
-            sid = str(conn.request("session/new", {"cwd": str(root), "mcpServers": []}, timeout=60).get("sessionId") or "")
+            try:
+                sid = str(conn.request("session/new", {"cwd": str(root), "mcpServers": servers_payload}, timeout=60).get("sessionId") or "")
+            except acp_client.AcpError:
+                if servers_payload:
+                    # Some older ACP builds reject HTTP mcpServer items: retry with stdio servers only, then empty.
+                    stdio_only = [s for s in servers_payload if "command" in s]
+                    try:
+                        sid = str(conn.request("session/new", {"cwd": str(root), "mcpServers": stdio_only}, timeout=60).get("sessionId") or "")
+                    except acp_client.AcpError:
+                        sid = str(conn.request("session/new", {"cwd": str(root), "mcpServers": []}, timeout=60).get("sessionId") or "")
+                else:
+                    raise
             text = fresh_prompt
         if model:
-            if agent["id"] == "opencode":
-                conn.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": model}, timeout=30)
-            else:
-                conn.request("session/set_model", {"sessionId": sid, "modelId": model}, timeout=30)
+            try:
+                if agent["id"] == "opencode":
+                    conn.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": model}, timeout=30)
+                else:
+                    conn.request("session/set_model", {"sessionId": sid, "modelId": model}, timeout=30)
+            except acp_client.AcpError:
+                pass
         if allow_edits and agent["id"] == "antigravity":
             try:
                 conn.request("session/set_mode", {"sessionId": sid, "modeId": "accept-edits"}, timeout=30)
@@ -909,6 +962,166 @@ def _record_activity(log: List[Dict[str, Any]], event: Dict[str, Any]) -> None:
         log.append(event)
 
 
+MAX_MCP_TOOL_ROUNDS = 8
+
+
+def _build_studio_mcp_tools(mcp_client) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Combines built-in laravel-dev MCP tools + external MCP Hub tools bound to 'studio'."""
+    try:
+        import mcp_server
+    except ImportError:
+        from ui import mcp_server
+    defs: List[Dict[str, Any]] = []
+    registry: Dict[str, Dict[str, Any]] = {}
+    for t in mcp_server.MCP_TOOLS:
+        fname = f"mcp__laravel-dev__{t['name']}"
+        defs.append({
+            "name": fname,
+            "description": f"[laravel-dev] {t.get('description') or ''}",
+            "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
+        })
+        registry[fname] = {"builtin": True, "server_id": "laravel-dev", "tool_name": t["name"],
+                           "readonly": t["name"] in READONLY_MCP_TOOLS, "perm_mode": "allow_readonly"}
+    if mcp_client is not None:
+        for ext in mcp_client.tools_for_scope("studio"):
+            fname = ext["full_name"]
+            if fname in registry:
+                continue
+            defs.append({
+                "name": fname,
+                "description": ext.get("description") or "",
+                "parameters": ext.get("inputSchema") or {"type": "object", "properties": {}},
+            })
+            registry[fname] = {
+                "builtin": False, "server_id": ext["server_id"], "server_name": ext.get("server_name", ext["server_id"]),
+                "tool_name": ext["name"], "readonly": bool(ext.get("readonly_hint")),
+                "perm_mode": ext.get("permission_mode", "ask"),
+            }
+    return defs, registry
+
+
+def _run_llm_with_mcp(
+    site_name: str,
+    root: Path,
+    prompt: str,
+    conversation: Dict[str, Any],
+    call_cfg: Dict[str, Any],
+    mcp_client,
+    gate,
+    on_delta,
+    cancel,
+    activity,
+) -> Tuple[str, str]:
+    """Runs an agentic MCP tool-calling loop for Cloud LLM / Ollama / Cloudflare AI inside Studio."""
+    try:
+        import mcp_server
+    except ImportError:
+        from ui import mcp_server
+
+    tool_defs, registry = _build_studio_mcp_tools(mcp_client)
+    system_msg = (
+        f"You are a senior coding assistant inside Laravel Dev Studio working on the project '{site_name}' "
+        f"(directory: {root}).\n"
+        "You have live MCP tools available (including laravel-dev project inspection tools and connected MCP Hub tools). "
+        "Use the relevant tools instead of guessing about routes, logs, models, env, database, GitHub, Cloudflare, or containers. "
+        "When proposing code changes, clearly name the file and provide complete fenced code blocks."
+    )
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_msg}]
+    for m in (conversation.get("messages") or [])[-10:]:
+        if m.get("role") in ("user", "agent") and not m.get("error") and m.get("text"):
+            messages.append({"role": "assistant" if m["role"] == "agent" else "user", "content": str(m["text"])[:4000]})
+    messages.append({"role": "user", "content": prompt})
+
+    final_reply = ""
+    for _round in range(MAX_MCP_TOOL_ROUNDS):
+        if cancel is not None and cancel.is_set():
+            return final_reply, ai_assistant.CANCELLED
+        activity({"kind": "status", "code": "waiting"})
+        turn_chunks: List[str] = []
+
+        def _delta(chunk):
+            turn_chunks.append(chunk)
+            if on_delta:
+                on_delta(chunk)
+
+        res = ai_assistant.chat_with_tools(
+            messages, tools=tool_defs, ai_config=call_cfg, on_delta=_delta, cancel=cancel,
+            on_thinking=lambda txt: activity({"kind": "thinking", "text": txt}),
+        )
+        if not res.get("ok"):
+            return ("".join(turn_chunks) or final_reply).strip(), res.get("error") or "AI request failed."
+
+        turn_text = (res.get("text") or "".join(turn_chunks)).strip()
+        tool_calls = res.get("tool_calls") or []
+        if not tool_calls:
+            final_reply = turn_text
+            return final_reply, ""
+
+        if turn_text:
+            activity({"kind": "note", "text": turn_text, "moved": True})
+        messages.append({"role": "assistant", "content": turn_text, "tool_calls": tool_calls})
+
+        for idx, tc in enumerate(tool_calls):
+            if cancel is not None and cancel.is_set():
+                return final_reply, ai_assistant.CANCELLED
+            fname = str(tc.get("name") or "")
+            targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+            tid = str(tc.get("id") or f"tc_{_round}_{idx}")
+            meta = registry.get(fname)
+            if meta is None:
+                messages.append({"role": "tool", "tool_call_id": tid, "name": fname,
+                                 "content": json.dumps({"error": f"Unknown tool '{fname}'"})})
+                continue
+
+            detail = _tool_detail(targs, root)
+            allowed = False
+            if meta["builtin"] and meta["readonly"]:
+                allowed = True
+            elif not meta["builtin"] and meta["perm_mode"] == "allow_readonly" and meta["readonly"]:
+                allowed = True
+            else:
+                decision = gate.decide("mcp", fname, f"Use {_tool_name(fname)}", detail)
+                allowed = decision["decision"] in ("allow", "always")
+
+            if not allowed:
+                activity({"kind": "tool", "id": tid, "name": _tool_name(fname), "detail": detail,
+                          "state": "error", "summary": "Denied by user"})
+                messages.append({"role": "tool", "tool_call_id": tid, "name": fname,
+                                 "content": json.dumps({"error": "Permission denied by user."})})
+                continue
+
+            activity({"kind": "tool", "id": tid, "name": _tool_name(fname), "detail": detail, "state": "running"})
+            try:
+                if meta["builtin"]:
+                    t_started = time.monotonic()
+                    out = mcp_server.handle_tool_call(meta["tool_name"], targs)
+                    text_out = json.dumps(out, ensure_ascii=False)
+                    if mcp_client is not None:
+                        mcp_client._record_call({
+                            "ts": time.time(), "server_id": "laravel-dev", "server_name": "Laravel Dev (Built-in)",
+                            "tool": meta["tool_name"], "args": targs, "scope": "studio", "ok": True,
+                            "latency_ms": round((time.monotonic() - t_started) * 1000), "summary": text_out[:140],
+                        })
+                    activity({"kind": "tool", "id": tid, "name": _tool_name(fname), "detail": detail,
+                              "state": "done", "summary": _tool_summary(text_out)})
+                    messages.append({"role": "tool", "tool_call_id": tid, "name": fname, "content": text_out[:16000]})
+                else:
+                    call_res = mcp_client.call_tool(meta["server_id"], meta["tool_name"], targs, scope="studio")
+                    text_out = call_res.get("text") or json.dumps(call_res, ensure_ascii=False)
+                    ok = bool(call_res.get("ok"))
+                    activity({"kind": "tool", "id": tid, "name": _tool_name(fname), "detail": detail,
+                              "state": "done" if ok else "error", "summary": _tool_summary(call_res.get("error") or text_out)})
+                    messages.append({"role": "tool", "tool_call_id": tid, "name": fname, "content": text_out[:16000]})
+            except Exception as exc:
+                err_str = str(exc)
+                activity({"kind": "tool", "id": tid, "name": _tool_name(fname), "detail": detail,
+                          "state": "error", "summary": _short(err_str, 140)})
+                messages.append({"role": "tool", "tool_call_id": tid, "name": fname,
+                                 "content": json.dumps({"error": err_str})})
+
+    return final_reply or "Reached maximum tool iterations. Send a follow-up to continue.", ""
+
+
 def run_studio_agent_task(
     project_path: str,
     prompt: str,
@@ -926,6 +1139,8 @@ def run_studio_agent_task(
     effort: str = "",
     ask_permission=None,
     always_allowed=None,
+    mcp_client=None,
+    github_token: str = "",
 ) -> Dict[str, Any]:
     """Runs one turn of a Studio conversation in the site's directory.
 
@@ -990,26 +1205,57 @@ def run_studio_agent_task(
     activity({"kind": "status", "code": "starting", "agent": selected["name"]})
     gate = studio_permissions.PermissionGate(root, selected["name"], ask_permission, cancel, always_allowed, activity)
     acp_done = False
+
+    # Build MCP server configs for CLI agents (ACP & Claude Code)
+    builtin_argv: Optional[List[str]] = None
+    if mcp_cli:
+        builtin_argv = [mcp_cli, "mcp"]
+    elif mcp_client is not None:
+        try:
+            import mcp_client as _mc_mod
+        except ImportError:
+            from ui import mcp_client as _mc_mod
+        builtin_argv = _mc_mod.default_builtin_mcp_argv()
+
+    acp_servers: List[Dict[str, Any]] = []
+    if mcp_client is not None:
+        acp_servers = mcp_client.acp_mcp_servers("studio", builtin_argv=builtin_argv)
+    elif builtin_argv:
+        acp_servers = [{"name": "laravel-dev", "command": builtin_argv[0], "args": builtin_argv[1:],
+                        "env": [{"name": "LARAVEL_DEV_NONINTERACTIVE", "value": "1"}]}]
+
     if selected["kind"] == "cli":
         cli_bin = selected["path"]
         before = _git_status(root)
         try:
-            if selected["id"] in ("antigravity", "opencode") and USE_ACP:
+            if selected["id"] in ("antigravity", "opencode", "copilot") and USE_ACP:
                 # ACP: the agent can ask for permission and wait for the answer (headless it cannot).
                 try:
-                    reply, session_id, error = _run_acp(selected, root, prompt, _history_prompt(conversation, prompt),
-                                                        session_id, model, allow_edits, on_delta, cancel, activity, gate)
+                    reply, session_id, error = _run_acp(
+                        selected, root, prompt, _history_prompt(conversation, prompt),
+                        session_id, model, allow_edits, on_delta, cancel, activity, gate,
+                        mcp_servers=acp_servers, effort=effort, github_token=github_token,
+                    )
+                    via_mcp = bool(acp_servers)
                     acp_done = True
-                except AcpUnavailable:
-                    activity({"kind": "note", "text": f"{selected['name']} has no ACP server here; it runs without asking for permissions."})
+                except AcpUnavailable as exc:
+                    if selected["id"] == "copilot":
+                        error = f"GitHub Copilot ACP failed to start: {exc}. Ensure @github/copilot is installed and authenticated (`copilot` then `/login`)."
+                        acp_done = True
+                    else:
+                        activity({"kind": "note", "text": f"{selected['name']} has no ACP server here; it runs without asking for permissions."})
             if acp_done:
                 pass
             elif selected["id"] == "claude":
                 interactive = gate.interactive
-                cmd = _claude_command(cli_bin, prompt, session_id, allow_edits, mcp_cli, model, effort, interactive)
-                via_mcp = bool(mcp_cli)
+                c_mcp = mcp_client.claude_mcp_config("studio", builtin_argv=builtin_argv) if mcp_client is not None else None
+                cmd = _claude_command(cli_bin, prompt, session_id, allow_edits, mcp_cli, model, effort, interactive, mcp_config=c_mcp)
+                via_mcp = bool((c_mcp and c_mcp.get("mcpServers")) or mcp_cli)
             elif selected["id"] == "antigravity":
                 cmd = _antigravity_command(cli_bin, prompt, session_id, allow_edits, model)
+            elif selected["id"] == "hermes":
+                cmd = _hermes_command(cli_bin, _history_prompt(conversation, prompt))
+                via_mcp = True
             else:
                 # A resumed OpenCode session already holds the earlier turns.
                 cmd = _opencode_command(cli_bin, prompt if session_id else _history_prompt(conversation, prompt),
@@ -1061,14 +1307,20 @@ def run_studio_agent_task(
                 call_cfg = {**call_cfg, "model": model}
             if think and call_cfg.get("provider") == "ollama":
                 call_cfg = {**call_cfg, "think": True}
-            enhanced = (
-                f"You are a coding assistant inside Laravel Dev Studio working on the Laravel project '{site_name}'.\n"
-                "Answer the request. When you propose code, say which file it belongs to and give the complete code "
-                "in a fenced block.\n\n" + _history_prompt(conversation, prompt)
-            )
-            activity({"kind": "status", "code": "waiting"})
-            llm_reply, err = ai_assistant.ask_llm(enhanced, call_cfg, on_delta=on_delta, cancel=cancel,
-                                                  on_thinking=lambda text: activity({"kind": "thinking", "text": text}))
+            if mcp_client is not None:
+                via_mcp = True
+                llm_reply, err = _run_llm_with_mcp(
+                    site_name, root, prompt, conversation, call_cfg, mcp_client, gate, on_delta, cancel, activity,
+                )
+            else:
+                enhanced = (
+                    f"You are a coding assistant inside Laravel Dev Studio working on the Laravel project '{site_name}'.\n"
+                    "Answer the request. When you propose code, say which file it belongs to and give the complete code "
+                    "in a fenced block.\n\n" + _history_prompt(conversation, prompt)
+                )
+                activity({"kind": "status", "code": "waiting"})
+                llm_reply, err = ai_assistant.ask_llm(enhanced, call_cfg, on_delta=on_delta, cancel=cancel,
+                                                      on_thinking=lambda text: activity({"kind": "thinking", "text": text}))
             reply = (llm_reply or "").strip()
             if err:
                 error = err

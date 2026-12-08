@@ -129,6 +129,10 @@ def analyze_cf_error(
             perm = "Account > Workers Scripts > Edit"
             scope_hint = "All Accounts"
             scope_hint_ar = "All Accounts"
+        elif "/ai/" in endpoint:
+            perm = "Account > Workers AI > Read"
+            scope_hint = "All Accounts"
+            scope_hint_ar = "All Accounts"
         elif "/storage/kv" in endpoint:
             perm = "Account > Workers KV Storage > Edit"
             scope_hint = "All Accounts"
@@ -2117,6 +2121,56 @@ class CloudflareClient:
         zid = urllib.parse.quote(zone_id.strip(), safe="")
         rid = urllib.parse.quote(rule_id.strip(), safe="")
         return self._request(f"/zones/{zid}/email/routing/rules/{rid}", method="DELETE")
+
+    # ── Cloudflare Workers AI (Native Account AI) ────────────────────────────
+
+    def workers_ai_config(self, model: str = "") -> dict[str, Any]:
+        """Returns ready-to-use OpenAI-compatible Workers AI config from the active Cloudflare account."""
+        creds = self.load_credentials()
+        if creds.get("vault_locked"):
+            return {"ok": False, "vault_locked": True, "error": "Unlock the Credential Vault to use Cloudflare Workers AI."}
+        token = (creds.get("token") or "").strip()
+        account_id = (creds.get("account_id") or "").strip()
+        if not token:
+            return {"ok": False, "error": "Connect your Cloudflare account first to use Cloudflare Workers AI."}
+        if not account_id or account_id.startswith("acc_"):
+            acc_res = self.get_accounts()
+            if acc_res.get("ok") and acc_res.get("accounts"):
+                account_id = acc_res["accounts"][0].get("id", "")
+        if not account_id or account_id.startswith("acc_"):
+            return {"ok": False, "error": "Cloudflare Account ID could not be resolved. Verify your Cloudflare API token has Account Read permission."}
+        return {
+            "ok": True,
+            "provider": "cloudflare_ai",
+            "account_id": account_id,
+            "account_name": creds.get("account_name") or "",
+            "api_key": token,
+            "base_url": f"{CF_API_BASE}/accounts/{urllib.parse.quote(account_id, safe='')}/ai/v1",
+            "model": model or "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        }
+
+    def list_ai_models(self, task: str = "Text Generation", per_page: int = 50) -> dict[str, Any]:
+        """Lists available Cloudflare Workers AI models for the active account."""
+        cfg = self.workers_ai_config()
+        if not cfg.get("ok"):
+            return cfg
+        aid = urllib.parse.quote(cfg["account_id"], safe="")
+        q = urllib.parse.urlencode({"task": task, "per_page": max(1, min(int(per_page), 100))})
+        res = self._request(f"/accounts/{aid}/ai/models/search?{q}", timeout=15)
+        if not res.get("ok"):
+            return res
+        models = []
+        for m in res.get("result") or []:
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
+            props = {p.get("property_id"): p.get("value") for p in (m.get("properties") or []) if isinstance(p, dict)}
+            models.append({
+                "id": m["name"],
+                "label": m["name"].split("/")[-1],
+                "description": (m.get("description") or "")[:200],
+                "function_calling": str(props.get("function_calling") or "").lower() == "true",
+            })
+        return {"ok": True, "models": models, "account_id": cfg["account_id"]}
 
 
 # ── Command Line Interface ───────────────────────────────────────────────────

@@ -147,6 +147,7 @@ const LD = {
     if (event.type === "dump") window.LaravelDev?.onDumpEvent(event.dump);
     if (event.type === "perf_request") window.LaravelDev?.onPerfEvent(event);
     if (event.type === "studio") window.LaravelDev?.onStudioEvent(event);
+    if (event.type === "ai_hub") window.AIPanel?.onEvent(event);
     window.Servers?.onEvent(event);
     window.Database?.onEvent(event);
   },
@@ -252,6 +253,8 @@ function setView(view) {
   if (view === "servers") window.Servers?.show();
   if (view === "cloudflare") window.Cloudflare?.show();
   if (view === "github") window.GitHub?.show();
+  if (view === "containers") window.Containers?.show();
+  if (view === "mcp") window.McpHub?.show();
   if (view === "database") window.Database?.show();
   if (view === "api-client") window.ApiClient?.show();
 }
@@ -3034,6 +3037,7 @@ const demoAi = {
     openai: ["OpenAI", "gpt-4o-mini", "sk-", "https://platform.openai.com/api-keys", true], gemini: ["Google Gemini", "gemini-2.5-flash", "AIza", "https://aistudio.google.com/app/apikey", true],
     openrouter: ["OpenRouter", "openrouter/auto", "sk-or-", "https://openrouter.ai/keys", true], groq: ["Groq", "llama-3.3-70b-versatile", "gsk_", "https://console.groq.com/keys", true],
     deepseek: ["DeepSeek", "deepseek-chat", "", "https://platform.deepseek.com/api_keys", true], mistral: ["Mistral", "mistral-small-latest", "", "https://console.mistral.ai/api-keys", true],
+    cloudflare_ai: ["Cloudflare Workers AI", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "", "https://dash.cloudflare.com/profile/api-tokens", false],
     custom: ["OpenAI-compatible", "", "", "", "optional"],
   },
   pub() {
@@ -3093,6 +3097,7 @@ const AI_BLURB = {
   groq: ["ai_blurb_groq", "Very fast open models"],
   deepseek: ["ai_blurb_deepseek", "Strong and low cost"],
   mistral: ["ai_blurb_mistral", "Mistral and Codestral"],
+  cloudflare_ai: ["ai_blurb_cloudflare_ai", "Workers AI · connected Cloudflare account"],
   custom: ["ai_blurb_custom", "LM Studio, vLLM, LiteLLM…"],
 };
 
@@ -3119,6 +3124,9 @@ async function loadAiSettings() {
   const tileBadge = (pv) => {
     const i = info(pv);
     if (pv === "ollama") return `<span class="ai-tile-badge">${esc(t("ai_badge_local", "Local"))}</span>`;
+    if (pv === "cloudflare_ai") return isReady(pv)
+      ? `<span class="ai-tile-badge ok">${icon("check")}${esc(t("ai_badge_cf_linked", "CF Linked"))}</span>`
+      : `<span class="ai-tile-badge muted">${esc(t("ai_badge_connect_cf", "Connect CF"))}</span>`;
     if (isReady(pv)) return `<span class="ai-tile-badge ok">${icon("check")}${esc(i.key_hint || t("ai_badge_ready", "Ready"))}</span>`;
     return `<span class="ai-tile-badge muted">${esc(pv === "custom" ? t("ai_badge_setup", "Set up") : t("ai_badge_no_key", "No key"))}</span>`;
   };
@@ -3157,6 +3165,11 @@ async function loadAiSettings() {
   const keyBlock = () => {
     const pv = cfg.provider, i = info(pv);
     if (pv === "ollama") return "";
+    if (pv === "cloudflare_ai") {
+      return `<div class="notice ${i.has_key ? "ok" : "warn"}" style="margin:6px 0">${icon("cloud")}<span>${esc(i.has_key
+        ? t("ai_cf_ready_note", "Uses your connected Cloudflare account token (Workers AI OpenAI-compatible endpoint).")
+        : t("ai_cf_need_connect", "Connect your Cloudflare account in the Cloudflare tab first (API token with Workers AI: Read)."))}</span></div>`;
+    }
     const prefix = i.key_prefix ? ` (${i.key_prefix}…)` : "";
     const placeholder = i.has_key
       ? t("ai_key_replace", "Paste a new key to replace the saved one")
@@ -3416,6 +3429,7 @@ async function loadMcpStatus() {
           </div>
           <div class="muted sm" style="margin-top:2px">${t("mcp_desc", "Connect Cursor, Claude Desktop, and AI agents directly via Model Context Protocol.")}</div>
         </div>
+        <button type="button" class="btn sm primary" id="btn-settings-open-mcp-hub">${icon("link")}<span>${esc(t("mcp_open_hub", "Open MCP Hub →"))}</span></button>
       </div>
 
       <div style="margin-bottom:12px">
@@ -3491,6 +3505,7 @@ async function loadMcpStatus() {
       }
       btn.disabled = false;
     });
+    card.querySelector("#btn-settings-open-mcp-hub")?.addEventListener("click", () => setView("mcp"));
   } catch (err) {
     card.innerHTML = `<p class="muted sm" style="margin:0">${esc(err.message)}</p>`;
   }
@@ -5554,7 +5569,11 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && e.key.toLowerCase() === "f" && state.view !== "database" && state.view !== "api-client") { e.preventDefault(); setView("sites"); $("#site-search").focus(); }
   if (ctrl && e.key.toLowerCase() === "r") { e.preventDefault(); refreshSites(); refreshServices(); }
   if (ctrl && e.key === "`") { e.preventDefault(); $("#activity").classList.contains("open") ? closeActivity() : openActivity(); }
-  if (ctrl && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(e.key)) { e.preventDefault(); setView(["sites", "database", "api-client", "servers", "cloudflare", "github", "services", "settings"][+e.key - 1]); }
+  if (ctrl && ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].includes(e.key)) {
+    e.preventDefault();
+    const views = ["sites", "database", "api-client", "servers", "cloudflare", "github", "containers", "mcp", "services", "settings"];
+    setView(views[e.key === "0" ? 9 : +e.key - 1]);
+  }
 });
 
 function initA11yObserver() {
@@ -5595,6 +5614,8 @@ async function boot() {
       services: init.services, vault: init.vault, loaded: true,
     });
     window.Productivity?.init();
+    window.McpHub?.init();
+    window.Containers?.init();
     document.documentElement.dataset.platform = state.platform;
     if (init.config_dir) $("#settings-subtitle").textContent = `Saved to ${init.config_dir}`;
     if (!managed()) {
@@ -5630,7 +5651,7 @@ window.LD_navigateRoute = function LD_navigateRoute(routeStr) {
   if (page === "postman") page = "api-client";
   const siteName = params.get("site") || "";
   const tabName = params.get("tab") || "";
-  const topViews = new Set(["sites", "database", "api-client", "servers", "cloudflare", "github", "services", "settings"]);
+  const topViews = new Set(["sites", "database", "api-client", "servers", "cloudflare", "github", "containers", "mcp", "services", "settings"]);
   const drawerTabs = new Set(["mail", "dumps", "logs", "tinker", "studio", "perf", "queue", "env", "git", "models", "routes", "api_client", "trans", "tests", "checkpoints", "cache", "vite", "media", "deploy", "overview"]);
 
   if (page === "new") {
@@ -6949,7 +6970,11 @@ const Demo = {
           { type: "postgresql", name: "legacy", port: 5433, active: false, version: "15", engine: "docker", image: "docker.io/library/postgres:15" }
         ]
       });
-      case "mcp_test": return ok({ ok: true, elapsed_ms: 1268, protocol: "2025-06-18", tools: 8, projects: 5, server: { name: "laravel-dev-mcp" } });
+      case "mcp_test": return ok({ ok: true, elapsed_ms: 1268, protocol: "2025-06-18", tools: 19, projects: 5, server: { name: "laravel-dev-mcp" } });
+      case "mcp_hub_state": return ok({ ok: true, cli: "/usr/local/bin/laravel-dev", command: "laravel-dev mcp", builtin_tools: [], clients: [], servers: [], presets: [], http: { running: false, port: 3847, url: "http://127.0.0.1:3847/mcp", token: "demo-token" }, activity: [] });
+      case "mcp_scope_summary": return ok({ ok: true, scope: params.scope || "studio", builtin_tools: 19, external_servers: 0, total_servers: 1, total_tools: 19, servers: [] });
+      case "ai_hub_engines": return ok({ ok: true, copilot_acp: { installed: false, has_github_pat: false }, cloudflare_ai: { ready: false }, settings_ai: { ready: true, provider: "ollama", label: "Ollama" }, mcp_counts: { github: 0, cloudflare: 0, containers: 0, studio: 0 } });
+      case "dk_overview": return ok({ ok: true, docker: { installed: true, running: true, engine: "docker", version: "27.0", compose_available: true, active_context: "default", counts: { running: 2, stopped: 1, total: 3, images: 5, volumes: 2 }, disk_usage: [] }, docker_contexts: [], k8s: { installed: true, connected: false, contexts: [], namespaces: [] }, port_forwards: [] });
       case "mcp_status": return ok({
         ok: true,
         clients: [

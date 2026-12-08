@@ -309,6 +309,9 @@ const GitHub = (() => {
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn sm ghost btn-gh-err-ai" data-err-msg="${esc(err.error || title)}" style="display:inline-flex;align-items:center;gap:6px">
+              ${icon("sparkles")}<span>${esc(t("ai_fix_btn", "Fix with AI"))}</span>
+            </button>
             ${url ? `
               <a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="btn sm ghost" style="display:inline-flex;align-items:center;gap:6px;color:var(--accent)">
                 ${icon("browser")}<span>${esc(lblOpenGh)}</span>
@@ -602,6 +605,10 @@ const GitHub = (() => {
           <button type="button" class="btn sm ${S.unreadNotifs > 0 ? "primary" : "ghost"}" id="gh-notif-pill" title="${esc(ghStr("gh_tab_notifications", "Notifications"))}">
             ${icon("mail")}
             ${S.unreadNotifs > 0 ? `<span class="chip sm">${S.unreadNotifs}</span>` : ""}
+          </button>
+
+          <button type="button" class="btn sm primary" id="gh-ai-btn" title="${esc(ghStr("gh_ai_tip", "Open GitHub Copilot & Contextual AI Assistant"))}">
+            ${icon("sparkles")}<span>${esc(ghStr("gh_ai_btn", "Copilot / AI"))}</span>
           </button>
 
           <button type="button" class="btn sm" id="gh-live-web-btn" title="${esc(ghStr("gh_live_web_tip", "Open Full GitHub Website inside App"))}">
@@ -1097,8 +1104,11 @@ const GitHub = (() => {
                     </div>
                   </div>
 
-                  <div style="display:flex;gap:8px;align-items:center;">
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                     <span class="chip sm" style="color:${color};text-transform:capitalize;">${esc(conclusion)}</span>
+                    <button type="button" class="btn xs ${isFailure ? "primary" : "ghost"} btn-ai-diagnose-run" data-repo="${esc(S.selectedRepo)}" data-run="${r.id}" data-run-name="${esc(r.name)}" data-run-status="${esc(conclusion)}" title="${esc(ghStr("gh_ai_diagnose_run_tip", "Summarize failure root cause & fix with AI"))}">
+                      ${icon("sparkles")}<span>${esc(isFailure ? ghStr("gh_ai_summarize_fail", "Diagnose Failure") : ghStr("gh_ai_analyze_run", "AI Summary"))}</span>
+                    </button>
                     <button class="btn xs ghost btn-open-run-ws" data-repo="${esc(S.selectedRepo)}" data-run="${r.id}">Jobs &amp; Logs</button>
                     <a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer" class="btn xs ghost">
                       ${icon("browser")}<span>View Run</span>
@@ -1198,8 +1208,93 @@ const GitHub = (() => {
     `;
   }
 
+  // ── Contextual GitHub AI & Copilot Integration ─────────────────────────────
+  function openGitHubAI(opts = {}) {
+    const repo = opts.repo || window.GitHubExplorer?.state?.activeRepo || S.selectedRepo || "";
+    const [owner, name] = repo.includes("/") ? repo.split("/") : ["", ""];
+    const quickPrompts = opts.quickPrompts || [
+      {
+        label: ghStr("gh_ai_qp_ci", "Diagnose Latest Failed CI"),
+        prompt: repo
+          ? `Check recent GitHub Actions workflow runs for ${repo}, inspect any failed run logs using gh_list_workflow_runs and gh_get_run_failure_report, and summarize the exact root cause and fix.`
+          : "List my recent repositories and check if any GitHub Actions workflows failed recently.",
+        autoSend: true,
+      },
+      {
+        label: ghStr("gh_ai_qp_prs", "Summarize Open PRs"),
+        prompt: repo ? `Summarize all open Pull Requests in ${repo} and highlight any risky changes or failing checks.` : "Summarize open PRs across my active repositories.",
+        autoSend: true,
+      },
+      {
+        label: ghStr("gh_ai_qp_workflow", "Optimize CI/CD Workflow"),
+        prompt: repo ? `Inspect the workflows and structure of ${repo} and suggest CI/CD speed, caching, and security improvements.` : "Write a clean GitHub Actions CI workflow for Laravel with Pint, PHPStan, and Pest tests.",
+        autoSend: false,
+      },
+      {
+        label: ghStr("gh_ai_qp_security", "Security & Secrets Audit"),
+        prompt: repo ? `Audit ${repo}'s workflow files and repository setup for common CI/CD security pitfalls (pinned actions, minimal GITHUB_TOKEN permissions, secret handling).` : "Share a security checklist for GitHub Actions and repository branch protection.",
+        autoSend: false,
+      },
+    ];
+    window.AIPanel?.open({
+      scope: "github",
+      contextKey: repo || S.status.username || "github",
+      title: opts.title || ghStr("gh_ai_title", "GitHub Copilot & AI"),
+      subtitle: opts.subtitle || (repo ? `${repo} · ${S.tab}` : `@${S.status.username || "github"}`),
+      context: {
+        username: S.status.username || "",
+        repo,
+        owner,
+        repo_name: name,
+        tab: S.tab,
+        ...(opts.context || {}),
+      },
+      quickPrompts,
+      onInsert: opts.onInsert || null,
+      initialPrompt: opts.initialPrompt,
+      autoSend: Boolean(opts.autoSend),
+      newChat: Boolean(opts.newChat),
+    });
+  }
+
+  function diagnoseWorkflowRun(repoFull, runId, runName = "", conclusion = "") {
+    const [owner, repo] = (repoFull || "").split("/");
+    if (!owner || !repo || !runId) return;
+    openGitHubAI({
+      repo: repoFull,
+      title: `CI/CD · ${runName || `Run #${runId}`}`,
+      subtitle: `${repoFull} · run #${runId} (${conclusion || "inspect"})`,
+      context: { owner, repo_name: repo, repo: repoFull, run_id: Number(runId), run_name: runName, conclusion },
+      initialPrompt: `Analyze GitHub Actions workflow run #${runId} (${runName || "CI"}) in ${repoFull} (status: ${conclusion || "unknown"}). Call \`gh_get_run_failure_report\` with owner="${owner}", repo="${repo}", run_id=${runId}. Summarize:\n1. Which job and exact step failed\n2. Root cause from the error logs\n3. Exact fix (code, config, or workflow YAML patch).`,
+      autoSend: true,
+    });
+  }
+
   // ── Event Bindings ─────────────────────────────────────────────────────────
   function bindHubEvents(root) {
+    // 0. GitHub AI / Copilot triggers
+    $("#gh-ai-btn", root)?.addEventListener("click", () => {
+      if (window.AIPanel?.isOpen) window.AIPanel.toggle({ scope: "github" });
+      else openGitHubAI();
+    });
+
+    $$(".btn-ai-diagnose-run", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        diagnoseWorkflowRun(btn.dataset.repo, btn.dataset.run, btn.dataset.runName, btn.dataset.runStatus);
+      });
+    });
+
+    $$(".btn-gh-err-ai", root).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msg = btn.dataset.errMsg || "GitHub API error";
+        openGitHubAI({
+          title: ghStr("ai_fix_btn", "Fix GitHub Error"),
+          initialPrompt: `I hit this GitHub error in Laravel Dev: "${msg}". Explain the exact cause (permissions, token scope, workflow config, or repo setting) and give step-by-step instructions to fix it.`,
+          autoSend: true,
+        });
+      });
+    });
     // 1. Tab switching (global hub nav only — excludes nested repo workspace tabs)
     $$(".gh-sub-nav > .tab-btn[data-tab]", root).forEach((btn) => {
       btn.addEventListener("click", () => goTab(btn.dataset.tab));

@@ -204,6 +204,57 @@ MCP_TOOLS += [
                      "action": {"type": "string", "enum": ["enable", "disable", "status"]}}, "required": ["version", "action"]}},
 ]
 
+# Read-only GitHub, Cloudflare, and Docker/Kubernetes inspection tools.
+MCP_TOOLS += [
+    {"name": "gh_list_repos",
+     "description": "List GitHub repositories from the connected GitHub account in Laravel Dev.",
+     "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 30}}, "required": []}},
+    {"name": "gh_list_workflow_runs",
+     "description": "List recent GitHub Actions workflow runs for a repository (owner/repo).",
+     "inputSchema": {"type": "object", "properties": {
+         "owner": {"type": "string"}, "repo": {"type": "string"}, "limit": {"type": "integer", "default": 15}},
+         "required": ["owner", "repo"]}},
+    {"name": "gh_get_run_failure_logs",
+     "description": "Inspect jobs, failed steps, and sanitized failure logs for a GitHub Actions workflow run.",
+     "inputSchema": {"type": "object", "properties": {
+         "owner": {"type": "string"}, "repo": {"type": "string"}, "run_id": {"type": "integer"}},
+         "required": ["owner", "repo", "run_id"]}},
+    {"name": "gh_list_pulls",
+     "description": "List Pull Requests for a GitHub repository.",
+     "inputSchema": {"type": "object", "properties": {
+         "owner": {"type": "string"}, "repo": {"type": "string"}, "state": {"type": "string", "enum": ["open", "closed", "all"], "default": "open"}},
+         "required": ["owner", "repo"]}},
+    {"name": "cf_list_zones",
+     "description": "List Cloudflare zones/domains from the connected Cloudflare account.",
+     "inputSchema": {"type": "object", "properties": {}, "required": []}},
+    {"name": "cf_list_dns_records",
+     "description": "List DNS records for a Cloudflare zone ID.",
+     "inputSchema": {"type": "object", "properties": {"zone_id": {"type": "string"}}, "required": ["zone_id"]}},
+    {"name": "cf_get_zone_analytics",
+     "description": "Get Cloudflare HTTP traffic, cache ratio, bandwidth, and blocked threats analytics for a zone.",
+     "inputSchema": {"type": "object", "properties": {
+         "zone_id": {"type": "string"}, "days": {"type": "integer", "default": 7}},
+         "required": ["zone_id"]}},
+    {"name": "docker_list_containers",
+     "description": "List local Docker/Podman containers with status, image, and ports.",
+     "inputSchema": {"type": "object", "properties": {"all": {"type": "boolean", "default": True}}, "required": []}},
+    {"name": "docker_container_logs",
+     "description": "Read recent logs from a local Docker/Podman container.",
+     "inputSchema": {"type": "object", "properties": {
+         "container": {"type": "string"}, "tail": {"type": "integer", "default": 120}},
+         "required": ["container"]}},
+    {"name": "k8s_list_pods",
+     "description": "List Kubernetes pods in a namespace (or all namespaces) using the active kubectl context.",
+     "inputSchema": {"type": "object", "properties": {"namespace": {"type": "string", "default": "default"}}, "required": []}},
+    {"name": "k8s_pod_logs",
+     "description": "Read recent logs from a Kubernetes pod (supports previous crashed container logs).",
+     "inputSchema": {"type": "object", "properties": {
+         "pod": {"type": "string"}, "namespace": {"type": "string", "default": "default"},
+         "container": {"type": "string"}, "previous": {"type": "boolean", "default": False},
+         "tail": {"type": "integer", "default": 150}},
+         "required": ["pod"]}},
+]
+
 CONTROLLABLE_SERVICE_RE = re.compile(
     r"(nginx|mysql|mariadb|postgresql|redis-server|supervisor|cron|mailpit|meilisearch|minio|php[0-9]+\.[0-9]+-fpm)")
 
@@ -308,23 +359,41 @@ def client_configs(home: str = "") -> list:
     """Which AI clients have a laravel-dev MCP server configured, and where."""
     home_p = Path(home or os.path.expanduser("~"))
     candidates = [
-        ("Claude Code", home_p / ".claude.json"),
-        ("Cursor", home_p / ".cursor" / "mcp.json"),
-        ("Claude Desktop", home_p / ".config" / "Claude" / "claude_desktop_config.json"),
-        ("Windsurf", home_p / ".codeium" / "windsurf" / "mcp_config.json"),
-        ("Gemini CLI", home_p / ".gemini" / "settings.json"),
-        ("Antigravity", home_p / ".gemini" / "antigravity" / "mcp_config.json"),
+        ("Claude Code", home_p / ".claude.json", "mcpServers"),
+        ("Cursor", home_p / ".cursor" / "mcp.json", "mcpServers"),
+        ("Claude Desktop", home_p / ".config" / "Claude" / "claude_desktop_config.json", "mcpServers"),
+        ("Windsurf", home_p / ".codeium" / "windsurf" / "mcp_config.json", "mcpServers"),
+        ("Gemini CLI", home_p / ".gemini" / "settings.json", "mcpServers"),
+        ("Antigravity", home_p / ".gemini" / "antigravity" / "mcp_config.json", "mcpServers"),
+        ("OpenCode", home_p / ".config" / "opencode" / "opencode.json", "mcp"),
+        ("GitHub Copilot CLI", home_p / ".copilot" / "mcp-config.json", "mcpServers"),
+        ("Hermes Agent", home_p / ".hermes" / "config.yaml", "yaml"),
     ]
     out = []
-    for client, path in candidates:
-        entry = {"client": client, "path": str(path), "exists": path.is_file(), "servers": []}
+    for client, path, fmt in candidates:
+        entry = {"client": client, "path": str(path), "exists": path.is_file(), "servers": [], "can_auto_connect": fmt != "yaml"}
+        if client == "Hermes Agent":
+            hermes_bin = shutil.which("hermes")
+            entry["exists"] = path.is_file() or bool(hermes_bin) or (home_p / ".hermes").is_dir()
+            entry["cli_detected"] = bool(hermes_bin)
+            if path.is_file():
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace")
+                    if "laravel-dev" in raw and "mcp" in raw:
+                        entry["servers"].append({"name": "laravel-dev", "scope": "user", "command": "laravel-dev mcp", "command_ok": True})
+                except Exception as exc:
+                    entry["error"] = f"Could not read: {exc}"
+            entry["configured"] = bool(entry["servers"])
+            out.append(entry)
+            continue
+
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception as exc:
                 entry["error"] = f"Could not read: {exc}"
                 data = {}
-            scopes = [("user", data.get("mcpServers") or {})]
+            scopes = [("user", data.get(fmt) or data.get("mcpServers") or {})]
             if client == "Claude Code":
                 for proj, cfg in (data.get("projects") or {}).items():
                     if isinstance(cfg, dict) and cfg.get("mcpServers"):
@@ -335,18 +404,103 @@ def client_configs(home: str = "") -> list:
                 for name, cfg in servers.items():
                     if not isinstance(cfg, dict):
                         continue
-                    cmd = str(cfg.get("command") or "")
-                    args = [str(a) for a in (cfg.get("args") or [])]
-                    if "laravel-dev" not in cmd or "mcp" not in args:
+                    raw_cmd = cfg.get("command")
+                    if isinstance(raw_cmd, list):
+                        cmd = str(raw_cmd[0] if raw_cmd else "")
+                        args = [str(a) for a in raw_cmd[1:]]
+                    else:
+                        cmd = str(raw_cmd or "")
+                        args = [str(a) for a in (cfg.get("args") or [])]
+                    url = str(cfg.get("url") or "")
+                    is_ld = ("laravel-dev" in cmd and "mcp" in args) or (name == "laravel-dev" and "/mcp" in url)
+                    if not is_ld:
                         continue
-                    resolved = shutil.which(cmd) or (cmd if os.access(cmd, os.X_OK) else "")
+                    resolved = True if url else bool(shutil.which(cmd) or (cmd and os.access(cmd, os.X_OK)))
                     entry["servers"].append({
-                        "name": name, "scope": scope, "command": " ".join([cmd, *args]),
-                        "command_ok": bool(resolved),
+                        "name": name, "scope": scope,
+                        "command": url if url else " ".join([cmd, *args]),
+                        "command_ok": resolved,
                     })
         entry["configured"] = bool(entry["servers"])
         out.append(entry)
     return out
+
+
+def install_client_config(client_name: str, cli_path: str, home: str = "") -> dict:
+    """Safely registers `laravel-dev` MCP server into a supported AI client's config file (creating a .bak backup)."""
+    home_p = Path(home or os.path.expanduser("~"))
+    targets = {
+        "Claude Code": (home_p / ".claude.json", "mcpServers"),
+        "Cursor": (home_p / ".cursor" / "mcp.json", "mcpServers"),
+        "Claude Desktop": (home_p / ".config" / "Claude" / "claude_desktop_config.json", "mcpServers"),
+        "Windsurf": (home_p / ".codeium" / "windsurf" / "mcp_config.json", "mcpServers"),
+        "Gemini CLI": (home_p / ".gemini" / "settings.json", "mcpServers"),
+        "Antigravity": (home_p / ".gemini" / "antigravity" / "mcp_config.json", "mcpServers"),
+        "OpenCode": (home_p / ".config" / "opencode" / "opencode.json", "mcp"),
+        "GitHub Copilot CLI": (home_p / ".copilot" / "mcp-config.json", "mcpServers"),
+    }
+    if client_name == "Hermes Agent":
+        hermes_bin = shutil.which("hermes")
+        if not hermes_bin:
+            return {"ok": False, "error": "Hermes CLI not found on PATH. Run: hermes mcp add laravel-dev -- " + cli_path + " mcp"}
+        proc = subprocess.run([hermes_bin, "mcp", "add", "laravel-dev", "--", cli_path, "mcp"],
+                              capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        if proc.returncode != 0:
+            return {"ok": False, "error": (proc.stderr or proc.stdout or "hermes mcp add failed").strip()[:400]}
+        return {"ok": True, "client": client_name, "message": "Connected via `hermes mcp add`."}
+
+    if client_name not in targets:
+        raise ValueError(f"Unsupported client: {client_name}")
+
+    path, key = targets[client_name]
+    data: dict = {}
+    if path.is_file():
+        raw = path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError as exc:
+            return {"ok": False, "error": f"Existing config at {path} is not valid JSON: {exc}"}
+        backup = path.with_suffix(path.suffix + ".bak")
+        backup.write_text(raw, encoding="utf-8")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    section = data.setdefault(key, {})
+    if not isinstance(section, dict):
+        section = {}
+        data[key] = section
+    if key == "mcp":  # OpenCode format
+        section["laravel-dev"] = {"type": "local", "command": [cli_path, "mcp"], "enabled": True}
+    else:
+        section["laravel-dev"] = {"command": cli_path, "args": ["mcp"]}
+
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return {"ok": True, "client": client_name, "path": str(path)}
+
+
+def test_tool_call(tool_name: str, args: dict = None) -> dict:
+    """Runs a direct in-process MCP tool call for the Live Tool Tester in MCP Hub."""
+    started = time.monotonic()
+    resp = process_message({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": args or {}},
+    })
+    elapsed = round((time.monotonic() - started) * 1000)
+    result = (resp or {}).get("result") or {}
+    content = result.get("content") or []
+    text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    is_err = bool(result.get("isError"))
+    return {
+        "ok": not is_err,
+        "is_error": is_err,
+        "text": text,
+        "latency_ms": elapsed,
+        "error": text if is_err else "",
+    }
 
 
 def self_test(cli: str, timeout: float = 20.0) -> dict:
@@ -574,6 +728,81 @@ def handle_tool_call(name: str, args: dict):
             return {"ok": True, "output": (proc.stdout or proc.stderr).strip()}
         res = run_privileged_cli(privileged_argv(name, args), timeout=120)
         return {"ok": True, "output": res["stdout"].strip()}
+
+    # ── Read-only GitHub, Cloudflare, and Docker/K8s tools ───────────────────
+    if name in ("gh_list_repos", "gh_list_workflow_runs", "gh_get_run_failure_logs", "gh_list_pulls"):
+        from github import GitHubClient
+        gh = GitHubClient()
+        if name == "gh_list_repos":
+            limit = max(1, min(int(args.get("limit") or 30), 100))
+            return gh.list_repos(per_page=limit)
+        owner = str(args.get("owner") or "").strip()
+        repo = str(args.get("repo") or "").strip()
+        if not owner or not repo:
+            raise ValueError("owner and repo are required.")
+        if name == "gh_list_workflow_runs":
+            limit = max(1, min(int(args.get("limit") or 15), 50))
+            return gh.list_workflow_runs(owner, repo, per_page=limit)
+        if name == "gh_list_pulls":
+            state = str(args.get("state") or "open")
+            return gh.list_pulls(owner, repo, state=state)
+        if name == "gh_get_run_failure_logs":
+            run_id = int(args.get("run_id") or 0)
+            if not run_id:
+                raise ValueError("run_id is required.")
+            jobs_res = gh.list_workflow_jobs(owner, repo, run_id)
+            if not jobs_res.get("ok"):
+                return jobs_res
+            jobs = jobs_res.get("jobs") or []
+            failed = [j for j in jobs if j.get("conclusion") in ("failure", "timed_out", "cancelled")] or jobs[:2]
+            out_jobs = []
+            ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+            for job in failed[:3]:
+                log_res = gh.get_job_logs(owner, repo, int(job["id"]))
+                raw = ansi_re.sub("", log_res.get("logs") or "") if log_res.get("ok") else ""
+                lines = raw.splitlines()
+                err_lines = [ln for ln in lines if re.search(r"##\[error\]|\berror\b|\bfailed\b|exception|fatal|exit code [1-9]", ln, re.I)]
+                out_jobs.append({
+                    "id": job.get("id"),
+                    "name": job.get("name"),
+                    "conclusion": job.get("conclusion"),
+                    "failed_steps": [s for s in (job.get("steps") or []) if s.get("conclusion") not in ("success", "skipped", None)],
+                    "error_highlights": err_lines[-60:],
+                    "tail": "\n".join(lines[-100:])[-12000:],
+                })
+            return {"ok": True, "owner": owner, "repo": repo, "run_id": run_id, "jobs": out_jobs}
+
+    if name in ("cf_list_zones", "cf_list_dns_records", "cf_get_zone_analytics"):
+        from cloudflare import CloudflareClient
+        cf = CloudflareClient()
+        if name == "cf_list_zones":
+            return cf.list_zones()
+        zone_id = str(args.get("zone_id") or "").strip()
+        if not zone_id:
+            raise ValueError("zone_id is required.")
+        if name == "cf_list_dns_records":
+            return cf.list_dns_records(zone_id)
+        days = max(1, min(int(args.get("days") or 7), 30))
+        return cf.get_zone_analytics(zone_id, days=days)
+
+    if name in ("docker_list_containers", "docker_container_logs", "k8s_list_pods", "k8s_pod_logs"):
+        import containers
+        if name == "docker_list_containers":
+            return containers.docker_containers(show_all=bool(args.get("all", True)))
+        if name == "docker_container_logs":
+            cid = str(args.get("container") or "").strip()
+            tail = max(10, min(int(args.get("tail") or 120), 500))
+            return containers.docker_container_logs(cid, tail=tail)
+        if name == "k8s_list_pods":
+            ns = str(args.get("namespace") or "default").strip()
+            return containers.k8s_workloads(namespace=ns)
+        if name == "k8s_pod_logs":
+            pod = str(args.get("pod") or "").strip()
+            ns = str(args.get("namespace") or "default").strip()
+            cont = str(args.get("container") or "").strip()
+            prev = bool(args.get("previous", False))
+            tail = max(10, min(int(args.get("tail") or 150), 500))
+            return containers.k8s_pod_logs(ns, pod, container=cont, tail=tail, previous=prev)
 
     raise ValueError(f"Unknown tool: {name}")
 

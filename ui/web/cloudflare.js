@@ -378,6 +378,7 @@ const Cloudflare = (() => {
             </div>
           </div>
           <div class="btn-row">
+            <button type="button" class="btn sm ghost btn-cf-err-ai" data-err-msg="${esc(err.error || title)}">${icon("sparkles")}<span>${esc(tr("ai_fix_btn", "Fix with AI"))}</span></button>
             ${url ? `<button type="button" class="btn sm primary" data-cf-web="${esc(url)}">${icon("browser")}<span>${esc(tr("cf_err_fix_in_cf", "Fix in Cloudflare"))}</span></button>` : ""}
             ${retryBtnId ? `<button type="button" class="btn sm ghost" id="${esc(retryBtnId)}">${icon("refresh")}<span>${esc(tr("cf_err_retry", "Retry"))}</span></button>` : ""}
           </div>
@@ -464,6 +465,12 @@ const Cloudflare = (() => {
         </div>
 
         <div class="cf-header-controls">
+          <button type="button" class="btn sm primary" id="btn-cf-ai" title="${esc(tr("cf_ai_tip", "Open Cloudflare Workers AI & Contextual Assistant"))}">
+            ${icon("sparkles")}<span>${esc(tr("cf_ai_btn", "Cloudflare AI"))}</span>
+          </button>
+          <button type="button" class="btn sm ghost" id="btn-cf-agent-lee" title="${esc(tr("cf_agent_lee_tip", "Open Cloudflare Dashboard Agent Lee (Ask AI)"))}">
+            ${icon("cloud")}<span>Agent Lee</span>
+          </button>
           <button type="button" class="btn sm" id="btn-cf-live-web" title="${esc(tr("cf_live_web_tip", "Open full Cloudflare Dashboard inside the app"))}" data-cf-web="">
             ${icon("browser")}<span>${esc(tr("cf_live_web", "Live Cloudflare Web"))}</span>
           </button>
@@ -642,6 +649,7 @@ const Cloudflare = (() => {
                 ${[1, 7, 30].map((d) => `
                   <button type="button" class="btn xs ${S.analyticsDays === d ? "primary" : "ghost"}" data-an-days="${d}">${d === 1 ? "24h" : `${d}d`}</button>
                 `).join("")}
+                <button type="button" class="btn xs primary" id="btn-cf-ai-analytics">${icon("sparkles")}<span>${esc(tr("cf_ai_analyze_traffic", "Analyze Traffic (AI)"))}</span></button>
                 <button type="button" class="btn xs ghost" data-cf-web="https://dash.cloudflare.com/${esc(S.status.account_id)}/${esc(cz.name)}/analytics/traffic">${icon("browser")}<span>${esc(tr("cf_open_in_web", "Web Analytics"))}</span></button>
               </div>
             </div>
@@ -752,6 +760,7 @@ const Cloudflare = (() => {
               </div>
             </div>
             <div class="btn-row">
+              <button type="button" class="btn sm ghost" id="btn-cf-ai-dns">${icon("sparkles")}<span>${esc(tr("cf_ai_audit_dns", "Audit DNS & Email (AI)"))}</span></button>
               <button type="button" class="btn sm ghost" id="btn-cf-dns-preset" title="Add A + www CNAME preset">${icon("zap")}<span>${esc(tr("cf_dns_quick_setup", "Quick App DNS"))}</span></button>
               <button type="button" class="btn sm primary" id="btn-cf-add-dns">${icon("plus")}<span>${esc(tr("cf_add_record", "Add Record"))}</span></button>
             </div>
@@ -830,7 +839,10 @@ const Cloudflare = (() => {
           <div class="card cf-panel">
             <div class="cf-panel-head">
               <h3>${icon("lock")} ${esc(tr("cf_ssl_mode", "SSL/TLS Encryption & Certificates"))}</h3>
-              <button type="button" class="btn xs ghost" data-cf-web="https://dash.cloudflare.com/${esc(S.status.account_id)}/${esc(cz.name)}/ssl-tls">${icon("browser")}</button>
+              <div class="btn-row">
+                <button type="button" class="btn xs primary" id="btn-cf-ai-edge">${icon("sparkles")}<span>${esc(tr("cf_ai_diagnose_ssl", "Diagnose SSL & Speed"))}</span></button>
+                <button type="button" class="btn xs ghost" data-cf-web="https://dash.cloudflare.com/${esc(S.status.account_id)}/${esc(cz.name)}/ssl-tls">${icon("browser")}</button>
+              </div>
             </div>
             <div class="cf-ssl-modes">
               ${[
@@ -1006,7 +1018,10 @@ const Cloudflare = (() => {
           <div class="card cf-panel">
             <div class="cf-panel-head">
               <h3>${icon("wrench")} ${esc(tr("cf_waf_rules", "Custom WAF Firewall Rules"))} (${S.wafRules.length})</h3>
-              <button type="button" class="btn xs primary" id="btn-cf-add-waf-rule">${icon("plus")}<span>New WAF Rule</span></button>
+              <div class="btn-row">
+                <button type="button" class="btn xs ghost" id="btn-cf-ai-waf">${icon("sparkles")}<span>${esc(tr("cf_ai_gen_waf", "Generate WAF Rule (AI)"))}</span></button>
+                <button type="button" class="btn xs primary" id="btn-cf-add-waf-rule">${icon("plus")}<span>New WAF Rule</span></button>
+              </div>
             </div>
             <div class="cf-rule-list">
               ${S.wafRules.length === 0 ? `<p class="muted sm">No custom WAF expressions yet. Block paths like /wp-login.php, specific countries, or suspicious User-Agents.</p>` : S.wafRules.map((rl) => `
@@ -1068,7 +1083,10 @@ const Cloudflare = (() => {
                 <h3>${icon("cpu")} Cloudflare Workers (${S.workers.length})</h3>
                 ${S.workerSubdomain ? `<div class="muted sm mono">*.${esc(S.workerSubdomain)}.workers.dev</div>` : ""}
               </div>
-              <button type="button" class="btn xs ghost" data-cf-web="https://dash.cloudflare.com/${esc(S.status.account_id)}/workers-and-pages">${icon("browser")}<span>Workers Studio</span></button>
+              <div class="btn-row">
+                <button type="button" class="btn xs primary" id="btn-cf-ai-compute">${icon("sparkles")}<span>${esc(tr("cf_ai_worker_gen", "AI Worker / Pages"))}</span></button>
+                <button type="button" class="btn xs ghost" data-cf-web="https://dash.cloudflare.com/${esc(S.status.account_id)}/workers-and-pages">${icon("browser")}<span>Workers Studio</span></button>
+              </div>
             </div>
             <div class="cf-rule-list">
               ${S.workers.length === 0 ? `<p class="muted sm">No Workers scripts deployed on this account.</p>` : S.workers.map((w) => `
@@ -1181,6 +1199,7 @@ const Cloudflare = (() => {
                 <div class="muted sm">S3 Endpoint: <code class="cf-ns-chip" data-copy-val="${esc(endpointUrl)}">${esc(endpointUrl)}</code></div>
               </div>
               <div class="btn-row">
+                <button type="button" class="btn sm ghost" id="btn-cf-ai-r2">${icon("sparkles")}<span>${esc(tr("cf_ai_r2_setup", "Laravel R2 & CORS (AI)"))}</span></button>
                 <button type="button" class="btn sm ghost" id="btn-refresh-r2">${icon("refresh")}</button>
                 <button type="button" class="btn sm primary" id="btn-create-r2-bucket">${icon("plus")}<span>New Bucket</span></button>
               </div>
@@ -1285,7 +1304,8 @@ const Cloudflare = (() => {
               <h3>${icon("terminal")} D1 SQL Query Console</h3>
               ${!S.activeD1Id ? `<p class="muted sm">Select or create a D1 database to execute SQL queries.</p>` : `
                 <textarea id="cf-d1-sql-input" class="input mono" rows="4">${esc(S.d1Sql)}</textarea>
-                <div style="display:flex;justify-content:flex-end;margin-top:8px">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
+                  <button type="button" class="btn sm ghost" id="btn-cf-ai-d1">${icon("sparkles")}<span>${esc(tr("cf_ai_d1_sql", "Natural Language → SQL"))}</span></button>
                   <button type="button" class="btn sm primary" id="btn-cf-d1-run">${icon("play")}<span>Run SQL</span></button>
                 </div>
                 ${renderD1QueryResults()}
@@ -1331,6 +1351,7 @@ const Cloudflare = (() => {
               <p class="muted sm">${esc(tr("cf_tunnels_sub", "Manage named cloudflared tunnels, edit remote Public Hostname ingress routes, and bind tokens to local projects."))}</p>
             </div>
             <div class="btn-row">
+              <button type="button" class="btn sm ghost" id="btn-cf-ai-tunnels">${icon("sparkles")}<span>${esc(tr("cf_ai_tunnels", "Diagnose Tunnels (AI)"))}</span></button>
               <button type="button" class="btn sm ghost" data-cf-web="https://one.dash.cloudflare.com">${icon("browser")}<span>Zero Trust Web</span></button>
               <button type="button" class="btn sm ghost" id="btn-refresh-tunnels">${icon("refresh")}</button>
               <button type="button" class="btn sm primary" id="btn-create-named-tunnel">${icon("plus")}<span>New Tunnel</span></button>
@@ -1521,7 +1542,143 @@ const Cloudflare = (() => {
     }
   }
 
+  function openCloudflareAI(opts = {}) {
+    const cz = currentZone();
+    const zid = activeZoneId();
+    const zname = cz?.name || "";
+    const quickPrompts = opts.quickPrompts || [
+      {
+        label: tr("cf_ai_analyze_traffic", "Analyze Traffic & Cache"),
+        prompt: zname ? `Inspect traffic analytics and zone settings for ${zname} (zone_id="${zid}") and suggest concrete ways to boost cache hit ratio and reduce origin load.` : "List my Cloudflare zones and summarize their current health.",
+        autoSend: true,
+      },
+      {
+        label: tr("cf_ai_audit_dns", "Audit DNS & Email Auth"),
+        prompt: zname ? `Inspect DNS records for ${zname} (zone_id="${zid}") using cf_list_dns_records. Audit SPF, DKIM, DMARC, proxy orange-cloud settings, and flag any conflicts.` : "Give me a DNS + SPF/DKIM/DMARC checklist for a Laravel app on Cloudflare.",
+        autoSend: true,
+      },
+      {
+        label: tr("cf_ai_gen_waf", "Generate WAF Rule"),
+        prompt: `Write a Cloudflare WAF Wirefilter expression to protect ${zname || "my Laravel app"} from login brute force, /wp-login.php scanners, and abusive bots. Wrap the expression in a \`\`\`waf code block.`,
+        autoSend: false,
+      },
+      {
+        label: tr("cf_ai_diagnose_ssl", "Diagnose SSL & 52x Errors"),
+        prompt: zname ? `Check SSL/TLS settings for ${zname} (zone_id="${zid}") and explain how to avoid redirect loops (521/525/526) with Nginx + Laravel.` : "Explain how to fix Cloudflare 521, 522, 525, and Too Many Redirects with Nginx + Laravel.",
+        autoSend: true,
+      },
+    ];
+    window.AIPanel?.open({
+      scope: "cloudflare",
+      contextKey: zid || S.status.account_id || "cloudflare",
+      title: opts.title || tr("cf_ai_title", "Cloudflare AI Assistant"),
+      subtitle: opts.subtitle || `${zname || S.status.account_name || "Cloudflare"} · ${S.tab}`,
+      context: {
+        account_id: S.status.account_id || "",
+        account_name: S.status.account_name || "",
+        zone_id: zid,
+        zone_name: zname,
+        tab: S.tab,
+        ...(opts.context || {}),
+      },
+      quickPrompts,
+      onInsert: opts.onInsert || null,
+      initialPrompt: opts.initialPrompt,
+      autoSend: Boolean(opts.autoSend),
+      newChat: Boolean(opts.newChat),
+    });
+  }
+
   function attachMainEvents(root) {
+    // Cloudflare AI & Agent Lee
+    $("#btn-cf-ai", root)?.addEventListener("click", () => {
+      if (window.AIPanel?.isOpen) window.AIPanel.toggle({ scope: "cloudflare" });
+      else openCloudflareAI();
+    });
+    $("#btn-cf-agent-lee", root)?.addEventListener("click", () => {
+      const cz = currentZone();
+      LD.call("cf_agent_lee_open", { account_id: S.status.account_id || "", zone_name: cz?.name || "" })
+        .then(() => toast("info", "Opened Cloudflare Dashboard", "Click 'Ask AI' (Agent Lee) in the top-right corner of the Cloudflare dashboard."))
+        .catch((err) => toast("error", "Agent Lee", err.message));
+    });
+    $$(".btn-cf-err-ai", root).forEach((b) => {
+      b.addEventListener("click", () => {
+        openCloudflareAI({
+          title: tr("ai_fix_btn", "Fix Cloudflare Error"),
+          initialPrompt: `I encountered this Cloudflare API error: "${b.dataset.errMsg || "Cloudflare error"}". Explain the exact required API token permission or configuration change and how to fix it.`,
+          autoSend: true,
+        });
+      });
+    });
+    $("#btn-cf-ai-analytics", root)?.addEventListener("click", () => {
+      const cz = currentZone();
+      openCloudflareAI({
+        title: `Traffic AI · ${cz?.name || ""}`,
+        initialPrompt: `Call cf_get_zone_analytics and cf_get_zone_settings for zone_id="${activeZoneId()}" (${cz?.name || ""}). Summarize traffic trends, cache hit ratio, blocked threats, and recommend 3 high-impact edge optimizations.`,
+        autoSend: true,
+      });
+    });
+    $("#btn-cf-ai-dns", root)?.addEventListener("click", () => {
+      const cz = currentZone();
+      openCloudflareAI({
+        title: `DNS Audit · ${cz?.name || ""}`,
+        initialPrompt: `Call cf_list_dns_records for zone_id="${activeZoneId()}" (${cz?.name || ""}). Audit every record for SPF/DKIM/DMARC issues, CNAME flattening, exposed origin IPs, and proxy misconfigurations.`,
+        autoSend: true,
+      });
+    });
+    $("#btn-cf-ai-edge", root)?.addEventListener("click", () => {
+      const cz = currentZone();
+      openCloudflareAI({
+        title: `SSL & Speed · ${cz?.name || ""}`,
+        initialPrompt: `Call cf_get_zone_settings for zone_id="${activeZoneId()}" (${cz?.name || ""}). Audit SSL mode, TLS version, Brotli, HTTP/3, Early Hints, and Cache TTL for a Laravel + Nginx production app.`,
+        autoSend: true,
+      });
+    });
+    $("#btn-cf-ai-waf", root)?.addEventListener("click", () => {
+      const cz = currentZone();
+      openCloudflareAI({
+        title: `WAF Generator · ${cz?.name || ""}`,
+        onInsert: (code) => {
+          openAddWafRuleModal(code.trim());
+        },
+        initialPrompt: `Inspect existing WAF rules for zone_id="${activeZoneId()}" (${cz?.name || ""}) via cf_list_waf_rules, then generate a Cloudflare Wirefilter expression (wrapped in \`\`\`waf so I can click "Use / Insert" into the WAF modal) to protect common Laravel/admin endpoints and block automated scanners.`,
+        autoSend: false,
+      });
+    });
+    $("#btn-cf-ai-compute", root)?.addEventListener("click", () => {
+      openCloudflareAI({
+        title: "Workers & Pages AI",
+        initialPrompt: "Inspect my Cloudflare Workers via cf_list_workers and help me write a clean ES Module Cloudflare Worker (or troubleshoot a Cloudflare Pages build). Ask what behavior I want or propose a starter Worker.",
+        autoSend: false,
+      });
+    });
+    $("#btn-cf-ai-r2", root)?.addEventListener("click", () => {
+      openCloudflareAI({
+        title: "Laravel R2 & CORS AI",
+        initialPrompt: "List my R2 buckets via cf_list_r2_buckets and provide the exact Laravel `config/filesystems.php` disk config, `.env` keys, and production CORS JSON policy for browser direct uploads.",
+        autoSend: true,
+      });
+    });
+    $("#btn-cf-ai-d1", root)?.addEventListener("click", () => {
+      openCloudflareAI({
+        title: "D1 SQL Assistant",
+        onInsert: (code) => {
+          S.d1Sql = code.trim();
+          const ta = $("#cf-d1-sql-input", view());
+          if (ta) { ta.value = S.d1Sql; ta.focus(); }
+        },
+        initialPrompt: `Help me write a SQLite / Cloudflare D1 query for database ${S.activeD1Id || "(active)"}. Wrap the SQL in a \`\`\`sql code block so I can insert it directly into the D1 query console. Start by describing what you want to query.`,
+        autoSend: false,
+      });
+    });
+    $("#btn-cf-ai-tunnels", root)?.addEventListener("click", () => {
+      openCloudflareAI({
+        title: "Zero Trust Tunnels AI",
+        initialPrompt: "Call cf_list_tunnels to inspect my Cloudflare Zero Trust Tunnels, check for inactive or misconfigured tunnels, and explain how to expose local Laravel sites or fix 502 Bad Gateway ingress errors.",
+        autoSend: true,
+      });
+    });
+
     // Live Cloudflare Web links
     root.querySelectorAll("[data-cf-web]").forEach((el) => {
       el.addEventListener("click", (e) => {
@@ -2137,7 +2294,7 @@ const Cloudflare = (() => {
     });
   }
 
-  function openAddWafRuleModal() {
+  function openAddWafRuleModal(prefillExpr = "") {
     openModal(`
       <div class="modal" style="max-width:520px">
         <div class="modal-header"><h2>${icon("wrench")}New Custom WAF Rule</h2><button type="button" class="btn ghost icon-btn close" data-dismiss>${icon("x")}</button></div>
@@ -2152,7 +2309,7 @@ const Cloudflare = (() => {
             <select name="action"><option value="block">Block</option><option value="managed_challenge">Managed Challenge</option><option value="js_challenge">JS Challenge</option><option value="skip">Skip (Allow)</option><option value="log">Log</option></select>
           </label>
           <label class="field"><span>Filter Expression (Wirefilter syntax)</span>
-            <textarea name="expression" id="waf-expr-input" rows="3" class="mono" placeholder='(http.request.uri.path contains "/xmlrpc.php")' required></textarea>
+            <textarea name="expression" id="waf-expr-input" rows="3" class="mono" placeholder='(http.request.uri.path contains "/xmlrpc.php")' required>${esc(prefillExpr)}</textarea>
           </label>
           <div class="modal-footer"><button type="button" class="btn" data-dismiss>Cancel</button><button type="submit" class="btn primary">Save WAF Rule</button></div>
         </form>

@@ -4325,5 +4325,193 @@ label.check { display: inline-flex; align-items: center; gap: 7px; font-size: 13
   .ac-env-modal-list { border-inline-end: 0; border-bottom: 1px solid var(--border); padding-inline-end: 0; padding-bottom: 10px; }
 }
 
+/* ── Shared Docked Contextual AI Panel (ai_panel.js) ────────────────────── */
+.ai-dock {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  inset-inline-end: 0;
+  width: min(460px, 94vw);
+  background: var(--surface);
+  border-inline-start: 1px solid var(--border);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.25);
+  z-index: 1050;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(105%);
+  transition: transform 0.22s ease, width 0.2s ease;
+  pointer-events: none;
+}
+[dir="rtl"] .ai-dock { transform: translateX(-105%); box-shadow: 8px 0 32px rgba(0, 0, 0, 0.25); }
+.ai-dock.open { transform: translateX(0); pointer-events: auto; }
+.ai-dock.expanded { width: min(760px, 96vw); }
+
+.ai-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.ai-dock-title { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-dock-sub { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ai-dock-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.ai-native-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ai-dock-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.ai-dock-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg);
+}
+.ai-dock-empty { text-align: center; padding: 36px 18px; margin: auto; max-width: 320px; }
+
+.ai-msg { border-radius: 10px; padding: 10px 12px; font-size: 13px; line-height: 1.55; max-width: 96%; word-break: break-word; }
+.ai-msg-user { align-self: flex-end; background: var(--accent); color: #fff; white-space: pre-wrap; max-width: 86%; }
+.ai-msg-agent { align-self: stretch; background: var(--surface); border: 1px solid var(--border); }
+.ai-msg-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+
+.ai-act-details { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; background: var(--bg); }
+.ai-act-details summary { cursor: pointer; font-weight: 500; }
+.ai-act-list, .ai-live-act { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; font-size: 11.5px; }
+.ai-act-row { display: flex; align-items: baseline; gap: 6px; font-family: var(--mono); }
+.ai-act-row.error { color: var(--red); }
+
+.ai-md-body { display: flex; flex-direction: column; gap: 4px; }
+.ai-md-h { font-weight: 700; font-size: 13.5px; margin-top: 6px; }
+.ai-md-p { margin: 0; }
+.ai-md-ul { margin: 2px 0 4px; padding-inline-start: 18px; }
+.ai-inline-code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+.ai-code-box { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 6px 0; background: var(--bg); }
+.ai-code-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.ai-code-pre { margin: 0; padding: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45; overflow-x: auto; direction: ltr; text-align: left; }
+
+.ai-dock-composer { padding: 10px 14px; border-top: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
+.ai-dock-composer textarea { resize: vertical; min-height: 62px; max-height: 180px; font-size: 13px; }
+.ai-dock-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+/* ── MCP Hub View (mcp_hub.js) ──────────────────────────────────────────── */
+.mcp-header, .dk-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.mcp-header-controls, .dk-header-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-sub-nav, .dk-sub-nav {
+  display: flex;
+  gap: 6px;
+  padding: 0 24px 10px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.mcp-body, .dk-body { padding: 18px 24px 32px; }
+.mcp-stack, .dk-stack { display: flex; flex-direction: column; gap: 16px; }
+.mcp-kpi-grid, .dk-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.mcp-kpi, .dk-kpi { padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
+.mcp-kpi b, .dk-kpi b { font-size: 22px; line-height: 1.15; }
+.mcp-panel, .dk-panel { padding: 16px 18px; }
+.mcp-panel-head, .dk-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.mcp-panel-head h3, .dk-panel-head h3, .dk-panel h3 { margin: 0; font-size: 15px; display: inline-flex; align-items: center; gap: 7px; }
+
+.mcp-preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.mcp-preset-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+.mcp-server-list, .mcp-activity-list, .dk-list { display: flex; flex-direction: column; gap: 8px; }
+.mcp-server-row, .mcp-act-row, .dk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.mcp-server-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+
+.mcp-tools-grid { display: grid; grid-template-columns: minmax(250px, 340px) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 920px) { .mcp-tools-grid { grid-template-columns: 1fr; } }
+.mcp-tools-list { display: flex; flex-direction: column; gap: 6px; max-height: 560px; overflow-y: auto; }
+.mcp-tool-item {
+  text-align: start;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mcp-tool-item:hover { border-color: var(--accent); }
+.mcp-tool-item.active { border-color: var(--accent); background: var(--accent-soft); }
+.mcp-tool-tester { min-width: 0; }
+.mcp-code-pre, .mcp-test-out, .dk-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--term-bg, var(--bg));
+  color: var(--term-text, var(--text));
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  direction: ltr;
+  text-align: left;
+}
+
+/* ── Docker & Kubernetes Hub (containers.js) ────────────────────────────── */
+.dk-toolbar { padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dk-alert-card { padding: 14px 16px; border-inline-start: 4px solid var(--red); }
+.dk-kv-list { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.dk-pf-bar {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-inline-start: 4px solid var(--green);
+}
+.dk-pf-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.dk-pf-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dk-pf-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; }
+.dk-pf-stop { border: none; background: transparent; color: inherit; cursor: pointer; font-weight: 700; font-size: 14px; line-height: 1; padding: 0 2px; }
+.dk-cmd { display: block; padding: 8px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 12px; cursor: pointer; direction: ltr; text-align: left; }
+.link-btn { border: none; background: transparent; color: var(--accent); cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
+
+
 
 

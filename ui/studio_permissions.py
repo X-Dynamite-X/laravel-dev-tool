@@ -40,6 +40,9 @@ READONLY_MCP_TOOLS = (
     "list_projects", "get_project_details", "get_routes", "get_models", "get_recent_logs", "run_doctor",
     "query_database", "run_artisan", "get_status", "site_info", "list_php_versions", "site_env_get",
     "db_connection", "list_mail", "read_mail", "insights_list", "insights_analyze", "site_services_get",
+    "gh_list_repos", "gh_list_workflow_runs", "gh_get_run_failure_logs", "gh_list_pulls",
+    "cf_list_zones", "cf_list_dns_records", "cf_get_zone_analytics",
+    "docker_list_containers", "docker_container_logs", "k8s_list_pods", "k8s_pod_logs",
 )
 
 DECISIONS = ("allow", "always", "deny")

@@ -24,6 +24,8 @@
         <button class="nav-item" data-view="servers"><span data-icon="cloud"></span><span data-i18n="servers">Servers</span><span class="nav-count" id="nav-servers-count"></span></button>
         <button class="nav-item" data-view="cloudflare"><span data-icon="cloud"></span><span data-i18n="cloudflare">Cloudflare</span></button>
         <button class="nav-item" data-view="github"><span data-icon="git"></span><span data-i18n="github">GitHub</span></button>
+        <button class="nav-item" data-view="containers"><span data-icon="box"></span><span data-i18n="containers">Docker &amp; K8s</span></button>
+        <button class="nav-item" data-view="mcp"><span data-icon="link"></span><span data-i18n="mcp_hub">MCP Hub</span></button>
         <button class="nav-item" data-view="services"><span data-icon="server"></span><span data-i18n="services">Services</span></button>
         <button class="nav-item" data-view="settings"><span data-icon="settings"></span><span data-i18n="settings">Settings</span></button>
       </nav>
@@ -86,6 +88,12 @@
 
       <!-- GitHub -->
       <section class="view" id="view-github" hidden></section>
+
+      <!-- Docker & Kubernetes -->
+      <section class="view" id="view-containers" hidden></section>
+
+      <!-- MCP Hub -->
+      <section class="view" id="view-mcp" hidden></section>
 
       <!-- Services -->
       <section class="view" id="view-services" hidden>
@@ -290,6 +298,9 @@
   <script src="diff_viewer.js"></script>
   <script src="github_explorer.js"></script>
   <script src="github.js"></script>
+  <script src="ai_panel.js"></script>
+  <script src="mcp_hub.js"></script>
+  <script src="containers.js"></script>
   <script src="productivity.js"></script>
 </body>
 </html>

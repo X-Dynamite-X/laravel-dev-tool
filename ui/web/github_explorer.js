@@ -944,6 +944,9 @@ const GitHubExplorer = (() => {
               ${meta.license ? `<span class="chip sm muted">${esc(meta.license)}</span>` : ""}
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button type="button" class="btn sm primary" id="ghx-ai-btn" title="${esc(window.t ? window.t("gh_ai_tip", "Open GitHub Copilot & AI for this repository") : "Open GitHub Copilot & AI")}">
+                ${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_btn", "Copilot / AI") : "Copilot / AI")}</span>
+              </button>
               <button type="button" class="btn sm ${E.starred ? "primary" : "ghost"}" id="ghx-star-btn">
                 <span>${E.starred ? "★ Starred" : "☆ Star"}</span>
                 <span class="chip sm">${meta.stargazers_count || 0}</span>
@@ -1109,6 +1112,7 @@ const GitHubExplorer = (() => {
             <b>${esc(file.name)}</b> · <span class="muted">${lines.length} lines · ${file.size} bytes</span>
           </div>
           <div style="display:flex;gap:6px;">
+            ${!file.is_binary ? `<button type="button" class="btn xs ghost" id="ghx-ai-file-btn">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_explain_file", "Explain / Audit") : "Explain / Audit")}</span></button>` : ""}
             ${!file.is_binary ? `<button type="button" class="btn xs primary" id="ghx-edit-file-btn">${icon("edit")}<span>Edit & Commit</span></button>` : ""}
             <button type="button" class="btn xs ghost" id="ghx-delete-file-btn" style="color:var(--red);">${icon("trash")}<span>Delete</span></button>
           </div>
@@ -1159,7 +1163,8 @@ const GitHubExplorer = (() => {
       <div style="display:flex;flex-direction:column;gap:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn sm ghost" id="ghx-back-issues">${icon("arrow_left")}<span>Back to Issues</span></button>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn sm primary" id="ghx-ai-issue-btn">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_issue_btn", "AI Summary & Reply") : "AI Summary & Reply")}</span></button>
             <button type="button" class="btn sm ghost" id="ghx-edit-issue-btn">${icon("edit")}<span>Edit</span></button>
             <button type="button" class="btn sm ${isOpen ? "ghost" : "primary"}" id="ghx-toggle-issue-state" data-next="${isOpen ? "closed" : "open"}">
               ${isOpen ? "Close Issue" : "Reopen Issue"}
@@ -1216,6 +1221,7 @@ const GitHubExplorer = (() => {
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn sm ghost" id="ghx-back-pulls">${icon("arrow_left")}<span>Back to Pull Requests</span></button>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn sm primary" id="ghx-ai-pr-btn">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_pr_review", "AI PR Review") : "AI PR Review")}</span></button>
             ${isOpen ? `
               <button type="button" class="btn sm ghost" id="ghx-pr-update-branch">↻ Update Branch</button>
               <button type="button" class="btn sm primary" id="ghx-pr-merge-btn">${icon("check")}<span>Merge PR</span></button>
@@ -1327,7 +1333,8 @@ const GitHubExplorer = (() => {
       <div style="display:flex;flex-direction:column;gap:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn sm ghost" id="ghx-back-actions">${icon("arrow_left")}<span>Back to Workflow Runs</span></button>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn sm primary" id="ghx-ai-run-btn">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_summarize_fail", "Summarize Failure Cause (AI)") : "Summarize Failure Cause (AI)")}</span></button>
             <button type="button" class="btn sm" id="ghx-rerun-all">↻ Re-run All Jobs</button>
             <button type="button" class="btn sm ghost" id="ghx-rerun-failed">↻ Re-run Failed</button>
             <button type="button" class="btn sm ghost" id="ghx-cancel-run" style="color:var(--red);">Cancel Run</button>
@@ -1350,8 +1357,9 @@ const GitHubExplorer = (() => {
                     </div>
                   `).join("")}
                 </div>
-                <div style="margin-top:10px;">
+                <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="btn xs primary ghx-load-job-logs" data-job="${job.id}">📄 View Raw Log</button>
+                  <button type="button" class="btn xs ${job.conclusion === "failure" ? "primary" : "ghost"} ghx-ai-job-btn" data-job="${job.id}" data-job-name="${esc(job.name)}">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_analyze_log", "Analyze Log (AI)") : "Analyze Log (AI)")}</span></button>
                 </div>
               </div>
             `).join("")}
@@ -1442,9 +1450,12 @@ const GitHubExplorer = (() => {
   function renderReleasesTab() {
     return `
       <div style="display:flex;flex-direction:column;gap:14px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <h3 style="margin:0;">Releases (${E.releases.length}) · Tags (${E.tags.length})</h3>
-          <button type="button" class="btn sm primary" id="ghx-new-release-btn">${icon("plus")}<span>Draft New Release</span></button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn sm ghost" id="ghx-ai-release-btn">${icon("sparkles")}<span>${esc(window.t ? window.t("gh_ai_release_notes", "Draft Release Notes (AI)") : "Draft Release Notes (AI)")}</span></button>
+            <button type="button" class="btn sm primary" id="ghx-new-release-btn">${icon("plus")}<span>Draft New Release</span></button>
+          </div>
         </div>
 
         ${E.releases.length ? E.releases.map((rel) => `
@@ -1668,7 +1679,8 @@ const GitHubExplorer = (() => {
             <details>
               <summary class="muted" style="cursor:pointer;font-size:13px;">${esc(window.t("gh_cicd_preview_yaml", "Preview / Edit .github/workflows/laravel-dev-deploy.yml"))}</summary>
               <div style="margin-top:8px;">
-                <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:6px;">
+                  <button type="button" class="btn xs primary" id="ghx-ai-cicd-btn">${icon("sparkles")} ${esc(window.t("gh_ai_audit_cicd", "Audit Workflow & Secrets (AI)"))}</button>
                   <button type="button" class="btn xs" id="ghx-cicd-refresh-yaml">${icon("refresh")} ${esc(window.t("gh_cicd_regenerate_yaml", "Regenerate Template"))}</button>
                 </div>
                 <textarea id="ghx-cicd-yaml-editor" class="input mono sm" rows="12" spellcheck="false">${esc(E.cicdPreviewYaml || "")}</textarea>
@@ -2150,10 +2162,134 @@ const GitHubExplorer = (() => {
     `;
   }
 
+  function openRepoAI(opts = {}) {
+    const [owner, repo] = splitRepo(E.activeRepo || "");
+    window.AIPanel?.open({
+      scope: "github",
+      contextKey: E.activeRepo || "github",
+      title: opts.title || `Copilot / AI · ${repo || E.activeRepo || "GitHub"}`,
+      subtitle: opts.subtitle || `${E.activeRepo || ""} (${E.currentRef || "main"}) · ${E.repoSubTab || "code"}`,
+      context: {
+        repo: E.activeRepo || "",
+        owner,
+        repo_name: repo,
+        ref: E.currentRef || "main",
+        tab: E.repoSubTab || "code",
+        current_path: E.currentPath || "",
+        ...(opts.context || {}),
+      },
+      quickPrompts: opts.quickPrompts || [
+        { label: "Diagnose Failed Actions", prompt: `Check recent GitHub Actions runs in ${E.activeRepo} and summarize any failures and fixes.`, autoSend: true },
+        { label: "Review Open PRs", prompt: `List and summarize open PRs in ${E.activeRepo}.`, autoSend: true },
+        { label: "Audit CI/CD YAML", prompt: `Review the GitHub Actions workflows in ${E.activeRepo} and suggest speed/security improvements.`, autoSend: false },
+      ],
+      onInsert: opts.onInsert || null,
+      initialPrompt: opts.initialPrompt,
+      autoSend: Boolean(opts.autoSend),
+      newChat: Boolean(opts.newChat),
+    });
+  }
+
   // ── Event Binding ───────────────────────────────────────────────────────
 
   function bindEvents(root, parentCallbacks) {
     bindMarkdown(root);
+    $("#ghx-ai-btn", root)?.addEventListener("click", () => openRepoAI());
+    $("#ghx-ai-file-btn", root)?.addEventListener("click", () => {
+      if (!E.fileData) return;
+      const snippet = String(E.fileData.content || "").slice(0, 9000);
+      openRepoAI({
+        title: `AI · ${E.fileData.name}`,
+        subtitle: `${E.activeRepo}/${E.fileData.path}`,
+        initialPrompt: `Explain and audit \`${E.fileData.path}\` from ${E.activeRepo} (branch \`${E.currentRef}\`). Highlight any bugs, security issues, or concrete improvements:\n\n\`\`\`\n${snippet}\n\`\`\``,
+        autoSend: true,
+      });
+    });
+    $("#ghx-ai-issue-btn", root)?.addEventListener("click", () => {
+      const iss = E.issueDetail;
+      if (!iss) return;
+      const [owner, repo] = splitRepo(E.activeRepo);
+      openRepoAI({
+        title: `AI · Issue #${iss.number}`,
+        subtitle: `${E.activeRepo} #${iss.number}`,
+        context: { issue_number: iss.number },
+        onInsert: (code) => {
+          const box = $("#ghx-issue-comment-body", root);
+          if (box) { box.value = code; box.focus(); }
+        },
+        initialPrompt: `Summarize GitHub issue #${iss.number} ("${iss.title}") in ${owner}/${repo}, analyze root cause / next steps, and provide a clear reply draft wrapped in a \`\`\`markdown code block so I can insert it into the comment box. You may call gh_get_issue_detail if needed.`,
+        autoSend: true,
+      });
+    });
+    $("#ghx-ai-pr-btn", root)?.addEventListener("click", () => {
+      const pr = E.prDetail;
+      if (!pr) return;
+      const [owner, repo] = splitRepo(E.activeRepo);
+      openRepoAI({
+        title: `AI Review · PR #${pr.number}`,
+        subtitle: `${E.activeRepo} #${pr.number} (${pr.head} → ${pr.base})`,
+        context: { pr_number: pr.number, head: pr.head, base: pr.base },
+        onInsert: (code) => {
+          const box = $("#ghx-pr-comment-body", root);
+          if (box) { box.value = code; box.focus(); }
+        },
+        initialPrompt: `Perform a thorough code review of Pull Request #${pr.number} ("${pr.title}") in ${owner}/${repo}. Call \`gh_get_pull_detail\` with owner="${owner}", repo="${repo}", pull_number=${pr.number} to inspect changed files and checks. Identify bugs, edge cases, security risks, and provide a concise review comment wrapped in \`\`\`markdown so I can insert it into the PR review box.`,
+        autoSend: true,
+      });
+    });
+    $("#ghx-ai-run-btn", root)?.addEventListener("click", () => {
+      const [owner, repo] = splitRepo(E.activeRepo);
+      if (!owner || !repo || !E.activeRunId) return;
+      openRepoAI({
+        title: `CI/CD Failure · Run #${E.activeRunId}`,
+        subtitle: `${E.activeRepo} · run #${E.activeRunId}`,
+        context: { run_id: E.activeRunId },
+        initialPrompt: `Diagnose GitHub Actions run #${E.activeRunId} in ${owner}/${repo}. Call \`gh_get_run_failure_report\` with owner="${owner}", repo="${repo}", run_id=${E.activeRunId}. Summarize: 1) Failed job & step, 2) Exact error cause from logs, 3) Step-by-step fix or workflow YAML patch.`,
+        autoSend: true,
+      });
+    });
+    $$(".ghx-ai-job-btn", root).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [owner, repo] = splitRepo(E.activeRepo);
+        const jobId = parseInt(btn.dataset.job, 10);
+        const jobName = btn.dataset.jobName || `Job #${jobId}`;
+        openRepoAI({
+          title: `CI Job · ${jobName}`,
+          subtitle: `${E.activeRepo} · run #${E.activeRunId} / job #${jobId}`,
+          context: { run_id: E.activeRunId, job_id: jobId },
+          initialPrompt: `Analyze GitHub Actions job "${jobName}" (job_id=${jobId}) in run #${E.activeRunId} of ${owner}/${repo}. Call \`gh_get_run_failure_report\` with owner="${owner}", repo="${repo}", run_id=${E.activeRunId}, job_id=${jobId}, extract the exact failure, and provide a concrete fix.`,
+          autoSend: true,
+        });
+      });
+    });
+    $("#ghx-ai-release-btn", root)?.addEventListener("click", () => {
+      const [owner, repo] = splitRepo(E.activeRepo);
+      const recentTags = E.tags.slice(0, 5).map((tg) => tg.name).join(", ");
+      openRepoAI({
+        title: `Release Notes · ${repo}`,
+        subtitle: E.activeRepo,
+        initialPrompt: `Draft clean Markdown release notes for ${owner}/${repo} (recent tags: ${recentTags || "none"}). Summarize highlights, fixes, and breaking changes, and suggest the next SemVer tag.`,
+        autoSend: true,
+      });
+    });
+    $("#ghx-ai-cicd-btn", root)?.addEventListener("click", () => {
+      const yamlNow = ($("#ghx-cicd-yaml-editor", root)?.value || E.cicdPreviewYaml || "").slice(0, 8000);
+      const secretNames = (E.cicdSecrets || []).map((s) => s.name).join(", ") || "none";
+      const varNames = (E.cicdVars || []).map((v) => v.name).join(", ") || "none";
+      openRepoAI({
+        title: `CI/CD Audit · ${E.activeRepo}`,
+        subtitle: `Stack: ${E.cicdForm?.stack || "laravel"}`,
+        onInsert: (code, lang) => {
+          if (["yaml", "yml"].includes(lang)) {
+            E.cicdPreviewYaml = code;
+            const ed = $("#ghx-cicd-yaml-editor", root);
+            if (ed) { ed.value = code; ed.focus(); }
+          }
+        },
+        initialPrompt: `Audit this CI/CD workflow YAML for ${E.activeRepo}. Configured Secret names (values never shared): [${secretNames}]. Configured Variables: [${varNames}]. Check for missing secrets, security hardening, caching, and zero-downtime deploy improvements. Wrap any improved workflow in \`\`\`yaml so I can insert it into the editor:\n\n\`\`\`yaml\n${yamlNow}\n\`\`\``,
+        autoSend: true,
+      });
+    });
     $("#ghx-back-repos", root)?.addEventListener("click", closeRepo);
     $("#ghx-star-btn", root)?.addEventListener("click", async () => {
       const [owner, repo] = splitRepo(E.activeRepo);

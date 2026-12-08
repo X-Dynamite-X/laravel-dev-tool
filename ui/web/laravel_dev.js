@@ -7007,7 +7007,10 @@ ${d.html || esc(d.raw || '')}
       <div class="studio-container" style="display:flex;flex-direction:column;height:100%;gap:12px;padding:4px 0">
         <div class="card" style="padding:10px 14px;display:flex;flex-direction:column;gap:8px">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
-            <span style="font-weight:600;display:flex;align-items:center;gap:6px;font-size:14px">${icon("sparkles")} ${T("studio_title", "Studio Coding Agent")}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span style="font-weight:600;display:flex;align-items:center;gap:6px;font-size:14px">${icon("sparkles")} ${T("studio_title", "Studio Coding Agent")}</span>
+              <button type="button" class="chip sm ghost" id="studio-mcp-pill" title="${esc(T("studio_mcp_pill_tip", "Inspect and verify MCP servers connected to Studio"))}">🔌 MCP…</button>
+            </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <label class="muted xs" for="studio-conv-select" style="font-weight:500">${T("studio_conversation", "Conversation")}:</label>
               <select id="studio-conv-select" class="input sm" style="max-width:230px;font-size:12px"></select>
@@ -7100,7 +7103,7 @@ ${d.html || esc(d.raw || '')}
     thinkBox.addEventListener("change", () => { try { localStorage.setItem("ld.studio.think", thinkBox.checked ? "1" : "0"); } catch {} });
     const modelWrap = $("#studio-model-wrap", container);
     const modelSelect = $("#studio-model-select", container);
-    const MODEL_AGENTS = ["antigravity", "claude", "opencode", "ollama", "cloud_llm"];
+    const MODEL_AGENTS = ["antigravity", "claude", "copilot", "opencode", "hermes", "ollama", "cloud_llm"];
     const effortWrap = $("#studio-effort-wrap", container);
     const effortSelect = $("#studio-effort-select", container);
     const effortKey = (agentId) => `ld.studio.effort.${agentId}`;
@@ -7168,7 +7171,7 @@ ${d.html || esc(d.raw || '')}
     const describeSelection = () => {
       const id = agentSelect.value;
       let a = agents.find((x) => x.id === id);
-      if (id === "auto") a = ["cloud_llm", "claude", "antigravity", "opencode", "ollama"].map((x) => agents.find((y) => y.id === x && y.installed)).find(Boolean);
+      if (id === "auto") a = ["cloud_llm", "claude", "copilot", "antigravity", "opencode", "hermes", "ollama"].map((x) => agents.find((y) => y.id === x && y.installed)).find(Boolean);
       whoEl.innerHTML = a ? `${T("studio_will_answer", "Will answer")}: <b>${esc(a.name)}</b> · ${esc(SOURCE_LABEL[a.source] || "")}${a.mcp ? ` · ${T("studio_with_mcp", "with laravel-dev MCP tools")}` : ""}` : esc(SOURCE_LABEL.none);
       allowEdits.disabled = !(a && a.kind === "cli");
       thinkWrap.style.display = a && a.id === "ollama" ? "flex" : "none";
@@ -7314,6 +7317,81 @@ ${d.html || esc(d.raw || '')}
         renderMessages([]);
       }
     };
+
+    const mcpPill = $("#studio-mcp-pill", container);
+    let mcpSummary = null;
+    const refreshStudioMcp = async () => {
+      try {
+        mcpSummary = await LD.call("mcp_scope_summary", { scope: "studio" });
+        if (mcpPill && mcpSummary) {
+          mcpPill.textContent = `🔌 MCP: ${mcpSummary.total_servers} · ${mcpSummary.total_tools} ${T("mcp_tools_word", "tools")}`;
+          mcpPill.classList.toggle("ok", mcpSummary.total_servers > 0);
+        }
+      } catch {
+        if (mcpPill) mcpPill.textContent = "🔌 MCP";
+      }
+    };
+    refreshStudioMcp();
+    mcpPill?.addEventListener("click", async () => {
+      await refreshStudioMcp();
+      const srvs = mcpSummary?.servers || [];
+      openModal(`
+        <div class="modal" style="max-width:560px">
+          <div class="modal-header">
+            <h2>${icon("link")} ${esc(T("studio_mcp_modal_title", "MCP Connections in Personal Assistant"))}</h2>
+            <button type="button" class="btn ghost icon-btn close" data-dismiss>${icon("x")}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <p class="muted sm" style="margin:0">${esc(T("studio_mcp_modal_desc", "These MCP servers and tools are wired directly into Studio (both CLI/ACP agents and Settings AI / Ollama). Click Verify to run a live handshake."))}</p>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid var(--border);border-radius:8px">
+                <div><b>Laravel Dev (Built-in)</b><div class="muted xs">stdio · ${mcpSummary?.builtin_tools || 0} built-in tools</div></div>
+                <button type="button" class="btn xs" id="st-mcp-verify-builtin">${icon("pulse")} ${esc(T("mcp_verify", "Verify"))}</button>
+              </div>
+              ${srvs.map((sv) => `
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid var(--border);border-radius:8px">
+                  <div>
+                    <b>${esc(sv.name)}</b> <span class="chip xs ${sv.status === "ok" ? "ok" : sv.status === "error" ? "danger" : "muted"}">${esc(sv.status || "untested")}</span>
+                    <div class="muted xs">${esc(sv.transport)} · ${sv.tools_count || 0} tools</div>
+                  </div>
+                  <button type="button" class="btn xs st-mcp-verify-ext" data-sid="${esc(sv.id)}">${icon("pulse")} ${esc(T("mcp_verify", "Verify"))}</button>
+                </div>
+              `).join("")}
+            </div>
+            <div id="st-mcp-verify-out"></div>
+            <div class="modal-footer" style="justify-content:space-between">
+              <button type="button" class="btn sm primary" id="st-mcp-open-hub">${icon("link")} ${esc(T("mcp_open_hub", "Open MCP Hub →"))}</button>
+              <button type="button" class="btn sm" data-dismiss>${esc(T("close", "Close"))}</button>
+            </div>
+          </div>
+        </div>
+      `, (mRoot) => {
+        $("[data-dismiss]", mRoot)?.addEventListener("click", closeModal);
+        const out = $("#st-mcp-verify-out", mRoot);
+        $("#st-mcp-verify-builtin", mRoot)?.addEventListener("click", async () => {
+          if (out) out.innerHTML = `<span class="muted sm">Verifying built-in MCP server…</span>`;
+          const r = await LD.call("mcp_test").catch((e) => ({ ok: false, error: e.message }));
+          if (out) out.innerHTML = r.ok
+            ? `<div class="notice ok">${icon("check")}<span>Built-in MCP OK · ${r.tools} tools · ${r.elapsed_ms} ms</span></div>`
+            : `<div class="notice warn">${icon("alert")}<span>${esc(r.error || "Failed")}</span></div>`;
+        });
+        $$(".st-mcp-verify-ext", mRoot).forEach((b) => {
+          b.addEventListener("click", async () => {
+            if (out) out.innerHTML = `<span class="muted sm">Testing MCP server…</span>`;
+            const r = await LD.call("mcp_server_test", { id: b.dataset.sid }).catch((e) => ({ ok: false, error: e.message }));
+            if (out) out.innerHTML = r.ok
+              ? `<div class="notice ok">${icon("check")}<span>Connected · ${(r.tools || []).length} tools · ${r.latency_ms} ms</span></div>`
+              : `<div class="notice warn">${icon("alert")}<span>${esc(r.error || "Failed")}</span></div>`;
+            await refreshStudioMcp();
+          });
+        });
+        $("#st-mcp-open-hub", mRoot)?.addEventListener("click", () => {
+          closeModal();
+          if (typeof closeDrawer === "function") closeDrawer();
+          setView("mcp");
+        });
+      });
+    });
 
     try {
       const ares = await LD.call("studio_agents_list");

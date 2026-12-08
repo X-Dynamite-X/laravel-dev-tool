@@ -120,11 +120,13 @@ PROVIDER_INFO: Dict[str, Dict[str, Any]] = {
                  "key_url": "https://platform.deepseek.com/api_keys", "base_url": "https://api.deepseek.com/v1"},
     "mistral": {"label": "Mistral", "default": "mistral-small-latest",
                 "key_url": "https://console.mistral.ai/api-keys", "base_url": "https://api.mistral.ai/v1"},
+    "cloudflare_ai": {"label": "Cloudflare Workers AI", "default": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                      "key": "optional", "key_url": "https://dash.cloudflare.com/profile/api-tokens"},
     "custom": {"label": "OpenAI-compatible", "default": "", "key": "optional"},
 }
 DEFAULT_MODELS = {pid: info["default"] for pid, info in PROVIDER_INFO.items()}
 PROVIDERS = tuple(PROVIDER_INFO)
-OPENAI_STYLE = tuple(pid for pid, info in PROVIDER_INFO.items() if info.get("base_url")) + ("custom",)
+OPENAI_STYLE = tuple(pid for pid, info in PROVIDER_INFO.items() if info.get("base_url")) + ("cloudflare_ai", "custom")
 CLOUD_PROVIDERS = tuple(pid for pid in PROVIDERS if pid != "ollama")
 URL_RE = re.compile(r"^https?://[^\s]+$")
 
@@ -134,7 +136,7 @@ def provider_label(provider: str) -> str:
 
 
 def _chat_url(provider: str, base_url: str = "") -> str:
-    base = (base_url if provider == "custom" else PROVIDER_INFO[provider]["base_url"]) or ""
+    base = (base_url if provider in ("custom", "cloudflare_ai") else PROVIDER_INFO[provider]["base_url"]) or ""
     return base.rstrip("/") + "/chat/completions"
 
 
@@ -394,7 +396,9 @@ def ask_cloud_llm(prompt: str, provider: str, api_key: str, model: str = "", on_
         return None, f"Unknown AI provider '{provider}'."
     if provider == "custom" and not base_url:
         return None, "Set the server URL of the OpenAI-compatible provider in Settings → AI Assistant."
-    if not api_key and provider != "custom":
+    if provider == "cloudflare_ai" and (not base_url or not api_key):
+        return None, "Connect your Cloudflare account (or configure Workers AI credentials) to use Cloudflare Workers AI."
+    if not api_key and provider not in ("custom", "cloudflare_ai"):
         return None, f"No API key configured for {provider_label(provider)}. Add it in Settings → AI Assistant."
     mdl = model or DEFAULT_MODELS[provider]
     if not mdl:
@@ -460,6 +464,483 @@ def ask_llm(prompt: str, ai_config: Optional[Dict[str, Any]] = None, on_delta=No
                          on_delta=on_delta, cancel=cancel, base_url=cfg.get("base_url") or "")
 
 
+# ---- Multi-turn chat with native tool calling (OpenAI-style, Anthropic, Gemini, Ollama) --------
+
+def _openai_tool_defs(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for t in tools or []:
+        out.append({
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": (t.get("description") or "")[:1000],
+                "parameters": t.get("parameters") or t.get("inputSchema") or {"type": "object", "properties": {}},
+            },
+        })
+    return out
+
+
+def _clean_gemini_schema(schema: Any) -> Any:
+    """Strips JSON Schema keywords Gemini functionDeclarations rejects (additionalProperties, $schema, default)."""
+    if isinstance(schema, dict):
+        out = {}
+        for k, v in schema.items():
+            if k in ("$schema", "additionalProperties", "default", "$id", "$defs", "definitions"):
+                continue
+            out[k] = _clean_gemini_schema(v)
+        if out.get("type") == "object" and "properties" not in out:
+            out["properties"] = {}
+        return out
+    if isinstance(schema, list):
+        return [_clean_gemini_schema(x) for x in schema]
+    return schema
+
+
+def _parse_json_args(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(str(raw))
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _chat_openai_style(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    provider: str,
+    api_key: str,
+    mdl: str,
+    base_url: str,
+    on_delta,
+    cancel,
+) -> Dict[str, Any]:
+    url = _chat_url(provider, base_url)
+    oai_msgs = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            oai_msgs.append({
+                "role": "tool",
+                "tool_call_id": str(m.get("tool_call_id") or "call_0"),
+                "content": str(m.get("content") or ""),
+            })
+        elif role == "assistant" and m.get("tool_calls"):
+            oai_msgs.append({
+                "role": "assistant",
+                "content": m.get("content") or "",
+                "tool_calls": [
+                    {
+                        "id": tc.get("id") or f"call_{i}",
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": json.dumps(tc.get("arguments") or {})},
+                    }
+                    for i, tc in enumerate(m["tool_calls"])
+                ],
+            })
+        else:
+            oai_msgs.append({"role": role or "user", "content": str(m.get("content") or "")})
+
+    body: Dict[str, Any] = {"model": mdl, "messages": oai_msgs, "temperature": 0.2, "stream": True}
+    if tools:
+        body["tools"] = _openai_tool_defs(tools)
+        body["tool_choice"] = "auto"
+
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=_bearer(api_key))
+    text_parts: List[str] = []
+    tc_acc: Dict[int, Dict[str, Any]] = {}
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        stop_watch = _close_on_cancel(resp, cancel)
+        for raw in _safe_lines(resp, cancel):
+            if cancel is not None and cancel.is_set():
+                stop_watch()
+                return {"ok": False, "text": "".join(text_parts), "tool_calls": [], "error": CANCELLED}
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                ev = json.loads(data)
+            except ValueError:
+                continue
+            if ev.get("error"):
+                stop_watch()
+                err_obj = ev.get("error")
+                msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                return {"ok": False, "text": "".join(text_parts), "tool_calls": [], "error": f"{provider}: {msg}"}
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            piece = delta.get("content") or ""
+            if piece:
+                text_parts.append(piece)
+                if on_delta:
+                    on_delta(piece)
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0))
+                slot = tc_acc.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "name": "", "args_str": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["args_str"] += fn["arguments"]
+        stop_watch()
+
+    calls = [
+        {"id": tc_acc[i]["id"], "name": tc_acc[i]["name"], "arguments": _parse_json_args(tc_acc[i]["args_str"])}
+        for i in sorted(tc_acc)
+        if tc_acc[i]["name"]
+    ]
+    return {"ok": True, "text": "".join(text_parts), "tool_calls": calls, "error": ""}
+
+
+def _chat_anthropic(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    api_key: str,
+    mdl: str,
+    on_delta,
+    on_thinking,
+    cancel,
+) -> Dict[str, Any]:
+    system_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system" and m.get("content")]
+    ant_msgs: List[Dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "tool":
+            blk = {"type": "tool_result", "tool_use_id": str(m.get("tool_call_id") or "call_0"), "content": str(m.get("content") or "")}
+            if ant_msgs and ant_msgs[-1]["role"] == "user" and isinstance(ant_msgs[-1]["content"], list):
+                ant_msgs[-1]["content"].append(blk)
+            else:
+                ant_msgs.append({"role": "user", "content": [blk]})
+        elif role == "assistant" and m.get("tool_calls"):
+            blocks: List[Dict[str, Any]] = []
+            if m.get("content"):
+                blocks.append({"type": "text", "text": str(m["content"])})
+            for i, tc in enumerate(m["tool_calls"]):
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or f"toolu_{i}",
+                    "name": tc["name"],
+                    "input": tc.get("arguments") or {},
+                })
+            ant_msgs.append({"role": "assistant", "content": blocks})
+        else:
+            ant_msgs.append({"role": role or "user", "content": str(m.get("content") or "")})
+
+    body: Dict[str, Any] = {"model": mdl, "max_tokens": 8192, "stream": True, "messages": ant_msgs}
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+    if tools:
+        body["tools"] = [
+            {
+                "name": t["name"],
+                "description": (t.get("description") or "")[:1000],
+                "input_schema": t.get("parameters") or t.get("inputSchema") or {"type": "object", "properties": {}},
+            }
+            for t in tools
+        ]
+
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"},
+    )
+    text_parts: List[str] = []
+    tc_acc: Dict[int, Dict[str, Any]] = {}
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        stop_watch = _close_on_cancel(resp, cancel)
+        for raw in _safe_lines(resp, cancel):
+            if cancel is not None and cancel.is_set():
+                stop_watch()
+                return {"ok": False, "text": "".join(text_parts), "tool_calls": [], "error": CANCELLED}
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                ev = json.loads(data)
+            except ValueError:
+                continue
+            etype = ev.get("type")
+            if etype == "error":
+                stop_watch()
+                return {"ok": False, "text": "".join(text_parts), "tool_calls": [], "error": f"anthropic: {(ev.get('error') or {}).get('message', 'error')}"}
+            if etype == "content_block_start":
+                blk = ev.get("content_block") or {}
+                if blk.get("type") == "tool_use":
+                    idx = int(ev.get("index", len(tc_acc)))
+                    tc_acc[idx] = {"id": blk.get("id") or f"toolu_{idx}", "name": blk.get("name") or "", "args_str": ""}
+            elif etype == "content_block_delta":
+                delta = ev.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta":
+                    piece = delta.get("text") or ""
+                    if piece:
+                        text_parts.append(piece)
+                        if on_delta:
+                            on_delta(piece)
+                elif dtype == "thinking_delta" and delta.get("thinking") and on_thinking:
+                    on_thinking(delta["thinking"])
+                elif dtype == "input_json_delta":
+                    idx = int(ev.get("index", 0))
+                    if idx in tc_acc:
+                        tc_acc[idx]["args_str"] += delta.get("partial_json") or ""
+        stop_watch()
+
+    calls = [
+        {"id": tc_acc[i]["id"], "name": tc_acc[i]["name"], "arguments": _parse_json_args(tc_acc[i]["args_str"])}
+        for i in sorted(tc_acc)
+        if tc_acc[i]["name"]
+    ]
+    return {"ok": True, "text": "".join(text_parts), "tool_calls": calls, "error": ""}
+
+
+def _chat_gemini(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    api_key: str,
+    mdl: str,
+    on_delta,
+    cancel,
+) -> Dict[str, Any]:
+    system_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system" and m.get("content")]
+    contents: List[Dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "tool":
+            part = {"functionResponse": {"name": str(m.get("name") or "tool"), "response": {"result": str(m.get("content") or "")}}}
+            if contents and contents[-1]["role"] == "user" and any("functionResponse" in p for p in contents[-1]["parts"]):
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
+        elif role == "assistant":
+            parts: List[Dict[str, Any]] = []
+            if m.get("content"):
+                parts.append({"text": str(m["content"])})
+            for tc in m.get("tool_calls") or []:
+                parts.append({"functionCall": {"name": tc["name"], "args": tc.get("arguments") or {}}})
+            if parts:
+                contents.append({"role": "model", "parts": parts})
+        else:
+            contents.append({"role": "user", "parts": [{"text": str(m.get("content") or "")}]})
+
+    body: Dict[str, Any] = {"contents": contents}
+    if system_parts:
+        body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    if tools:
+        body["tools"] = [{
+            "functionDeclarations": [
+                {
+                    "name": t["name"],
+                    "description": (t.get("description") or "")[:1000],
+                    "parameters": _clean_gemini_schema(t.get("parameters") or t.get("inputSchema") or {"type": "object", "properties": {}}),
+                }
+                for t in tools
+            ]
+        }]
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(mdl)}:streamGenerateContent?alt=sse"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+    )
+    text_parts: List[str] = []
+    calls: List[Dict[str, Any]] = []
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        stop_watch = _close_on_cancel(resp, cancel)
+        for raw in _safe_lines(resp, cancel):
+            if cancel is not None and cancel.is_set():
+                stop_watch()
+                return {"ok": False, "text": "".join(text_parts), "tool_calls": [], "error": CANCELLED}
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                ev = json.loads(data)
+            except ValueError:
+                continue
+            cands = ev.get("candidates") or []
+            if not cands:
+                continue
+            for p in (cands[0].get("content") or {}).get("parts") or []:
+                if p.get("text"):
+                    text_parts.append(p["text"])
+                    if on_delta:
+                        on_delta(p["text"])
+                elif p.get("functionCall"):
+                    fc = p["functionCall"]
+                    calls.append({
+                        "id": f"gcall_{len(calls)}",
+                        "name": str(fc.get("name") or ""),
+                        "arguments": _parse_json_args(fc.get("args")),
+                    })
+        stop_watch()
+    return {"ok": True, "text": "".join(text_parts), "tool_calls": [c for c in calls if c["name"]], "error": ""}
+
+
+def _chat_ollama(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    model: str,
+    host: str,
+    think: Optional[bool],
+    on_delta,
+    on_thinking,
+    cancel,
+) -> Dict[str, Any]:
+    url = f"{host.rstrip('/')}/api/chat"
+    ol_msgs = []
+    for m in messages:
+        role = m.get("role") or "user"
+        if role == "tool":
+            ol_msgs.append({"role": "tool", "content": str(m.get("content") or "")})
+        elif role == "assistant" and m.get("tool_calls"):
+            ol_msgs.append({
+                "role": "assistant",
+                "content": str(m.get("content") or ""),
+                "tool_calls": [{"function": {"name": tc["name"], "arguments": tc.get("arguments") or {}}} for tc in m["tool_calls"]],
+            })
+        else:
+            ol_msgs.append({"role": role, "content": str(m.get("content") or "")})
+
+    body: Dict[str, Any] = {"model": model, "messages": ol_msgs, "stream": True}
+    if tools:
+        body["tools"] = _openai_tool_defs(tools)
+    if think is not None:
+        body["think"] = think
+
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+    text_parts: List[str] = []
+    calls: List[Dict[str, Any]] = []
+    visible = ThinkFilter(on_thinking)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=OLLAMA_IDLE_TIMEOUT) as resp:
+            stop_watch = _close_on_cancel(resp, cancel)
+            for raw in resp:
+                if cancel is not None and cancel.is_set():
+                    stop_watch()
+                    return {"ok": False, "text": _strip_think("".join(text_parts)), "tool_calls": [], "error": CANCELLED}
+                if time.monotonic() - started > OLLAMA_TOTAL_TIMEOUT:
+                    stop_watch()
+                    return {"ok": False, "text": "", "tool_calls": [], "error": f"Ollama did not finish within {OLLAMA_TOTAL_TIMEOUT // 60} minutes."}
+                line = raw.strip()
+                if not line:
+                    continue
+                chunk = json.loads(line.decode("utf-8"))
+                if chunk.get("error"):
+                    stop_watch()
+                    return {"ok": False, "text": "", "tool_calls": [], "error": f"Ollama: {chunk['error']}"}
+                msg = chunk.get("message") or {}
+                if on_thinking and msg.get("thinking"):
+                    on_thinking(msg["thinking"])
+                piece = msg.get("content") or ""
+                if piece:
+                    text_parts.append(piece)
+                    if on_delta:
+                        shown = visible.feed(piece)
+                        if shown:
+                            on_delta(shown)
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        calls.append({
+                            "id": f"olcall_{len(calls)}",
+                            "name": str(fn["name"]),
+                            "arguments": _parse_json_args(fn.get("arguments")),
+                        })
+                if chunk.get("done"):
+                    break
+            stop_watch()
+        if on_delta:
+            tail = visible.flush()
+            if tail:
+                on_delta(tail)
+        return {"ok": True, "text": _strip_think("".join(text_parts)), "tool_calls": calls, "error": ""}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("error", "")
+        except Exception:
+            pass
+        if tools and ("does not support tools" in detail.lower() or "tools" in detail.lower() and exc.code == 400):
+            return _chat_ollama(messages, [], model, host, think, on_delta, on_thinking, cancel)
+        if think is not None and "think" in detail.lower():
+            return _chat_ollama(messages, tools, model, host, None, on_delta, on_thinking, cancel)
+        return {"ok": False, "text": "", "tool_calls": [], "error": f"Ollama returned HTTP {exc.code}" + (f" — {detail}" if detail else "")}
+
+
+def chat_with_tools(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    ai_config: Optional[Dict[str, Any]] = None,
+    on_delta=None,
+    cancel=None,
+    on_thinking=None,
+) -> Dict[str, Any]:
+    """One streamed chat turn with optional tool calling across Ollama, OpenAI-style (including Cloudflare AI),
+    Anthropic, and Gemini. Returns {"ok", "text", "tool_calls": [{"id","name","arguments"}], "error"}."""
+    cfg = ai_config or {}
+    provider = (cfg.get("provider") or "ollama").lower().strip()
+    mdl = cfg.get("model") or DEFAULT_MODELS.get(provider, "")
+    tlist = list(tools or [])
+    try:
+        if provider == "ollama":
+            return _chat_ollama(
+                messages, tlist, model=mdl or DEFAULT_MODELS["ollama"],
+                host=cfg.get("ollama_url") or "http://127.0.0.1:11434",
+                think=cfg.get("think", False), on_delta=on_delta, on_thinking=on_thinking, cancel=cancel,
+            )
+        if provider not in CLOUD_PROVIDERS:
+            return {"ok": False, "text": "", "tool_calls": [], "error": f"Unknown AI provider '{provider}'."}
+        api_key = cfg.get("api_key") or ""
+        base_url = cfg.get("base_url") or ""
+        if provider == "custom" and not base_url:
+            return {"ok": False, "text": "", "tool_calls": [], "error": "Set the server URL of the OpenAI-compatible provider in Settings → AI Assistant."}
+        if provider == "cloudflare_ai" and (not base_url or not api_key):
+            return {"ok": False, "text": "", "tool_calls": [], "error": "Connect your Cloudflare account to use Cloudflare Workers AI."}
+        if not api_key and provider not in ("custom", "cloudflare_ai"):
+            return {"ok": False, "text": "", "tool_calls": [], "error": f"No API key configured for {provider_label(provider)}."}
+        if not mdl:
+            return {"ok": False, "text": "", "tool_calls": [], "error": f"Choose a model for {provider_label(provider)}."}
+
+        if provider in OPENAI_STYLE:
+            try:
+                return _chat_openai_style(messages, tlist, provider, api_key, mdl, base_url, on_delta, cancel)
+            except urllib.error.HTTPError as exc:
+                if tlist and exc.code == 400 and provider in ("cloudflare_ai", "custom"):
+                    return _chat_openai_style(messages, [], provider, api_key, mdl, base_url, on_delta, cancel)
+                raise
+        if provider == "anthropic":
+            return _chat_anthropic(messages, tlist, api_key, mdl, on_delta, on_thinking, cancel)
+        if provider == "gemini":
+            return _chat_gemini(messages, tlist, api_key, mdl, on_delta, cancel)
+        return {"ok": False, "text": "", "tool_calls": [], "error": f"Unsupported provider '{provider}'."}
+    except Exception as exc:
+        if cancel is not None and cancel.is_set():
+            return {"ok": False, "text": "", "tool_calls": [], "error": CANCELLED}
+        return {"ok": False, "text": "", "tool_calls": [], "error": _http_error_message(exc, provider_label(provider))}
+
+
 class AISettings:
     """Stores the AI provider choice in <config>/ai.json.
 
@@ -471,9 +952,10 @@ class AISettings:
     "model" fields are read as the active provider's.
     """
 
-    def __init__(self, config_dir, vault=None):
+    def __init__(self, config_dir, vault=None, cloudflare_client=None):
         self.file = Path(config_dir) / "ai.json"
         self.vault = vault
+        self.cloudflare_client = cloudflare_client
 
     def _read(self) -> Dict[str, Any]:
         try:
@@ -533,12 +1015,17 @@ class AISettings:
             "ready": self._ready(data, provider),
         }
 
-    @staticmethod
-    def _ready(data: Dict[str, Any], provider: str) -> bool:
+    def _ready(self, data: Dict[str, Any], provider: str) -> bool:
         if provider == "ollama":
             return True
         if provider == "custom":
             return bool(data.get("custom_url")) and bool(data["models"].get("custom"))
+        if provider == "cloudflare_ai":
+            if self.cloudflare_client is not None:
+                creds = self.cloudflare_client.load_credentials()
+                if creds.get("token") and creds.get("account_id"):
+                    return True
+            return bool(data["keys"].get("cloudflare_ai")) and bool(data.get("cf_account_id"))
         return bool(data["keys"].get(provider))
 
     def save(self, provider: Optional[str] = None, model: Optional[str] = None, ollama_url: Optional[str] = None,
@@ -601,6 +1088,31 @@ class AISettings:
         or to `provider`)."""
         data = self._read()
         provider = provider if provider in PROVIDERS else data["provider"]
+        if provider == "cloudflare_ai":
+            model = data["models"].get("cloudflare_ai") or ""
+            stored_key = self._key(data, "cloudflare_ai")
+            stored_acc = data.get("cf_account_id") or ""
+            if stored_key and stored_acc:
+                return {
+                    "provider": "cloudflare_ai",
+                    "model": model or DEFAULT_MODELS["cloudflare_ai"],
+                    "ollama_url": data.get("ollama_url") or "http://127.0.0.1:11434",
+                    "base_url": f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(stored_acc, safe='')}/ai/v1",
+                    "api_key": stored_key,
+                }
+            if self.cloudflare_client is not None:
+                cf_cfg = self.cloudflare_client.workers_ai_config(model=model)
+                if cf_cfg.get("ok"):
+                    return cf_cfg
+                if cf_cfg.get("vault_locked"):
+                    raise ValueError(cf_cfg.get("error") or "Unlock the Credential Vault to use Cloudflare Workers AI.")
+            return {
+                "provider": "cloudflare_ai",
+                "model": model or DEFAULT_MODELS["cloudflare_ai"],
+                "ollama_url": data.get("ollama_url") or "http://127.0.0.1:11434",
+                "base_url": "",
+                "api_key": "",
+            }
         return {
             "provider": provider,
             "model": data["models"].get(provider) or "",
@@ -664,6 +1176,19 @@ def _fetch_models(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
             if "generateContent" in (m.get("supportedGenerationMethods") or []) and mid and not _SKIP_MODEL.search(mid):
                 out.append({"id": mid, "label": m.get("displayName") or mid})
         return out
+    if provider == "cloudflare_ai":
+        base = cfg.get("base_url") or ""
+        if not base or not key:
+            return []
+        # base is https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1
+        search_url = base.rsplit("/v1", 1)[0] + "/models/search?task=Text+Generation&per_page=50"
+        data = _get_json(search_url, {"Authorization": f"Bearer {key}"})
+        out = []
+        for m in data.get("result") or []:
+            mid = m.get("name") or ""
+            if mid and not _SKIP_MODEL.search(mid):
+                out.append({"id": mid, "label": mid.split("/")[-1], "group": "Cloudflare Workers AI"})
+        return out
     base = cfg.get("base_url") if provider == "custom" else PROVIDER_INFO[provider]["base_url"]
     data = _get_json(base.rstrip("/") + "/models", {k: v for k, v in _bearer(key).items() if k != "Content-Type"})
     out = []
@@ -692,8 +1217,8 @@ def list_models(cfg: Dict[str, Any], refresh: bool = False) -> Dict[str, Any]:
     fallback = [{"id": meta["default"], "label": meta["default"]}] if meta.get("default") else []
     if meta.get("key", True) is True and not cfg.get("api_key"):
         return {"models": fallback, "error": "", "live": False}
-    if provider == "custom" and not cfg.get("base_url"):
-        return {"models": [], "error": "", "live": False}
+    if provider in ("custom", "cloudflare_ai") and not cfg.get("base_url"):
+        return {"models": fallback, "error": "", "live": False}
     try:
         models = _fetch_models(cfg)
     except Exception as exc:  # noqa: BLE001

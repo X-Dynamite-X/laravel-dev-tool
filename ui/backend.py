@@ -109,7 +109,7 @@ DUMPS_FORMAT = "tcp://127.0.0.1:9912"  # dumps.DUMPS_PORT
 # Called on the UI thread: they start tasks or touch UI state.
 MAIN_THREAD = ("run", "cancel", "save")
 # Run in the network pool (see Backend.net_workers).
-NETWORK_PREFIXES = ("gh_", "cf_")
+NETWORK_PREFIXES = ("gh_", "cf_", "dk_", "mcp_")
 # Answer later, after a native file dialog: api_x(params, done).
 DIALOGS = ("pick_folder", "pick_file", "server_download", "server_upload", "db_export", "db_import", "db_pick_sqlite",
            "site_preview_capture")
@@ -124,9 +124,26 @@ class Backend:
         self.runner = TaskRunner(self.emit, shell.post, {"LARAVEL_DEV_BASE_DIR": str(BASE_DIR), "LARAVEL_DEV_GUI": "1"})
         self.remote = Remote(CONFIG_DIR, UI_DIR, lambda event: shell.post(self.emit, event))
         self.vault = VaultManager(CONFIG_DIR)
-        self.ai_settings = ai_assistant.AISettings(CONFIG_DIR, self.vault)
         self.cf = CloudflareClient(CONFIG_DIR, vault=self.vault)
         self.gh = GitHubClient(CONFIG_DIR, vault=self.vault)
+        self.ai_settings = ai_assistant.AISettings(CONFIG_DIR, self.vault, cloudflare_client=self.cf)
+        import mcp_client as _mcp_client_mod
+        import mcp_http as _mcp_http_mod
+        import containers as _containers_mod
+        self.mcp_client = _mcp_client_mod.McpClientManager(
+            CONFIG_DIR,
+            vault=self.vault,
+            token_resolvers={
+                "github_pat": lambda: self.gh.load_credentials().get("token") or "",
+                "cloudflare_token": lambda: self.cf.load_credentials().get("token") or "",
+            },
+        )
+        self.mcp_http = _mcp_http_mod.McpHttpServer(CONFIG_DIR, vault=self.vault, on_call=self.mcp_client._record_call)
+        self.k8s_pf = _containers_mod.PortForwardManager()
+        try:
+            self.mcp_http.maybe_autostart()
+        except Exception:
+            pass
         self.db = DatabaseManager(CONFIG_DIR, self.remote, self.db_auto_connections, vault=self.vault)
         self.api_client = api_client.ApiClientStore(CONFIG_DIR / "api_client")
         self.workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ld-api")
@@ -347,6 +364,10 @@ class Backend:
         self._watcher_stop.set()
         if hasattr(self, "dumps_server"):
             self.dumps_server.stop()
+        if hasattr(self, "mcp_http"):
+            self.mcp_http.stop(persist=False)
+        if hasattr(self, "k8s_pf"):
+            self.k8s_pf.stop_all()
         laravel_dev.stop_all_tinker()
         laravel_dev.stop_all_tunnels()
         for task in self.runner.running():
@@ -1067,6 +1088,10 @@ class Backend:
         self.ai_settings.rekey(old_key, new_key)
         self.cf.rekey_secrets(old_key, new_key)
         self.gh.rekey_secrets(old_key, new_key)
+        if hasattr(self, "mcp_client"):
+            self.mcp_client.rekey_secrets(old_key, new_key)
+        if hasattr(self, "mcp_http"):
+            self.mcp_http.rekey_secrets(old_key, new_key)
 
     def api_clear_log(self, p):
         site = sites.find_site(require(NAME_RE, p.get("name"), "site name"))
@@ -2770,6 +2795,7 @@ cat "$KEY_FILE.pub"
             site["path"], prompt, agent_id=agent_id, conversation=conv, ai_settings=self.ai_settings,
             allow_edits=bool(p.get("allow_edits")), mcp_cli=str(sites.CLI) if sites.MANAGED else "",
             model=str(p.get("model") or ""), effort=str(p.get("effort") or ""),
+            mcp_client=self.mcp_client, github_token=self.gh.load_credentials().get("token") or "",
         )
         if "agent" not in res:  # the project directory is missing: nothing ran
             raise ValueError(res.get("error") or "Agent could not run.")
@@ -2866,12 +2892,15 @@ cat "$KEY_FILE.pub"
 
         def work():
             try:
+                gh_obj = getattr(self, "gh", None)
+                gh_tok = (gh_obj.load_credentials().get("token") or "") if gh_obj is not None else ""
                 res = studio_agent.run_studio_agent_task(
                     site["path"], prompt, agent_id=agent_id, conversation=conv, ai_settings=self.ai_settings,
                     allow_edits=bool(p.get("allow_edits")), mcp_cli=str(sites.CLI) if sites.MANAGED else "",
                     on_delta=on_delta, cancel=cancel, model=str(p.get("model") or ""),
                     on_activity=on_activity, think=bool(p.get("think")), effort=str(p.get("effort") or ""),
-                    ask_permission=ask_permission, always_allowed=always)
+                    ask_permission=ask_permission, always_allowed=always,
+                    mcp_client=getattr(self, "mcp_client", None), github_token=gh_tok)
                 flush(force=True)
                 if "agent" in res:
                     saved = studio_history.append(site_name, conv["id"], [
@@ -4781,4 +4810,427 @@ cat "$KEY_FILE.pub"
             "html_url": commit_res.get("html_url", ""),
             "vps_host": vps_host,
         }
+
+    # ── MCP Hub (Bidirectional MCP Client Manager, HTTP Server & Verifier) ──
+
+    def api_mcp_hub_state(self, _p):
+        import mcp_server
+        resp = mcp_server.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        builtin_tools = resp.get("result", {}).get("tools", []) if isinstance(resp, dict) else []
+        return {
+            "ok": True,
+            "cli": str(sites.CLI),
+            "command": f"{sites.CLI} mcp",
+            "builtin_tools": builtin_tools,
+            "clients": mcp_server.client_configs(),
+            "servers": self.mcp_client.list_servers(),
+            "presets": self.mcp_client.get_presets(),
+            "http": self.mcp_http.status(include_token=True),
+            "activity": self.mcp_client.get_activity(60),
+        }
+
+    def api_mcp_servers_list(self, _p):
+        return {"ok": True, "servers": self.mcp_client.list_servers(), "presets": self.mcp_client.get_presets()}
+
+    def api_mcp_server_save(self, p):
+        try:
+            saved = self.mcp_client.save_server(p or {})
+            return {"ok": True, "server": saved}
+        except VaultError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def api_mcp_server_delete(self, p):
+        return self.mcp_client.delete_server(str(p.get("id") or "").strip())
+
+    def api_mcp_server_toggle(self, p):
+        srv = self.mcp_client.toggle_server(str(p.get("id") or "").strip(), bool(p.get("enabled", True)))
+        return {"ok": True, "server": srv}
+
+    def api_mcp_server_test(self, p):
+        return self.mcp_client.test_server(str(p.get("id") or "").strip())
+
+    def api_mcp_import_json(self, p):
+        return self.mcp_client.import_mcp_json(str(p.get("json") or ""), scopes=p.get("scopes"))
+
+    def api_mcp_call_tool(self, p):
+        import mcp_server
+        server_id = str(p.get("server_id") or "laravel-dev").strip()
+        tool_name = str(p.get("tool") or "").strip()
+        args = p.get("arguments") or {}
+        if isinstance(args, str):
+            args = json.loads(args) if args.strip() else {}
+        if not tool_name:
+            raise ValueError("Tool name is required.")
+        if server_id == "laravel-dev":
+            res = mcp_server.test_tool_call(tool_name, args)
+            self.mcp_client._record_call({
+                "ts": time.time(), "server_id": "laravel-dev", "server_name": "Laravel Dev (Built-in)",
+                "tool": tool_name, "args": args, "scope": "tester", "ok": res["ok"],
+                "latency_ms": res["latency_ms"], "summary": (res.get("text") or res.get("error") or "")[:160],
+            })
+            return res
+        return self.mcp_client.call_tool(server_id, tool_name, args, scope="tester")
+
+    def api_mcp_connect_client(self, p):
+        import mcp_server
+        client = str(p.get("client") or "").strip()
+        return mcp_server.install_client_config(client, str(sites.CLI))
+
+    def api_mcp_http_status(self, p):
+        return self.mcp_http.status(include_token=bool(p.get("include_token", True)))
+
+    def api_mcp_http_toggle(self, p):
+        if bool(p.get("enabled")):
+            port = int(p.get("port") or 3847)
+            return self.mcp_http.start(port=port)
+        return self.mcp_http.stop(persist=True)
+
+    def api_mcp_http_rotate_token(self, _p):
+        return self.mcp_http.rotate_token()
+
+    def api_mcp_activity(self, p):
+        return {"ok": True, "activity": self.mcp_client.get_activity(int(p.get("limit") or 60))}
+
+    def api_mcp_activity_clear(self, _p):
+        self.mcp_client.clear_activity()
+        return {"ok": True}
+
+    def api_mcp_scope_summary(self, p):
+        import mcp_server
+        scope = str(p.get("scope") or "studio").strip()
+        return {"ok": True, **self.mcp_client.scope_summary(scope, builtin_tools_count=len(mcp_server.MCP_TOOLS))}
+
+    # ── Contextual AI Hub (GitHub Copilot / Cloudflare Workers AI / Containers) ──
+
+    def api_ai_hub_engines(self, _p):
+        import ai_hub
+        return ai_hub.available_engines(self.ai_settings, cf_client=self.cf, gh_client=self.gh, mcp_client=self.mcp_client)
+
+    def api_ai_hub_conversations(self, p):
+        import ai_hub
+        return {"ok": True, "conversations": ai_hub.list_conversations(str(p.get("scope") or "github"), str(p.get("context_key") or "default"))}
+
+    def api_ai_hub_conversation_get(self, p):
+        import ai_hub
+        return ai_hub.get_conversation(str(p.get("scope") or "github"), str(p.get("context_key") or "default"), str(p.get("id") or ""))
+
+    def api_ai_hub_conversation_delete(self, p):
+        import ai_hub
+        return {"ok": ai_hub.delete_conversation(str(p.get("scope") or "github"), str(p.get("context_key") or "default"), str(p.get("id") or ""))}
+
+    def api_ai_hub_start(self, p):
+        """Starts a streaming contextual AI Hub turn for GitHub, Cloudflare, or Docker/K8s."""
+        import ai_hub
+        import studio_permissions
+        scope = str(p.get("scope") or "github").strip()
+        context_key = str(p.get("context_key") or "default").strip() or "default"
+        prompt = str(p.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Prompt cannot be empty.")
+        engine = str(p.get("engine") or "auto").strip()
+        model = str(p.get("model") or "").strip()
+        effort = str(p.get("effort") or "").strip()
+        lang = str(p.get("lang") or self.prefs.get("language") or "en").strip()
+        context = p.get("context") if isinstance(p.get("context"), dict) else {}
+        conv_id = str(p.get("conversation_id") or "").strip()
+        conv = ai_hub.get_conversation(scope, context_key, conv_id) if conv_id else ai_hub.create_conversation(scope, context_key, engine=engine)
+
+        run_id = uuid.uuid4().hex[:12]
+        cancel = threading.Event()
+        runs = self.__dict__.setdefault("_ai_hub_runs", {})
+        runs[run_id] = cancel
+        perms = self.__dict__.setdefault("_ai_hub_perms", {})
+        always = self.__dict__.setdefault("_ai_hub_always", {}).setdefault(conv["id"], set())
+        post = lambda event: self.shell.post(self.emit, event)  # noqa: E731
+        queue, lock, last = [], threading.Lock(), [0.0]
+
+        def flush(force=False):
+            with lock:
+                if not queue or (not force and time.monotonic() - last[0] < 0.08):
+                    return
+                events = list(queue)
+                queue.clear()
+                last[0] = time.monotonic()
+            post({"type": "ai_hub", "run_id": run_id, "scope": scope, "events": events})
+
+        def push(item):
+            with lock:
+                prev = queue[-1] if queue else None
+                if prev and "delta" in item and "delta" in prev:
+                    prev["delta"] += item["delta"]
+                elif (prev and item.get("activity", {}).get("kind") == "thinking"
+                      and prev.get("activity", {}).get("kind") == "thinking"):
+                    prev["activity"] = {**prev["activity"], "text": prev["activity"]["text"] + item["activity"]["text"]}
+                else:
+                    queue.append(item)
+            flush()
+
+        def ask_permission(request):
+            waiter = {"run_id": run_id, "event": threading.Event(), "answer": None}
+            perms[request["id"]] = waiter
+            push({"permission": request})
+            flush(force=True)
+            deadline = time.monotonic() + studio_permissions.ANSWER_TIMEOUT
+            try:
+                while not waiter["event"].wait(0.25):
+                    if cancel.is_set() or time.monotonic() > deadline:
+                        break
+            finally:
+                perms.pop(request["id"], None)
+            return waiter["answer"] or {"decision": "deny"}
+
+        def work():
+            try:
+                res = ai_hub.run_ai_hub_turn(
+                    scope=scope, context_key=context_key, prompt=prompt, context=context,
+                    engine=engine, model=model, effort=effort, lang=lang, conversation=conv,
+                    ai_settings=self.ai_settings, gh_client=self.gh, cf_client=self.cf,
+                    mcp_client=self.mcp_client,
+                    on_delta=lambda txt: push({"delta": txt}),
+                    on_activity=lambda ev: push({"activity": dict(ev)}),
+                    cancel=cancel, ask_permission=ask_permission, always_allowed=always,
+                )
+                flush(force=True)
+                saved = ai_hub.append_conversation(
+                    scope, context_key, conv["id"],
+                    [
+                        {"role": "user", "text": prompt},
+                        {"role": "agent", "text": res.get("reply") or "", "engine": res.get("engine_label") or res.get("engine"),
+                         "model": res.get("model") or "", "error": "" if res.get("cancelled") else (res.get("error") or ""),
+                         "activity": res.get("activity") or [], "duration": res.get("duration") or 0},
+                    ],
+                    engine=res.get("engine"), session_id=res.get("session_id") or "",
+                )
+                res["conversation_id"] = conv["id"]
+                res["conversation_title"] = saved["title"]
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "error": str(exc), "reply": str(exc), "conversation_id": conv["id"]}
+            finally:
+                runs.pop(run_id, None)
+            post({"type": "ai_hub", "run_id": run_id, "scope": scope, "finished": True, "result": res})
+
+        threading.Thread(target=work, daemon=True, name=f"aihub-{run_id}").start()
+        return {"run_id": run_id, "conversation_id": conv["id"]}
+
+    def api_ai_hub_cancel(self, p):
+        cancel = self.__dict__.get("_ai_hub_runs", {}).get(str(p.get("run_id") or ""))
+        if cancel is None:
+            return {"ok": False, "running": False}
+        cancel.set()
+        return {"ok": True}
+
+    def api_ai_hub_permission_reply(self, p):
+        import studio_permissions
+        waiter = self.__dict__.get("_ai_hub_perms", {}).get(str(p.get("request_id") or ""))
+        if waiter is None or waiter["run_id"] != str(p.get("run_id") or ""):
+            return {"ok": False, "error": "Request is no longer waiting."}
+        decision = str(p.get("decision") or "")
+        if decision not in studio_permissions.DECISIONS:
+            raise ValueError(f"Unknown decision: {decision}")
+        waiter["answer"] = {"decision": decision, "input": p.get("input")}
+        waiter["event"].set()
+        return {"ok": True}
+
+    def api_ai_hub_execute_action(self, p):
+        import ai_hub
+        return ai_hub.execute_confirmed_action(
+            str(p.get("action") or ""), p.get("params") or {}, gh_client=self.gh, cf_client=self.cf,
+        )
+
+    def api_gh_ai_diagnose_run(self, p):
+        """Fetches complete secret-safe failure data for a GitHub Actions run/job for instant AI diagnosis."""
+        import ai_hub
+        owner = str(p.get("owner") or "").strip()
+        repo = str(p.get("repo") or "").strip()
+        run_id = int(p.get("run_id") or 0)
+        job_id = int(p["job_id"]) if p.get("job_id") else None
+        if not owner or not repo or not run_id:
+            raise ValueError("owner, repo, and run_id are required.")
+        return ai_hub.build_gh_run_failure_report(self.gh, owner, repo, run_id, job_id=job_id)
+
+    def api_gh_copilot_web_open(self, p):
+        repo = str(p.get("repo") or "").strip()
+        url = f"https://github.com/copilot?repo={repo}" if repo else "https://github.com/copilot"
+        return self.api_gh_browser_open({"url": url})
+
+    def api_cf_ai_models(self, _p):
+        return self.cf.list_ai_models()
+
+    def api_cf_agent_lee_open(self, p):
+        acc_id = str(p.get("account_id") or self.cf.get_active_account_id() or "").strip()
+        zone_name = str(p.get("zone_name") or "").strip()
+        if acc_id and not acc_id.startswith("acc_"):
+            url = f"https://dash.cloudflare.com/{acc_id}/{zone_name}" if zone_name else f"https://dash.cloudflare.com/{acc_id}"
+        else:
+            url = "https://dash.cloudflare.com"
+        return self.api_cf_browser_open({"url": url})
+
+    # ── Docker & Kubernetes Hub ──────────────────────────────────────────────
+
+    def api_dk_overview(self, _p):
+        import containers
+        return {
+            "ok": True,
+            "docker": containers.docker_status(),
+            "docker_contexts": containers.docker_contexts().get("contexts", []),
+            "k8s": containers.k8s_status(),
+            "port_forwards": self.k8s_pf.list_forwards(),
+        }
+
+    def api_dk_docker_use_context(self, p):
+        import containers
+        return containers.docker_use_context(str(p.get("context") or ""))
+
+    def api_dk_containers(self, p):
+        import containers
+        return containers.docker_containers(show_all=bool(p.get("all", True)), include_stats=bool(p.get("stats", True)))
+
+    def api_dk_container_action(self, p):
+        import containers
+        return containers.docker_container_action(str(p.get("id") or ""), str(p.get("action") or ""))
+
+    def api_dk_container_logs(self, p):
+        import containers
+        return containers.docker_container_logs(str(p.get("id") or ""), tail=int(p.get("tail") or 200), timestamps=bool(p.get("timestamps", True)))
+
+    def api_dk_container_inspect(self, p):
+        import containers
+        return containers.docker_container_inspect(str(p.get("id") or ""))
+
+    def api_dk_container_exec(self, p):
+        import containers
+        return containers.docker_container_exec(str(p.get("id") or ""), str(p.get("command") or ""))
+
+    def api_dk_compose_list(self, _p):
+        import containers
+        return containers.docker_compose_projects(sites.list_sites())
+
+    def api_dk_compose_action(self, p):
+        import containers
+        return containers.docker_compose_action(str(p.get("dir") or ""), str(p.get("action") or ""), str(p.get("project") or ""))
+
+    def api_dk_compose_read(self, p):
+        import containers
+        return containers.docker_compose_read(str(p.get("path") or ""))
+
+    def api_dk_compose_save(self, p):
+        import containers
+        return containers.docker_compose_save(str(p.get("path") or ""), str(p.get("content") or ""))
+
+    def api_dk_images(self, _p):
+        import containers
+        return containers.docker_images()
+
+    def api_dk_image_pull(self, p):
+        import containers
+        return containers.docker_image_pull(str(p.get("image") or ""))
+
+    def api_dk_image_remove(self, p):
+        import containers
+        return containers.docker_image_remove(str(p.get("id") or ""), force=bool(p.get("force", False)))
+
+    def api_dk_volumes(self, _p):
+        import containers
+        return containers.docker_volumes()
+
+    def api_dk_volume_remove(self, p):
+        import containers
+        return containers.docker_volume_remove(str(p.get("name") or ""))
+
+    def api_dk_networks(self, _p):
+        import containers
+        return containers.docker_networks()
+
+    def api_dk_network_remove(self, p):
+        import containers
+        return containers.docker_network_remove(str(p.get("name") or ""))
+
+    def api_dk_prune(self, p):
+        import containers
+        return containers.docker_prune(str(p.get("target") or "images"))
+
+    def api_dk_k8s_status(self, _p):
+        import containers
+        return containers.k8s_status()
+
+    def api_dk_k8s_use_context(self, p):
+        import containers
+        return containers.k8s_use_context(str(p.get("context") or ""))
+
+    def api_dk_k8s_nodes(self, _p):
+        import containers
+        return containers.k8s_nodes()
+
+    def api_dk_k8s_events(self, p):
+        import containers
+        return containers.k8s_events(str(p.get("namespace") or "default"))
+
+    def api_dk_k8s_workloads(self, p):
+        import containers
+        return containers.k8s_workloads(str(p.get("namespace") or "default"))
+
+    def api_dk_k8s_pod_logs(self, p):
+        import containers
+        return containers.k8s_pod_logs(
+            str(p.get("namespace") or "default"), str(p.get("pod") or ""),
+            container=str(p.get("container") or ""), tail=int(p.get("tail") or 200), previous=bool(p.get("previous", False)),
+        )
+
+    def api_dk_k8s_describe(self, p):
+        import containers
+        return containers.k8s_describe(str(p.get("namespace") or "default"), str(p.get("kind") or "pod"), str(p.get("name") or ""))
+
+    def api_dk_k8s_yaml(self, p):
+        import containers
+        return containers.k8s_get_yaml(str(p.get("namespace") or "default"), str(p.get("kind") or "deployment"), str(p.get("name") or ""))
+
+    def api_dk_k8s_pod_exec(self, p):
+        import containers
+        return containers.k8s_pod_exec(
+            str(p.get("namespace") or "default"), str(p.get("pod") or ""),
+            str(p.get("command") or ""), container=str(p.get("container") or ""),
+        )
+
+    def api_dk_k8s_pod_delete(self, p):
+        import containers
+        return containers.k8s_pod_delete(str(p.get("namespace") or "default"), str(p.get("pod") or ""))
+
+    def api_dk_k8s_scale(self, p):
+        import containers
+        return containers.k8s_deployment_scale(str(p.get("namespace") or "default"), str(p.get("name") or ""), int(p.get("replicas") or 1))
+
+    def api_dk_k8s_rollout(self, p):
+        import containers
+        return containers.k8s_deployment_rollout(str(p.get("namespace") or "default"), str(p.get("name") or ""), str(p.get("action") or "restart"))
+
+    def api_dk_k8s_networking(self, p):
+        import containers
+        return {
+            **containers.k8s_networking(str(p.get("namespace") or "default")),
+            "port_forwards": self.k8s_pf.list_forwards(),
+        }
+
+    def api_dk_k8s_secret_reveal(self, p):
+        import containers
+        return containers.k8s_secret_reveal(str(p.get("namespace") or "default"), str(p.get("name") or ""), str(p.get("key") or ""))
+
+    def api_dk_k8s_apply(self, p):
+        import containers
+        return containers.k8s_apply_yaml(str(p.get("namespace") or "default"), str(p.get("yaml") or ""), dry_run=bool(p.get("dry_run", False)))
+
+    def api_dk_k8s_helm(self, p):
+        import containers
+        return containers.k8s_helm_releases(str(p.get("namespace") or "default"))
+
+    def api_dk_k8s_pf_list(self, _p):
+        return {"ok": True, "port_forwards": self.k8s_pf.list_forwards()}
+
+    def api_dk_k8s_pf_start(self, p):
+        return self.k8s_pf.start_forward(
+            str(p.get("namespace") or "default"), str(p.get("kind") or "service"),
+            str(p.get("name") or ""), int(p.get("local_port") or 8080), int(p.get("remote_port") or 80),
+        )
+
+    def api_dk_k8s_pf_stop(self, p):
+        return self.k8s_pf.stop_forward(str(p.get("id") or ""))
 
