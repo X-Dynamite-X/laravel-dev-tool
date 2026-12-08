@@ -38,6 +38,10 @@ cp -r \
 if [[ -d "$ROOT_DIR/php" ]]; then
   cp -r "$ROOT_DIR/php" "$STAGE_DIR/"
 fi
+if [[ -f "$ROOT_DIR/LICENSE" ]]; then
+  cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
+fi
+find "$STAGE_DIR" -type d -name "__pycache__" -exec rm -rf {} +
 
 ( cd "$WORK_DIR" && tar -czf "$TARBALL" "$PKG_DIR_NAME" )
 ( cd "$DIST_DIR" && sha256sum "$(basename "$TARBALL")" ) > "$SHA_FILE"
@@ -131,8 +135,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
                 info = zipfile.ZipInfo.from_file(path, os.path.join(prefix, path))
                 with open(path, "rb") as handle:
                     archive.writestr(info, handle.read(), zipfile.ZIP_DEFLATED)
-    for name in ("VERSION", "requirements.txt", "README.USER.md"):
-        archive.write(name, os.path.join(prefix, name))
+    for name in ("VERSION", "requirements.txt", "README.USER.md", "LICENSE"):
+        if os.path.isfile(name):
+            archive.write(name, os.path.join(prefix, name))
     # Shortcut icon (Windows) and app bundle icon (macOS), when Pillow is available.
     try:
         from PIL import Image
@@ -175,6 +180,9 @@ cp "$INSTALLER" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}-installer.sh"
 cp "$TARBALL" "$PUBLIC_RELEASE_DIR/laravel-dev-tool.tar.gz"
 cp "$SHA_FILE" "$PUBLIC_RELEASE_DIR/${APP_NAME}-${VERSION}.tar.gz.sha256"
 cp "$ROOT_DIR/README.USER.md" "$PUBLIC_RELEASE_DIR/INSTALL.md"
+if [[ -f "$ROOT_DIR/LICENSE" ]]; then
+  cp "$ROOT_DIR/LICENSE" "$PUBLIC_RELEASE_DIR/LICENSE"
+fi
 
 # The public README is the project's own, without the developer section, next to its pictures.
 for readme in README.md README.ar.md; do
