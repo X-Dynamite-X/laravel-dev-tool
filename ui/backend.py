@@ -4829,9 +4829,6 @@ cat "$KEY_FILE.pub"
             "activity": self.mcp_client.get_activity(60),
         }
 
-    def api_mcp_servers_list(self, _p):
-        return {"ok": True, "servers": self.mcp_client.list_servers(), "presets": self.mcp_client.get_presets()}
-
     def api_mcp_server_save(self, p):
         try:
             saved = self.mcp_client.save_server(p or {})
@@ -4876,9 +4873,6 @@ cat "$KEY_FILE.pub"
         client = str(p.get("client") or "").strip()
         return mcp_server.install_client_config(client, str(sites.CLI))
 
-    def api_mcp_http_status(self, p):
-        return self.mcp_http.status(include_token=bool(p.get("include_token", True)))
-
     def api_mcp_http_toggle(self, p):
         if bool(p.get("enabled")):
             port = int(p.get("port") or 3847)
@@ -4887,9 +4881,6 @@ cat "$KEY_FILE.pub"
 
     def api_mcp_http_rotate_token(self, _p):
         return self.mcp_http.rotate_token()
-
-    def api_mcp_activity(self, p):
-        return {"ok": True, "activity": self.mcp_client.get_activity(int(p.get("limit") or 60))}
 
     def api_mcp_activity_clear(self, _p):
         self.mcp_client.clear_activity()
@@ -5031,23 +5022,6 @@ cat "$KEY_FILE.pub"
         waiter["event"].set()
         return {"ok": True}
 
-    def api_ai_hub_execute_action(self, p):
-        import ai_hub
-        return ai_hub.execute_confirmed_action(
-            str(p.get("action") or ""), p.get("params") or {}, gh_client=self.gh, cf_client=self.cf,
-        )
-
-    def api_gh_ai_diagnose_run(self, p):
-        """Fetches complete secret-safe failure data for a GitHub Actions run/job for instant AI diagnosis."""
-        import ai_hub
-        owner = str(p.get("owner") or "").strip()
-        repo = str(p.get("repo") or "").strip()
-        run_id = int(p.get("run_id") or 0)
-        job_id = int(p["job_id"]) if p.get("job_id") else None
-        if not owner or not repo or not run_id:
-            raise ValueError("owner, repo, and run_id are required.")
-        return ai_hub.build_gh_run_failure_report(self.gh, owner, repo, run_id, job_id=job_id)
-
     def api_gh_copilot_web_open(self, p):
         repo = str(p.get("repo") or "").strip()
         url = f"https://github.com/copilot?repo={repo}" if repo else "https://github.com/copilot"
@@ -5149,10 +5123,6 @@ cat "$KEY_FILE.pub"
         import containers
         return containers.docker_prune(str(p.get("target") or "images"))
 
-    def api_dk_k8s_status(self, _p):
-        import containers
-        return containers.k8s_status()
-
     def api_dk_k8s_use_context(self, p):
         import containers
         return containers.k8s_use_context(str(p.get("context") or ""))
@@ -5221,9 +5191,6 @@ cat "$KEY_FILE.pub"
     def api_dk_k8s_helm(self, p):
         import containers
         return containers.k8s_helm_releases(str(p.get("namespace") or "default"))
-
-    def api_dk_k8s_pf_list(self, _p):
-        return {"ok": True, "port_forwards": self.k8s_pf.list_forwards()}
 
     def api_dk_k8s_pf_start(self, p):
         return self.k8s_pf.start_forward(

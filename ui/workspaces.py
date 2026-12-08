@@ -70,6 +70,10 @@ def parse_yaml_fallback(text: str) -> Dict[str, Any]:
                     sub_key = k
                     if not v:
                         ws[k] = {} if k in ("env", "hooks") else []
+                    elif v.lower() == "true":
+                        ws[k] = True
+                    elif v.lower() == "false":
+                        ws[k] = False
                     else:
                         ws[k] = v.strip("'\"")
                 elif line.startswith("- "):
@@ -115,7 +119,12 @@ def load_workspace_config(project_path: Path) -> Dict[str, Any]:
                     if "database" in ws_data:
                         config["database"] = str(ws_data["database"]).lower().strip()
                     if "migrate" in ws_data:
-                        config["migrate"] = bool(ws_data["migrate"])
+                        mig = ws_data["migrate"]
+                        config["migrate"] = (
+                            mig.strip().lower() not in ("false", "0", "no", "off", "")
+                            if isinstance(mig, str)
+                            else bool(mig)
+                        )
                     if "copy" in ws_data and isinstance(ws_data["copy"], list):
                         config["copy"].extend(ws_data["copy"])
                     if "env" in ws_data and isinstance(ws_data["env"], dict):

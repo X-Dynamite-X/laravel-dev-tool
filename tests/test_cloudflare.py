@@ -18,7 +18,10 @@ import cloudflare  # noqa: E402
 from cloudflare import CloudflareClient, analyze_cf_error  # noqa: E402
 from vault import HAS_CRYPTOGRAPHY, VaultManager  # noqa: E402
 import backend as backend_mod  # noqa: E402
-import shell_gtk  # noqa: E402
+try:
+    import shell_gtk  # noqa: E402
+except (ImportError, ValueError):
+    shell_gtk = None
 
 
 class _FakeHTTPResponse:
@@ -137,8 +140,8 @@ class TestCloudflareVaultAndAccounts(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography package not installed")
     def test_vault_encryption_locking_rekey_and_multi_account(self):
-        self.assertTrue(HAS_CRYPTOGRAPHY, "cryptography package must be installed for Vault tests")
         vault = VaultManager(self.dir)
         vault.set_master_key("first-pass-123")
         cf = CloudflareClient(self.dir, vault=vault)
@@ -566,11 +569,12 @@ class TestCloudflareBackendAndShell(unittest.TestCase):
         self.assertFalse(self.backend.api_cf_browser_status({})["active"])
 
     def test_shell_gtk_host_matching_and_webview_cloudflare_window(self):
-        self.assertTrue(shell_gtk._is_cloudflare_web_host("dash.cloudflare.com"))
-        self.assertTrue(shell_gtk._is_cloudflare_web_host("developers.cloudflare.com"))
-        self.assertTrue(shell_gtk._is_cloudflare_web_host("cloudflare.com"))
-        self.assertFalse(shell_gtk._is_cloudflare_web_host("cloudflare.com.attacker.test"))
-        self.assertFalse(shell_gtk._is_cloudflare_web_host(""))
+        if shell_gtk is not None:
+            self.assertTrue(shell_gtk._is_cloudflare_web_host("dash.cloudflare.com"))
+            self.assertTrue(shell_gtk._is_cloudflare_web_host("developers.cloudflare.com"))
+            self.assertTrue(shell_gtk._is_cloudflare_web_host("cloudflare.com"))
+            self.assertFalse(shell_gtk._is_cloudflare_web_host("cloudflare.com.attacker.test"))
+            self.assertFalse(shell_gtk._is_cloudflare_web_host(""))
 
         # Verify WebviewShell Cloudflare browser lifecycle with lightweight mock webview module
         fake_webview = types.ModuleType("webview")

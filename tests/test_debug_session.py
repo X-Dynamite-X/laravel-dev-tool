@@ -42,7 +42,7 @@ class TestDebugPrepend(unittest.TestCase):
         (cls.tmp / "stub.php").write_text(STUB)
         cls.port = free_port()
         cls.proc = subprocess.Popen(
-            [PHP, "-d", f"auto_prepend_file={cls.tmp / 'stub.php'}", "-S", f"127.0.0.1:{cls.port}", "-t", str(docroot)],
+            [PHP, "-n", "-d", f"auto_prepend_file={cls.tmp / 'stub.php'}", "-S", f"127.0.0.1:{cls.port}", "-t", str(docroot)],
             env={"LARAVEL_DEV_DEBUG_DIR": str(cls.flags), "PATH": "/usr/bin:/bin"},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -60,8 +60,9 @@ class TestDebugPrepend(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def request(self, host, ua="Mozilla/5.0"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/index.php", headers={"Host": host, "User-Agent": ua})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             return resp.headers.get("X-Stub-Connected") == "1", resp.headers.get("X-Laravel-Dev-Debug"), resp.read()
 
     def arm(self, domain, seconds):

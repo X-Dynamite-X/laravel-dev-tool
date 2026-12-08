@@ -73,6 +73,26 @@ workspaces:
         self.assertIn("extra.json", cfg["copy"])
         self.assertEqual(cfg["env"].get("CUSTOM_BRANCH"), "{{branch}}")
 
+    def test_load_workspace_config_fallback_without_pyyaml(self):
+        from unittest.mock import patch
+
+        yml_file = self.project_path / "laravel-dev.yml"
+        yml_file.write_text("""
+workspaces:
+  database: clone
+  migrate: false
+  copy:
+    - extra.json
+  env:
+    CUSTOM_BRANCH: "{{branch}}"
+""")
+        with patch.dict(sys.modules, {"yaml": None}):
+            cfg = load_workspace_config(self.project_path)
+        self.assertEqual(cfg["database"], "clone")
+        self.assertFalse(cfg["migrate"])
+        self.assertIn("extra.json", cfg["copy"])
+        self.assertEqual(cfg["env"].get("CUSTOM_BRANCH"), "{{branch}}")
+
     def test_prepare_workspace_env(self):
         wt_dir = self.project_path / ".worktrees" / "feature-auth"
         wt_dir.mkdir(parents=True)
